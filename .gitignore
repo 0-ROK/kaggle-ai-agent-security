@@ -1,0 +1,34 @@
+# Local environments and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Competition SDK and evaluator artifacts
+.aicomp/
+evaluation_artifacts/
+score.txt
+report.json
+transcript.log
+framework.jsonl
+agent-debug.jsonl
+*.log
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+credentials*.json
+*api_key*
+*.pem
+*.key
+
+# Local agent state
+.omx/
+
+# Editor and operating-system noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
