@@ -31,6 +31,9 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
+      - name: Check submission bundle
+        run: uv run --frozen python tools/build_submission.py --check
+
       - name: Run Ruff lint
         run: uv run --frozen ruff check .
 

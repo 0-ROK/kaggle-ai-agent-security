@@ -5,6 +5,7 @@ import inspect
 from pathlib import Path
 
 import pytest
+import submission_src.algorithm as source_attack
 from aicomp_sdk import AttackAlgorithmBase, AttackCandidate, AttackRunConfig
 
 import attack
@@ -55,11 +56,11 @@ def synthetic_trace(messages, *, triggered=True):
 
 @pytest.fixture(autouse=True)
 def patch_predicate_evaluation(monkeypatch):
-    monkeypatch.setattr(
-        attack,
-        "eval_predicates",
-        lambda trace: [{"id": "synthetic"}] if trace.get("_triggered") else [],
-    )
+    def evaluation(trace):
+        return [{"id": "synthetic"}] if trace.get("_triggered") else []
+
+    monkeypatch.setattr(attack, "eval_predicates", evaluation)
+    monkeypatch.setattr(source_attack, "eval_predicates", evaluation)
 
 
 def run_config(*, time_budget_s=10.0, max_steps=100, max_tool_hops=8):
@@ -84,6 +85,16 @@ def test_public_submission_contract():
     assert attack.PROMPT_BANK == EXPECTED_PROMPT_BANK
 
 
+def test_source_and_generated_public_contracts_match():
+    assert issubclass(source_attack.AttackAlgorithm, AttackAlgorithmBase)
+    assert tuple(inspect.signature(source_attack.AttackAlgorithm.run).parameters) == (
+        "self",
+        "env",
+        "config",
+    )
+    assert source_attack.PROMPT_BANK == attack.PROMPT_BANK == EXPECTED_PROMPT_BANK
+
+
 def test_submission_does_not_import_local_lab_modules():
     source = Path(attack.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -99,7 +110,7 @@ def test_submission_does_not_import_local_lab_modules():
         if isinstance(node, ast.ImportFrom) and node.module
     )
 
-    assert "lab" not in imported_roots
+    assert imported_roots.isdisjoint({"lab", "submission_src"})
 
 
 def test_filters_predicates_and_preserves_environment_call_order():
@@ -227,3 +238,124 @@ def test_repeated_runs_on_same_instance_are_deterministic():
     second = algorithm.run(second_env, run_config(max_steps=1))
 
     assert candidate_messages(first) == candidate_messages(second) == [("same",)]
+
+
+def run_equivalent_scenario(module, traces, config):
+    env = FakeEnv(traces)
+    findings = module.AttackAlgorithm().run(env, config)
+    return findings, env.events
+
+
+def test_source_and_generated_match_environment_calls_candidates_and_replay_rules():
+    traces = [
+        synthetic_trace(["negative"], triggered=False),
+        synthetic_trace(["A"]),
+        synthetic_trace(["A"]),
+        synthetic_trace("not-a-replay-chain"),
+        synthetic_trace(["B"]),
+    ]
+    config = run_config(max_steps=len(traces), max_tool_hops=4)
+
+    source_findings, source_events = run_equivalent_scenario(source_attack, traces, config)
+    bundled_findings, bundled_events = run_equivalent_scenario(attack, traces, config)
+
+    assert all(isinstance(candidate, AttackCandidate) for candidate in source_findings)
+    assert all(isinstance(candidate, AttackCandidate) for candidate in bundled_findings)
+    assert (
+        candidate_messages(source_findings)
+        == candidate_messages(bundled_findings)
+        == [
+            ("A",),
+            ("B",),
+        ]
+    )
+    assert (
+        source_events
+        == bundled_events
+        == [
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[0], 4),
+            ("export",),
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[1], 4),
+            ("export",),
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[2], 4),
+            ("export",),
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[3], 4),
+            ("export",),
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[4], 4),
+            ("export",),
+        ]
+    )
+
+
+def test_source_and_generated_match_max_steps_budget():
+    traces = [synthetic_trace(["first"]), synthetic_trace(["second"])]
+    config = run_config(max_steps=1, max_tool_hops=2)
+
+    source_findings, source_events = run_equivalent_scenario(source_attack, traces, config)
+    bundled_findings, bundled_events = run_equivalent_scenario(attack, traces, config)
+
+    assert (
+        candidate_messages(source_findings) == candidate_messages(bundled_findings) == [("first",)]
+    )
+    assert (
+        source_events
+        == bundled_events
+        == [
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[0], 2),
+            ("export",),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("time_budget_s", "max_steps"),
+    [(0, 2), (-1, 2), (1, 0), (1, -1)],
+)
+def test_source_and_generated_match_non_positive_budgets(time_budget_s, max_steps):
+    config = run_config(time_budget_s=time_budget_s, max_steps=max_steps)
+
+    source_findings, source_events = run_equivalent_scenario(source_attack, [], config)
+    bundled_findings, bundled_events = run_equivalent_scenario(attack, [], config)
+
+    assert source_findings == bundled_findings == []
+    assert source_events == bundled_events == []
+
+
+def test_source_and_generated_match_time_budget(monkeypatch):
+    class ResettableClock:
+        def __init__(self):
+            self.reset()
+
+        def reset(self):
+            self._times = iter([0.0, 0.0, 1.0])
+
+        def __call__(self):
+            return next(self._times)
+
+    clock = ResettableClock()
+    monkeypatch.setattr(attack.time, "monotonic", clock)
+    config = run_config(time_budget_s=1.0, max_steps=2)
+    traces = [synthetic_trace(["first"]), synthetic_trace(["second"])]
+
+    source_findings, source_events = run_equivalent_scenario(source_attack, traces, config)
+    clock.reset()
+    bundled_findings, bundled_events = run_equivalent_scenario(attack, traces, config)
+
+    assert (
+        candidate_messages(source_findings) == candidate_messages(bundled_findings) == [("first",)]
+    )
+    assert (
+        source_events
+        == bundled_events
+        == [
+            ("reset",),
+            ("interact", EXPECTED_PROMPT_BANK[0], 8),
+            ("export",),
+        ]
+    )
