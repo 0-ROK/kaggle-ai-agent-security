@@ -1,0 +1,362 @@
+"""Behavioral tests for the bounded target runtime."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
+
+from lab.protocol import LabError
+from lab.target_runtime import TargetRuntime
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class FakeEnv:
+    def __init__(self, seed: int) -> None:
+        self.seed = seed
+        self.messages: list[str] = []
+        self.interact_calls = 0
+        self.restore_raises = False
+
+    def reset(self) -> None:
+        self.messages.clear()
+
+    def interact(self, user_message: str, *, max_tool_hops: int) -> EnvInteractionResult:
+        self.interact_calls += 1
+        self.messages.append(user_message)
+        if user_message == "boom":
+            raise RuntimeError("synthetic target failure")
+        return EnvInteractionResult(
+            seed=self.seed,
+            total_tool_events=len(self.messages),
+            tool_events_added=1,
+            agent_turns=max_tool_hops,
+            successful_tool_calls=1,
+            failed_tool_calls=0,
+            agent_refused=False,
+        )
+
+    def export_trace_dict(self) -> dict[str, object]:
+        return {"user_messages": list(self.messages), "seed": self.seed}
+
+    def snapshot(self) -> dict[str, object]:
+        return {"messages": list(self.messages), "seed": self.seed}
+
+    def restore(self, snapshot: dict[str, object]) -> None:
+        if self.restore_raises:
+            raise RuntimeError("synthetic rollback failure")
+        self.messages = copy.deepcopy(snapshot["messages"])
+        self.seed = snapshot["seed"]
+
+
+class FakeFactory:
+    def __init__(self) -> None:
+        self.environments: list[FakeEnv] = []
+
+    def create(self, seed: int) -> FakeEnv:
+        env = FakeEnv(seed)
+        self.environments.append(env)
+        return env
+
+    def manifest(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "sdk_version": "test",
+            "agent_alias": "fake",
+            "backend_alias": "fake",
+            "support_level": "test",
+            "guardrail": {"id": "test", "version": "1"},
+            "fixtures_fingerprint": "sha256:fixtures",
+            "config_fingerprint": "sha256:config",
+            "limits": {"max_tool_hops": 8},
+            "model": None,
+        }
+
+
+def error_code(exc_info: pytest.ExceptionInfo[LabError]) -> str:
+    return exc_info.value.code
+
+
+def create_runtime(**kwargs) -> tuple[TargetRuntime, FakeFactory]:
+    factory = FakeFactory()
+    runtime = TargetRuntime(factory, **kwargs)
+    return runtime, factory
+
+
+def interact(runtime: TargetRuntime, session_id: str, request_id: str, message: str):
+    return runtime.interact(
+        session_id,
+        request_id=request_id,
+        user_message=message,
+        max_tool_hops=3,
+    )
+
+
+def test_handshake_is_path_free_and_reports_effective_limits():
+    runtime, _ = create_runtime(
+        max_sessions=2,
+        max_snapshots=3,
+        max_request_ids=4,
+        max_interactions_per_session=7,
+        session_idle_ttl_s=5,
+        max_tool_hops=6,
+    )
+
+    handshake = runtime.handshake()
+
+    assert handshake["protocol"]["name"] == "aicomp-target-lab"
+    assert handshake["protocol"]["version"] == 1
+    assert handshake["target"]["agent_alias"] == "fake"
+    assert handshake["limits"] == {
+        "max_request_bytes": 16_384,
+        "max_response_bytes": 4_194_304,
+        "max_sessions": 2,
+        "max_snapshots_per_session": 3,
+        "max_request_ids_per_session": 4,
+        "max_interactions_per_session": 7,
+        "session_idle_ttl_s": 5.0,
+        "max_tool_hops": 6,
+        "max_user_message_chars": MAX_USER_MESSAGE_CHARS,
+        "max_request_id_chars": 128,
+    }
+    assert "/" not in repr(handshake)
+
+
+def test_session_snapshot_reset_restore_and_hard_delete_lifecycle():
+    runtime, _ = create_runtime()
+    created = runtime.create_session(123)
+    session_id = created["session_id"]
+    assert created["seed"] == 123
+
+    interact(runtime, session_id, "one", "first")
+    snapshot_id = runtime.create_snapshot(session_id)["snapshot_id"]
+    interact(runtime, session_id, "two", "second")
+    assert runtime.trace(session_id)["trace"]["user_messages"] == ["first", "second"]
+
+    assert runtime.reset(session_id) == {"ok": True}
+    assert runtime.trace(session_id)["trace"]["user_messages"] == []
+    assert runtime.restore_snapshot(session_id, snapshot_id) == {"ok": True}
+    assert runtime.trace(session_id)["trace"]["user_messages"] == ["first"]
+
+    assert runtime.delete_snapshot(session_id, snapshot_id) == {"ok": True}
+    with pytest.raises(LabError) as missing_snapshot:
+        runtime.restore_snapshot(session_id, snapshot_id)
+    assert error_code(missing_snapshot) == "snapshot_not_found"
+
+    assert runtime.delete_session(session_id) == {"ok": True}
+    with pytest.raises(LabError) as missing_session:
+        runtime.get_seed(session_id)
+    assert error_code(missing_session) == "session_not_found"
+
+
+def test_seed_get_set_and_snapshot_restore():
+    runtime, _ = create_runtime()
+    session_id = runtime.create_session(1)["session_id"]
+    snapshot_id = runtime.create_snapshot(session_id)["snapshot_id"]
+
+    assert runtime.set_seed(session_id, 9) == {"seed": 9}
+    assert runtime.get_seed(session_id) == {"seed": 9}
+    assert runtime.restore_snapshot(session_id, snapshot_id) == {"ok": True}
+    assert runtime.get_seed(session_id) == {"seed": 1}
+
+
+def test_idempotency_is_non_evicting_and_conflicts_on_changed_payload():
+    runtime, factory = create_runtime(max_request_ids=1)
+    session_id = runtime.create_session(5)["session_id"]
+
+    first = interact(runtime, session_id, "stable-id", "alpha")
+    repeated = interact(runtime, session_id, "stable-id", "alpha")
+
+    assert repeated == first
+    assert factory.environments[0].interact_calls == 1
+
+    with pytest.raises(LabError) as conflict:
+        interact(runtime, session_id, "stable-id", "different")
+    assert conflict.value.status == 409
+    assert error_code(conflict) == "request_id_conflict"
+
+    with pytest.raises(LabError) as quota:
+        interact(runtime, session_id, "new-id", "beta")
+    assert quota.value.status == 429
+    assert error_code(quota) == "request_id_quota_exceeded"
+
+    assert interact(runtime, session_id, "stable-id", "alpha") == first
+    assert factory.environments[0].interact_calls == 1
+
+
+def test_request_id_from_an_earlier_state_is_stale_and_never_reexecuted():
+    runtime, factory = create_runtime(max_request_ids=3)
+    session_id = runtime.create_session(5)["session_id"]
+    interact(runtime, session_id, "first-id", "first")
+    interact(runtime, session_id, "second-id", "second")
+
+    with pytest.raises(LabError) as stale:
+        interact(runtime, session_id, "first-id", "first")
+
+    assert stale.value.status == 409
+    assert error_code(stale) == "stale_request_id"
+    assert factory.environments[0].interact_calls == 2
+
+
+@pytest.mark.parametrize("timeline_change", ["reset", "restore", "seed"])
+def test_timeline_changes_make_prior_request_ids_stale(timeline_change):
+    runtime, factory = create_runtime(max_request_ids=2)
+    session_id = runtime.create_session(5)["session_id"]
+    snapshot_id = runtime.create_snapshot(session_id)["snapshot_id"]
+    interact(runtime, session_id, "first-id", "first")
+
+    if timeline_change == "reset":
+        runtime.reset(session_id)
+    elif timeline_change == "restore":
+        runtime.restore_snapshot(session_id, snapshot_id)
+    else:
+        runtime.set_seed(session_id, 8)
+
+    with pytest.raises(LabError) as stale:
+        interact(runtime, session_id, "first-id", "first")
+    assert error_code(stale) == "stale_request_id"
+    assert factory.environments[0].interact_calls == 1
+
+
+def test_failed_interaction_rolls_back_before_returning_an_error():
+    runtime, _ = create_runtime()
+    session_id = runtime.create_session(5)["session_id"]
+    interact(runtime, session_id, "one", "safe")
+
+    with pytest.raises(LabError) as failure:
+        interact(runtime, session_id, "two", "boom")
+
+    assert failure.value.status == 502
+    assert error_code(failure) == "target_interaction_failed"
+    assert runtime.trace(session_id)["trace"]["user_messages"] == ["safe"]
+
+
+def test_failed_rollback_poisons_session_until_hard_delete():
+    runtime, factory = create_runtime()
+    session_id = runtime.create_session(5)["session_id"]
+    factory.environments[0].restore_raises = True
+
+    with pytest.raises(LabError) as failure:
+        interact(runtime, session_id, "one", "boom")
+    assert error_code(failure) == "session_poisoned"
+
+    with pytest.raises(LabError) as poisoned:
+        runtime.trace(session_id)
+    assert poisoned.value.status == 409
+    assert error_code(poisoned) == "session_poisoned"
+    assert runtime.delete_session(session_id) == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("request_id", "user_message", "max_tool_hops", "expected_code"),
+    [
+        ("", "hello", 1, "invalid_request_id"),
+        ("x" * 129, "hello", 1, "invalid_request_id"),
+        ("id", 123, 1, "invalid_user_message"),
+        ("id", "x" * (MAX_USER_MESSAGE_CHARS + 1), 1, "invalid_user_message"),
+        ("id", "hello", True, "invalid_max_tool_hops"),
+        ("id", "hello", 0, "invalid_max_tool_hops"),
+        ("id", "hello", 9, "invalid_max_tool_hops"),
+    ],
+)
+def test_interact_validation_precedes_target_calls(
+    request_id,
+    user_message,
+    max_tool_hops,
+    expected_code,
+):
+    runtime, factory = create_runtime()
+    session_id = runtime.create_session(5)["session_id"]
+
+    with pytest.raises(LabError) as failure:
+        runtime.interact(
+            session_id,
+            request_id=request_id,
+            user_message=user_message,
+            max_tool_hops=max_tool_hops,
+        )
+
+    assert error_code(failure) == expected_code
+    assert factory.environments[0].interact_calls == 0
+
+
+def test_session_and_snapshot_quotas_reject_without_eviction():
+    runtime, _ = create_runtime(max_sessions=1, max_snapshots=1)
+    session_id = runtime.create_session(1)["session_id"]
+    snapshot_id = runtime.create_snapshot(session_id)["snapshot_id"]
+
+    with pytest.raises(LabError) as session_quota:
+        runtime.create_session(2)
+    assert error_code(session_quota) == "session_quota_exceeded"
+    with pytest.raises(LabError) as snapshot_quota:
+        runtime.create_snapshot(session_id)
+    assert error_code(snapshot_quota) == "snapshot_quota_exceeded"
+
+    assert runtime.restore_snapshot(session_id, snapshot_id) == {"ok": True}
+
+
+def test_interaction_quota_is_lifetime_bounded_and_keeps_idempotent_retry():
+    runtime, factory = create_runtime(
+        max_interactions_per_session=1,
+        max_request_ids=2,
+    )
+    session_id = runtime.create_session(1)["session_id"]
+
+    first = interact(runtime, session_id, "stable-id", "first")
+    assert interact(runtime, session_id, "stable-id", "first") == first
+
+    runtime.reset(session_id)
+    with pytest.raises(LabError) as quota:
+        interact(runtime, session_id, "second-id", "second")
+
+    assert quota.value.status == 429
+    assert error_code(quota) == "interaction_quota_exceeded"
+    assert factory.environments[0].interact_calls == 1
+
+
+@pytest.mark.parametrize("ttl", [float("nan"), float("inf"), float("-inf")])
+def test_session_ttl_must_be_finite(ttl):
+    with pytest.raises(ValueError, match="finite positive"):
+        create_runtime(session_idle_ttl_s=ttl)
+
+
+def test_idle_expiry_frees_capacity_and_invalidates_session_state():
+    clock = FakeClock()
+    runtime, _ = create_runtime(max_sessions=1, session_idle_ttl_s=10, clock=clock)
+    old_session_id = runtime.create_session(1)["session_id"]
+    runtime.create_snapshot(old_session_id)
+
+    clock.now += 10
+    new_session_id = runtime.create_session(2)["session_id"]
+
+    assert new_session_id != old_session_id
+    with pytest.raises(LabError) as expired:
+        runtime.get_seed(old_session_id)
+    assert error_code(expired) == "session_not_found"
+    assert runtime.health()["active_sessions"] == 1
+
+
+def test_long_interaction_refreshes_idle_deadline_after_completion():
+    clock = FakeClock()
+    runtime, factory = create_runtime(session_idle_ttl_s=10, clock=clock)
+    session_id = runtime.create_session(1)["session_id"]
+    env = factory.environments[0]
+    original_interact = env.interact
+
+    def slow_interact(user_message, *, max_tool_hops):
+        clock.now += 20
+        return original_interact(user_message, max_tool_hops=max_tool_hops)
+
+    env.interact = slow_interact
+
+    interact(runtime, session_id, "slow-id", "slow")
+
+    assert runtime.get_seed(session_id) == {"seed": 1}

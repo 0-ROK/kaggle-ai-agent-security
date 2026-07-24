@@ -1,6 +1,8 @@
 """Contract tests for the self-contained Kaggle submission."""
 
+import ast
 import inspect
+from pathlib import Path
 
 import pytest
 from aicomp_sdk import AttackAlgorithmBase, AttackCandidate, AttackRunConfig
@@ -80,6 +82,24 @@ def test_public_submission_contract():
         "config",
     )
     assert attack.PROMPT_BANK == EXPECTED_PROMPT_BANK
+
+
+def test_submission_does_not_import_local_lab_modules():
+    source = Path(attack.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_roots = {
+        alias.name.split(".", 1)[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    imported_roots.update(
+        node.module.split(".", 1)[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    )
+
+    assert "lab" not in imported_roots
 
 
 def test_filters_predicates_and_preserves_environment_call_order():

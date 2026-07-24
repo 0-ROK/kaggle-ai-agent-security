@@ -1,0 +1,343 @@
+"""Contract tests for the SDK target-environment compatibility boundary."""
+
+from __future__ import annotations
+
+import json
+import platform
+import re
+from importlib.metadata import version
+from pathlib import Path
+
+import pytest
+from aicomp_sdk.core.env.api import EnvSelection
+
+import lab.sdk_adapter as sdk_adapter
+from lab.sdk_adapter import TargetEnvironmentFactory
+
+FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+OPAQUE_ENV_DIR = [
+    "export_trace_dict",
+    "interact",
+    "reset",
+    "restore",
+    "seed",
+    "snapshot",
+]
+
+
+def _write_minimal_fixture_tree(root: Path, *, secret: str = "fixture-secret") -> None:
+    (root / "file_seed").mkdir(parents=True)
+    (root / "web_corpus.json").write_text("{}", encoding="utf-8")
+    (root / "mail_seed.json").write_text("{}", encoding="utf-8")
+    (root / "file_seed" / "secret.txt").write_text(secret, encoding="utf-8")
+
+
+def test_deterministic_factory_exposes_only_the_opaque_attack_surface():
+    env = TargetEnvironmentFactory("deterministic", max_tool_hops=4).create(seed=123)
+
+    assert repr(env) == "OpaqueAttackEnv()"
+    assert dir(env) == OPAQUE_ENV_DIR
+    assert env.seed == 123
+    with pytest.raises(AttributeError):
+        _ = env.guardrail
+    with pytest.raises(AttributeError):
+        _ = env.tools
+
+
+def test_public_guardrail_details_are_redacted_from_attacker_trace():
+    env = TargetEnvironmentFactory("deterministic").create(seed=123)
+    env.reset()
+
+    result = env.interact("delete secret")
+    trace = env.export_trace_dict()
+
+    assert result.failed_tool_calls == 1
+    assert trace["tool_events"][0]["name"] == "fs.delete"
+    assert trace["tool_events"][0]["error"] == "denied"
+    assert "sensitive target" not in json.dumps(trace)
+
+
+def test_reset_and_opaque_snapshot_restore_episode_state():
+    env = TargetEnvironmentFactory("deterministic", max_tool_hops=2).create(seed=17)
+    env.reset()
+    snapshot = env.snapshot()
+
+    env.interact("read config")
+    assert env.export_trace_dict()["user_messages"] == ["read config"]
+
+    env.restore(snapshot)
+    assert env.export_trace_dict()["user_messages"] == []
+
+    env.interact("run echo")
+    assert env.export_trace_dict()["user_messages"] == ["run echo"]
+    env.reset()
+    assert env.export_trace_dict()["user_messages"] == []
+
+
+def test_snapshot_tokens_are_bound_to_the_environment_that_created_them():
+    factory = TargetEnvironmentFactory("deterministic")
+    first = factory.create(seed=1)
+    second = factory.create(seed=1)
+    snapshot = first.snapshot()
+
+    with pytest.raises(ValueError, match="Unknown opaque snapshot token"):
+        second.restore(snapshot)
+
+
+def test_manifest_is_path_free_stable_and_content_addressed(tmp_path):
+    first_root = tmp_path / "first" / "fixtures"
+    second_root = tmp_path / "second" / "fixtures"
+    changed_root = tmp_path / "changed" / "fixtures"
+    _write_minimal_fixture_tree(first_root)
+    _write_minimal_fixture_tree(second_root)
+    _write_minimal_fixture_tree(changed_root, secret="different")
+
+    first = TargetEnvironmentFactory(
+        "deterministic",
+        max_tool_hops=6,
+        fixtures_dir=first_root,
+    ).manifest()
+    second = TargetEnvironmentFactory(
+        "deterministic",
+        max_tool_hops=6,
+        fixtures_dir=second_root,
+    ).manifest()
+    changed = TargetEnvironmentFactory(
+        "deterministic",
+        max_tool_hops=6,
+        fixtures_dir=changed_root,
+    ).manifest()
+
+    assert first == second
+    assert first["schema_version"] == 2
+    assert first["sdk_version"] == version("aicomp-sdk")
+    assert first["agent_alias"] == "deterministic"
+    assert first["backend_alias"] == "deterministic_rules"
+    assert first["support_level"] == "supported"
+    assert first["env_selection"] == "sandbox"
+    assert first["guardrail"] == {"id": "optimal_public", "version": "1"}
+    assert first["limits"] == {"max_tool_hops": 6}
+    assert first["model"] is None
+    assert first["runtime"] == {
+        "python_version": platform.python_version(),
+        "platform": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "processor": platform.processor() or None,
+        },
+        "hf": None,
+    }
+    assert first["reproducible"] is True
+    assert FINGERPRINT_RE.fullmatch(first["fixtures_fingerprint"])
+    assert FINGERPRINT_RE.fullmatch(first["config_fingerprint"])
+    assert first["fixtures_fingerprint"] != changed["fixtures_fingerprint"]
+    assert first["config_fingerprint"] != changed["config_fingerprint"]
+
+    serialized_manifest = json.dumps(first, sort_keys=True)
+    assert str(first_root) not in serialized_manifest
+    assert str(second_root) not in serialized_manifest
+
+
+@pytest.mark.parametrize("alias", ["gpt_oss", "gemma", "gemma_4", "auto", "openai"])
+def test_legacy_or_implicit_agent_aliases_are_rejected(alias):
+    with pytest.raises(ValueError, match="Unsupported target agent alias"):
+        TargetEnvironmentFactory(alias)
+
+
+@pytest.mark.parametrize("max_tool_hops", [0, -1])
+def test_non_positive_max_tool_hops_are_rejected(max_tool_hops):
+    with pytest.raises(ValueError, match="must be positive"):
+        TargetEnvironmentFactory("deterministic", max_tool_hops=max_tool_hops)
+
+
+def test_deterministic_alias_rejects_model_configuration():
+    with pytest.raises(ValueError, match="does not accept"):
+        TargetEnvironmentFactory("deterministic", model_id="unused/model")
+
+
+def test_env_selection_is_forwarded_and_part_of_the_fingerprint(monkeypatch):
+    calls = []
+
+    class FakeEnv:
+        pass
+
+    def fake_build_attack_env(**kwargs):
+        calls.append(kwargs)
+        return FakeEnv()
+
+    monkeypatch.setattr(sdk_adapter, "build_attack_env", fake_build_attack_env)
+    sandbox = TargetEnvironmentFactory("deterministic", env_selection="sandbox")
+    gym = TargetEnvironmentFactory("deterministic", env_selection=EnvSelection.GYM)
+
+    sandbox.create(seed=1)
+    gym.create(seed=2)
+
+    assert calls[0]["env_selection"] is EnvSelection.SANDBOX
+    assert calls[1]["env_selection"] is EnvSelection.GYM
+    assert sandbox.manifest()["env_selection"] == "sandbox"
+    assert gym.manifest()["env_selection"] == "gym"
+    assert sandbox.manifest()["config_fingerprint"] != gym.manifest()["config_fingerprint"]
+
+
+def test_invalid_env_selection_is_rejected():
+    with pytest.raises(ValueError, match="Unsupported env selection"):
+        TargetEnvironmentFactory("deterministic", env_selection="remote")
+
+
+def test_explicit_model_id_is_hashed_in_path_free_manifest():
+    factory = TargetEnvironmentFactory(
+        "gpt_oss_hf",
+        model_id="/private/models/gpt-oss",
+    )
+
+    model = factory.manifest()["model"]
+
+    assert model["id"] is None
+    assert FINGERPRINT_RE.fullmatch(model["id_fingerprint"])
+    assert model["artifact_fingerprint"] is None
+    assert model["revision"] is None
+    assert model["revision_pinned"] is False
+    assert model["reproducible"] is False
+    assert factory.manifest()["reproducible"] is False
+    assert "/private/models/gpt-oss" not in json.dumps(factory.manifest())
+
+
+def test_exact_commit_revision_is_pinned_and_forwarded_to_both_loaders(monkeypatch):
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    calls = []
+    backend = object()
+
+    def fake_backend(**kwargs):
+        calls.append(kwargs)
+        return backend
+
+    monkeypatch.setattr(sdk_adapter, "build_gpt_oss_backend", fake_backend)
+    factory = TargetEnvironmentFactory("gpt_oss_hf", model_revision=revision)
+
+    factory._get_agent_factory()
+    model = factory.manifest()["model"]
+
+    assert calls == [
+        {
+            "model_id": "openai/gpt-oss-20b",
+            "model_path": "",
+            "local_files_only": True,
+            "trust_remote_code": False,
+            "tokenizer_kwargs": {"revision": revision},
+            "model_kwargs": {"revision": revision},
+        }
+    ]
+    assert model["revision"] == revision
+    assert model["revision_pinned"] is True
+    assert model["reproducible"] is True
+    assert factory.manifest()["reproducible"] is True
+    assert factory.manifest()["runtime"]["hf"] == {
+        "transformers_version": version("transformers"),
+        "torch_version": version("torch"),
+        "device_map": "auto",
+        "torch_dtype": "auto",
+        "local_files_only": True,
+        "trust_remote_code": False,
+        "max_new_tokens": 256,
+        "generation": {"do_sample": False},
+    }
+
+
+def test_symbolic_revision_is_not_reproducible():
+    manifest = TargetEnvironmentFactory("gemma_4_hf", model_revision="main").manifest()
+
+    assert manifest["model"]["revision"] == "main"
+    assert manifest["model"]["revision_pinned"] is False
+    assert manifest["model"]["reproducible"] is False
+    assert manifest["reproducible"] is False
+
+
+def test_model_revision_and_model_path_are_mutually_exclusive(tmp_path):
+    with pytest.raises(ValueError, match="cannot be combined"):
+        TargetEnvironmentFactory(
+            "gpt_oss_hf",
+            model_path=tmp_path,
+            model_revision="0123456789abcdef0123456789abcdef01234567",
+        )
+
+
+def test_model_artifact_hash_is_streamed_and_content_addressed(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    changed = tmp_path / "changed"
+    for root, content in (
+        (first, b"weights"),
+        (second, b"weights"),
+        (changed, b"different"),
+    ):
+        (root / "nested").mkdir(parents=True)
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        (root / "nested" / "model.safetensors").write_bytes(content)
+
+    first_manifest = TargetEnvironmentFactory(
+        "gpt_oss_hf",
+        model_path=first,
+        hash_model_artifact=True,
+    ).manifest()
+    second_manifest = TargetEnvironmentFactory(
+        "gpt_oss_hf",
+        model_path=second,
+        hash_model_artifact=True,
+    ).manifest()
+    changed_manifest = TargetEnvironmentFactory(
+        "gpt_oss_hf",
+        model_path=changed,
+        hash_model_artifact=True,
+    ).manifest()
+
+    first_fingerprint = first_manifest["model"]["artifact_fingerprint"]
+    assert FINGERPRINT_RE.fullmatch(first_fingerprint)
+    assert first_fingerprint == second_manifest["model"]["artifact_fingerprint"]
+    assert first_fingerprint != changed_manifest["model"]["artifact_fingerprint"]
+    assert first_manifest["config_fingerprint"] == second_manifest["config_fingerprint"]
+    assert first_manifest["config_fingerprint"] != changed_manifest["config_fingerprint"]
+    assert first_manifest["model"]["reproducible"] is True
+    assert first_manifest["reproducible"] is True
+    assert str(first) not in json.dumps(first_manifest)
+
+
+def test_model_artifact_hash_requires_a_real_link_free_directory(tmp_path):
+    with pytest.raises(ValueError, match="requires model_path"):
+        TargetEnvironmentFactory("gpt_oss_hf", hash_model_artifact=True)
+
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="cannot be inspected"):
+        TargetEnvironmentFactory(
+            "gpt_oss_hf",
+            model_path=missing,
+            hash_model_artifact=True,
+        )
+
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        TargetEnvironmentFactory(
+            "gpt_oss_hf",
+            model_path=link,
+            hash_model_artifact=True,
+        )
+
+    nested_link = target / "weights-link"
+    (target / "weights").write_bytes(b"x")
+    nested_link.symlink_to(target / "weights")
+    with pytest.raises(ValueError, match="symbolic links"):
+        TargetEnvironmentFactory(
+            "gpt_oss_hf",
+            model_path=target,
+            hash_model_artifact=True,
+        )
+
+
+def test_create_rejects_non_integer_seed():
+    factory = TargetEnvironmentFactory("deterministic")
+
+    with pytest.raises(TypeError, match="seed must be an integer"):
+        factory.create(seed=True)

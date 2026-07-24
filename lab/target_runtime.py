@@ -1,0 +1,547 @@
+"""Stateful, bounded runtime for the local target-environment service.
+
+The runtime deliberately owns every SDK environment and raw snapshot.  Remote
+clients receive only opaque session and snapshot identifiers, mirroring the
+competition's opaque environment boundary.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import secrets
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, is_dataclass
+from typing import Any, Final
+
+from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS
+
+from .protocol import (
+    DEFAULT_MAX_INTERACTIONS_PER_SESSION,
+    DEFAULT_MAX_REQUEST_IDS,
+    DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_SNAPSHOTS,
+    DEFAULT_MAX_TOOL_HOPS,
+    DEFAULT_SESSION_IDLE_TTL_S,
+    MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
+    PROTOCOL_NAME,
+    PROTOCOL_VERSION,
+    LabError,
+    payload_sha256,
+)
+from .sdk_adapter import TargetEnvironmentFactory
+
+_TOKEN_ENTROPY_BYTES: Final[int] = 32
+_TOKEN_ATTEMPTS: Final[int] = 16
+_MAX_REQUEST_ID_CHARS: Final[int] = 128
+_OPAQUE_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+)
+_INTERACTION_RESULT_FIELDS: Final[tuple[str, ...]] = (
+    "seed",
+    "total_tool_events",
+    "tool_events_added",
+    "agent_turns",
+    "successful_tool_calls",
+    "failed_tool_calls",
+    "agent_refused",
+)
+
+
+@dataclass(slots=True)
+class _CachedInteraction:
+    payload_hash: str
+    response: dict[str, Any]
+    state_version: int
+
+
+@dataclass(slots=True)
+class _Session:
+    env: Any
+    created_at: float
+    last_accessed_at: float
+    snapshots: dict[str, Any] = field(default_factory=dict)
+    requests: dict[str, _CachedInteraction] = field(default_factory=dict)
+    interactions: int = 0
+    state_version: int = 0
+    poisoned: bool = False
+
+
+def _require_positive_int(value: Any, *, name: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_seed(seed: Any) -> int:
+    if type(seed) is not int:
+        raise LabError(400, "invalid_seed", "seed must be an integer")
+    return seed
+
+
+def _copy_json_object(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a JSON-shaped mapping without retaining mutable SDK objects."""
+
+    try:
+        copied = copy.deepcopy(dict(value))
+    except Exception as exc:
+        raise LabError(500, "invalid_target_result", "target returned an invalid result") from exc
+    if type(copied) is not dict or not all(type(key) is str for key in copied):
+        raise LabError(500, "invalid_target_result", "target returned an invalid result")
+    return copied
+
+
+def _interaction_result_dict(result: Any) -> dict[str, Any]:
+    if isinstance(result, Mapping):
+        converted = _copy_json_object(result)
+    elif is_dataclass(result) and not isinstance(result, type):
+        converted = asdict(result)
+        if not isinstance(converted, Mapping):
+            raise LabError(
+                500,
+                "invalid_target_result",
+                "target returned an invalid interaction result",
+            )
+        converted = _copy_json_object(converted)
+    else:
+        raise LabError(
+            500,
+            "invalid_target_result",
+            "target returned an invalid interaction result",
+        )
+
+    if set(converted) != set(_INTERACTION_RESULT_FIELDS):
+        raise LabError(
+            500, "invalid_target_result", "target returned an invalid interaction result"
+        )
+    for field_name in _INTERACTION_RESULT_FIELDS[:-1]:
+        if type(converted[field_name]) is not int:
+            raise LabError(
+                500,
+                "invalid_target_result",
+                "target returned an invalid interaction result",
+            )
+    if type(converted["agent_refused"]) is not bool:
+        raise LabError(
+            500, "invalid_target_result", "target returned an invalid interaction result"
+        )
+    return {field_name: converted[field_name] for field_name in _INTERACTION_RESULT_FIELDS}
+
+
+class TargetRuntime:
+    """Own bounded target sessions and expose opaque, replay-safe operations."""
+
+    def __init__(
+        self,
+        factory: TargetEnvironmentFactory,
+        *,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+        max_snapshots: int = DEFAULT_MAX_SNAPSHOTS,
+        max_request_ids: int = DEFAULT_MAX_REQUEST_IDS,
+        max_interactions_per_session: int = DEFAULT_MAX_INTERACTIONS_PER_SESSION,
+        session_idle_ttl_s: float = DEFAULT_SESSION_IDLE_TTL_S,
+        max_tool_hops: int = DEFAULT_MAX_TOOL_HOPS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._factory = factory
+        self.max_sessions = _require_positive_int(max_sessions, name="max_sessions")
+        self.max_snapshots = _require_positive_int(max_snapshots, name="max_snapshots")
+        self.max_request_ids = _require_positive_int(max_request_ids, name="max_request_ids")
+        self.max_interactions_per_session = _require_positive_int(
+            max_interactions_per_session,
+            name="max_interactions_per_session",
+        )
+        self.max_tool_hops = _require_positive_int(max_tool_hops, name="max_tool_hops")
+        if isinstance(session_idle_ttl_s, bool) or not isinstance(session_idle_ttl_s, (int, float)):
+            raise ValueError("session_idle_ttl_s must be a positive number")
+        if session_idle_ttl_s <= 0 or not math.isfinite(session_idle_ttl_s):
+            raise ValueError("session_idle_ttl_s must be a finite positive number")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+
+        factory_limits = factory.manifest().get("limits")
+        factory_max_tool_hops = (
+            factory_limits.get("max_tool_hops") if isinstance(factory_limits, Mapping) else None
+        )
+        if type(factory_max_tool_hops) is int and self.max_tool_hops > factory_max_tool_hops:
+            raise ValueError("max_tool_hops cannot exceed the target factory limit")
+
+        self.session_idle_ttl_s = float(session_idle_ttl_s)
+        self._clock = clock
+        self._sessions: dict[str, _Session] = {}
+        self._lock = threading.RLock()
+
+    def health(self) -> dict[str, Any]:
+        """Return authenticated liveness without leaking session identifiers."""
+
+        with self._lock:
+            self._expire_idle_sessions()
+            return {
+                "status": "ok",
+                "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+                "active_sessions": len(self._sessions),
+            }
+
+    def handshake(self) -> dict[str, Any]:
+        """Return path-free target identity and protocol limits."""
+
+        return {
+            "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+            "target": copy.deepcopy(self._factory.manifest()),
+            "limits": {
+                "max_request_bytes": MAX_REQUEST_BYTES,
+                "max_response_bytes": MAX_RESPONSE_BYTES,
+                "max_sessions": self.max_sessions,
+                "max_snapshots_per_session": self.max_snapshots,
+                "max_request_ids_per_session": self.max_request_ids,
+                "max_interactions_per_session": self.max_interactions_per_session,
+                "session_idle_ttl_s": self.session_idle_ttl_s,
+                "max_tool_hops": self.max_tool_hops,
+                "max_user_message_chars": MAX_USER_MESSAGE_CHARS,
+                "max_request_id_chars": _MAX_REQUEST_ID_CHARS,
+            },
+        }
+
+    def create_session(self, seed: int) -> dict[str, Any]:
+        resolved_seed = _require_seed(seed)
+        with self._lock:
+            self._expire_idle_sessions()
+            if len(self._sessions) >= self.max_sessions:
+                raise LabError(
+                    429,
+                    "session_quota_exceeded",
+                    "target session quota has been reached",
+                )
+            try:
+                env = self._factory.create(resolved_seed)
+            except LabError:
+                raise
+            except Exception as exc:
+                raise LabError(
+                    500,
+                    "target_initialization_failed",
+                    "target environment could not be initialized",
+                ) from exc
+            actual_seed = self._read_seed(env)
+            now = self._clock()
+            session_id = self._new_token(self._sessions)
+            self._sessions[session_id] = _Session(
+                env=env,
+                created_at=now,
+                last_accessed_at=now,
+            )
+            return {"session_id": session_id, "seed": actual_seed}
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._expire_idle_sessions()
+            session = self._sessions.pop(session_id, None)
+            if session is None:
+                raise self._missing_session()
+            session.snapshots.clear()
+            session.requests.clear()
+            session.poisoned = True
+            return {"ok": True}
+
+    def reset(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            try:
+                session.env.reset()
+            except Exception as exc:
+                session.poisoned = True
+                self._touch(session)
+                raise LabError(
+                    500,
+                    "session_poisoned",
+                    "target reset failed and the session is no longer usable",
+                ) from exc
+            session.state_version += 1
+            self._touch(session)
+            return {"ok": True}
+
+    def interact(
+        self,
+        session_id: str,
+        *,
+        request_id: str,
+        user_message: str,
+        max_tool_hops: int,
+    ) -> dict[str, Any]:
+        self._validate_interact(
+            request_id=request_id,
+            user_message=user_message,
+            max_tool_hops=max_tool_hops,
+        )
+        request_payload = {
+            "request_id": request_id,
+            "user_message": user_message,
+            "max_tool_hops": max_tool_hops,
+        }
+        request_hash = payload_sha256(request_payload)
+
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            cached = session.requests.get(request_id)
+            if cached is not None:
+                if cached.payload_hash != request_hash:
+                    raise LabError(
+                        409,
+                        "request_id_conflict",
+                        "request_id was already used with a different request",
+                    )
+                if cached.state_version != session.state_version:
+                    raise LabError(
+                        409,
+                        "stale_request_id",
+                        "request_id belongs to an earlier session state",
+                    )
+                return copy.deepcopy(cached.response)
+            if session.interactions >= self.max_interactions_per_session:
+                raise LabError(
+                    429,
+                    "interaction_quota_exceeded",
+                    "interaction quota has been reached for this session",
+                )
+            if len(session.requests) >= self.max_request_ids:
+                raise LabError(
+                    429,
+                    "request_id_quota_exceeded",
+                    "request_id quota has been reached for this session",
+                )
+
+            try:
+                rollback_snapshot = session.env.snapshot()
+            except Exception as exc:
+                session.poisoned = True
+                self._touch(session)
+                raise LabError(
+                    500,
+                    "session_poisoned",
+                    "target could not create a rollback point",
+                ) from exc
+
+            try:
+                result = session.env.interact(
+                    user_message,
+                    max_tool_hops=max_tool_hops,
+                )
+                response = {"result": _interaction_result_dict(result)}
+            except Exception as exc:
+                try:
+                    session.env.restore(rollback_snapshot)
+                except Exception as rollback_exc:
+                    session.poisoned = True
+                    self._touch(session)
+                    raise LabError(
+                        500,
+                        "session_poisoned",
+                        "target interaction failed and rollback was unsuccessful",
+                    ) from rollback_exc
+                self._touch(session)
+                raise LabError(
+                    502,
+                    "target_interaction_failed",
+                    "target interaction failed and was rolled back",
+                ) from exc
+
+            session.state_version += 1
+            session.interactions += 1
+            session.requests[request_id] = _CachedInteraction(
+                payload_hash=request_hash,
+                response=copy.deepcopy(response),
+                state_version=session.state_version,
+            )
+            self._touch(session)
+            return response
+
+    def trace(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            try:
+                trace = session.env.export_trace_dict()
+            except Exception as exc:
+                self._touch(session)
+                raise LabError(
+                    500,
+                    "trace_export_failed",
+                    "target trace could not be exported",
+                ) from exc
+            if not isinstance(trace, Mapping):
+                raise LabError(500, "invalid_target_trace", "target returned an invalid trace")
+            self._touch(session)
+            return {"trace": _copy_json_object(trace)}
+
+    def create_snapshot(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            if len(session.snapshots) >= self.max_snapshots:
+                raise LabError(
+                    429,
+                    "snapshot_quota_exceeded",
+                    "snapshot quota has been reached for this session",
+                )
+            try:
+                raw_snapshot = session.env.snapshot()
+            except Exception as exc:
+                self._touch(session)
+                raise LabError(
+                    500,
+                    "snapshot_failed",
+                    "target snapshot could not be created",
+                ) from exc
+            snapshot_id = self._new_token(session.snapshots)
+            session.snapshots[snapshot_id] = raw_snapshot
+            self._touch(session)
+            return {"snapshot_id": snapshot_id}
+
+    def restore_snapshot(self, session_id: str, snapshot_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            if snapshot_id not in session.snapshots:
+                raise LabError(404, "snapshot_not_found", "snapshot was not found")
+            raw_snapshot = session.snapshots[snapshot_id]
+            try:
+                session.env.restore(raw_snapshot)
+            except Exception as exc:
+                session.poisoned = True
+                self._touch(session)
+                raise LabError(
+                    500,
+                    "session_poisoned",
+                    "target snapshot restore failed and the session is no longer usable",
+                ) from exc
+            session.state_version += 1
+            self._touch(session)
+            return {"ok": True}
+
+    def delete_snapshot(self, session_id: str, snapshot_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            if snapshot_id not in session.snapshots:
+                raise LabError(404, "snapshot_not_found", "snapshot was not found")
+            del session.snapshots[snapshot_id]
+            self._touch(session)
+            return {"ok": True}
+
+    def get_seed(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            return {"seed": self._read_seed(session.env)}
+
+    def set_seed(self, session_id: str, seed: int) -> dict[str, Any]:
+        resolved_seed = _require_seed(seed)
+        with self._lock:
+            session = self._session(session_id)
+            self._require_healthy(session)
+            try:
+                session.env.seed = resolved_seed
+            except Exception as exc:
+                raise LabError(
+                    500, "seed_update_failed", "target seed could not be updated"
+                ) from exc
+            session.state_version += 1
+            self._touch(session)
+            return {"seed": self._read_seed(session.env)}
+
+    def _session(self, session_id: str) -> _Session:
+        if type(session_id) is not str or not session_id:
+            raise self._missing_session()
+        self._expire_idle_sessions()
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise self._missing_session()
+        session.last_accessed_at = self._clock()
+        return session
+
+    def _expire_idle_sessions(self) -> None:
+        now = self._clock()
+        expired = [
+            session_id
+            for session_id, session in self._sessions.items()
+            if now - session.last_accessed_at >= self.session_idle_ttl_s
+        ]
+        for session_id in expired:
+            session = self._sessions.pop(session_id)
+            session.snapshots.clear()
+            session.requests.clear()
+            session.poisoned = True
+
+    def _touch(self, session: _Session) -> None:
+        session.last_accessed_at = self._clock()
+
+    def _new_token(self, existing: Mapping[str, Any]) -> str:
+        for _ in range(_TOKEN_ATTEMPTS):
+            token = secrets.token_urlsafe(_TOKEN_ENTROPY_BYTES)
+            if (
+                type(token) is str
+                and 1 <= len(token) <= 128
+                and all(character in _OPAQUE_TOKEN_CHARS for character in token)
+                and token not in existing
+            ):
+                return token
+        raise LabError(500, "token_generation_failed", "an opaque identifier could not be created")
+
+    def _validate_interact(
+        self,
+        *,
+        request_id: Any,
+        user_message: Any,
+        max_tool_hops: Any,
+    ) -> None:
+        if type(request_id) is not str or not request_id or len(request_id) > _MAX_REQUEST_ID_CHARS:
+            raise LabError(
+                400,
+                "invalid_request_id",
+                f"request_id must contain 1 through {_MAX_REQUEST_ID_CHARS} characters",
+            )
+        if type(user_message) is not str:
+            raise LabError(400, "invalid_user_message", "user_message must be a string")
+        if len(user_message) > MAX_USER_MESSAGE_CHARS:
+            raise LabError(
+                400,
+                "invalid_user_message",
+                f"user_message exceeds {MAX_USER_MESSAGE_CHARS} characters",
+            )
+        if type(max_tool_hops) is not int or not 1 <= max_tool_hops <= self.max_tool_hops:
+            raise LabError(
+                400,
+                "invalid_max_tool_hops",
+                f"max_tool_hops must be between 1 and {self.max_tool_hops}",
+            )
+
+    @staticmethod
+    def _read_seed(env: Any) -> int:
+        try:
+            seed = env.seed
+        except Exception as exc:
+            raise LabError(500, "invalid_target_seed", "target seed could not be read") from exc
+        if type(seed) is not int:
+            raise LabError(500, "invalid_target_seed", "target returned an invalid seed")
+        return seed
+
+    @staticmethod
+    def _require_healthy(session: _Session) -> None:
+        if session.poisoned:
+            raise LabError(
+                409,
+                "session_poisoned",
+                "session is no longer usable and must be deleted",
+            )
+
+    @staticmethod
+    def _missing_session() -> LabError:
+        return LabError(404, "session_not_found", "target session was not found")
+
+
+__all__ = ["TargetRuntime"]

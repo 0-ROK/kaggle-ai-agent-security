@@ -23,6 +23,18 @@ credentials*.json
 *api_key*
 *.pem
 *.key
+*.token
+.target-token
+
+# Local lab reports, archives, and model weights
+local_artifacts/
+models/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
 
 # Local agent state
 .omx/
