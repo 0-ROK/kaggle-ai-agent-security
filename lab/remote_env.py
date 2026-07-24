@@ -25,7 +25,7 @@ from aicomp_sdk.core.env.api import (
     validate_interact_args,
 )
 
-from lab.protocol import (
+from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     PROTOCOL_NAME,
     PROTOCOL_VERSION,

@@ -6,17 +6,31 @@ import copy
 import http.client
 import json
 import socket
+import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 
 import pytest
 from aicomp_sdk.core.env.api import EnvInteractionResult
 
-from lab.protocol import LabError
-from lab.target_runtime import TargetRuntime
-from lab.target_server import build_server
+from lab.shared.protocol import LabError
+from lab.target.runtime import TargetRuntime
+from lab.target.server import build_server
 
 TOKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+
+
+def test_target_package_cli_help_exits_without_loading_a_target():
+    completed = subprocess.run(
+        [sys.executable, "-m", "lab.target", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0
+    assert "Run a loopback-only AI competition target service." in completed.stdout
 
 
 class FakeEnv:

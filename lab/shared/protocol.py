@@ -1,4 +1,4 @@
-"""Shared, dependency-free protocol primitives for the local target service."""
+"""Shared, dependency-free protocol primitives for both local lab processes."""
 
 from __future__ import annotations
 

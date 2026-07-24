@@ -7,8 +7,8 @@ import copy
 import pytest
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
-from lab.protocol import LabError
-from lab.target_runtime import TargetRuntime
+from lab.shared.protocol import LabError
+from lab.target.runtime import TargetRuntime
 
 
 class FakeClock:

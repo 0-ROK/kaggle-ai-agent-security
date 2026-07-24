@@ -19,7 +19,7 @@ from lab.attacker import (
     run_attack,
     validate_candidates,
 )
-from lab.sdk_adapter import TargetEnvironmentFactory
+from lab.target.adapter import TargetEnvironmentFactory
 
 
 def test_load_attack_class_imports_the_submission_entrypoint(tmp_path: Path):

@@ -5,11 +5,11 @@ import urllib.error
 
 import pytest
 
-from lab.protocol import PROTOCOL_NAME, PROTOCOL_VERSION
 from lab.remote_env import RemoteTargetClient, RemoteTargetError
-from lab.sdk_adapter import TargetEnvironmentFactory
-from lab.target_runtime import TargetRuntime
-from lab.target_server import build_server
+from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION
+from lab.target.adapter import TargetEnvironmentFactory
+from lab.target.runtime import TargetRuntime
+from lab.target.server import build_server
 
 TOKEN = "abcdefghijklmnopqrstuvwxyzABCDE1234567890-_"
 

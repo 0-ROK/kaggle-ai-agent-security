@@ -1,4 +1,4 @@
-"""Contract tests for the SDK target-environment compatibility boundary."""
+"""Contract tests for the isolated target SDK compatibility adapter."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from aicomp_sdk.core.env.api import EnvSelection
 
-import lab.sdk_adapter as sdk_adapter
-from lab.sdk_adapter import TargetEnvironmentFactory
+import lab.target.adapter as sdk_adapter
+from lab.target.adapter import TargetEnvironmentFactory
 
 FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 OPAQUE_ENV_DIR = [

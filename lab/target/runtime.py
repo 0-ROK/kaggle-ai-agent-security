@@ -18,7 +18,7 @@ from typing import Any, Final
 
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS
 
-from .protocol import (
+from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
     DEFAULT_MAX_SESSIONS,
@@ -32,7 +32,8 @@ from .protocol import (
     LabError,
     payload_sha256,
 )
-from .sdk_adapter import TargetEnvironmentFactory
+
+from .adapter import TargetEnvironmentFactory
 
 _TOKEN_ENTROPY_BYTES: Final[int] = 32
 _TOKEN_ATTEMPTS: Final[int] = 16

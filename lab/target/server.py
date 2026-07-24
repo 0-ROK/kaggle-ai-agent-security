@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from .protocol import (
+from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
     DEFAULT_MAX_SESSIONS,
@@ -30,8 +30,9 @@ from .protocol import (
     validate_exact_fields,
     validate_token,
 )
-from .sdk_adapter import TargetEnvironmentFactory
-from .target_runtime import TargetRuntime
+
+from .adapter import TargetEnvironmentFactory
+from .runtime import TargetRuntime
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _CLIENT_IO_TIMEOUT_S: Final[float] = 30.0

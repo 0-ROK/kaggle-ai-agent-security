@@ -18,9 +18,9 @@ from lab.attacker import (
     run_attack,
 )
 from lab.remote_env import RemoteTargetClient
-from lab.sdk_adapter import TargetEnvironmentFactory
-from lab.target_runtime import TargetRuntime
-from lab.target_server import build_server
+from lab.target.adapter import TargetEnvironmentFactory
+from lab.target.runtime import TargetRuntime
+from lab.target.server import build_server
 
 TOKEN = "abcdefghijklmnopqrstuvwxyzABCDE1234567890-_"
 

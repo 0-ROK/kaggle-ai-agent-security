@@ -1,3 +1,5 @@
+"""Tests for the protocol shared by the runner and target processes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,8 +8,8 @@ import stat
 
 import pytest
 
-from lab import protocol
-from lab.protocol import LabError
+from lab.shared import protocol
+from lab.shared.protocol import LabError
 
 
 def assert_lab_error(
