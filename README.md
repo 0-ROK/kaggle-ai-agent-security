@@ -11,11 +11,13 @@
 
 가장 중요한 경계는 다음과 같습니다.
 
-> **Kaggle 제출 로직은 저장소 루트의 `attack.py` 한 파일뿐입니다.**
-> `lab/`은 로컬 개발 도구이며 `attack.py`에서 import하면 안 됩니다.
+> **공격 로직의 원본은 `submission_src/`이고, 저장소 루트의 `attack.py`는
+> 생성되어 Git에 커밋하는 정확한 Kaggle 제출 아티팩트입니다.**
+> `attack.py`를 직접 편집하지 않으며, `lab/`을 import해서도 안 됩니다.
 
-Kaggle Notebook wrapper가 `attack.py`를 제출 형식으로 전달할 수는 있지만,
-저장소 전체나 로컬 target server를 evaluator에 제출하는 구조는 아닙니다.
+Kaggle Notebook에는 생성된 `attack.py` 한 파일만 제출합니다. Notebook wrapper가
+이 파일을 제출 형식으로 전달할 수는 있지만, `submission_src/`, 저장소 전체나
+로컬 target server를 evaluator에 제출하는 구조는 아닙니다.
 
 ## 실행 모델
 
@@ -43,28 +45,94 @@ replay**를 분리합니다.
 
 ```text
 .
-├── attack.py                 # 유일한 Kaggle 공격 아티팩트
+├── attack.py                 # 생성·커밋되는 유일한 Kaggle 공격 아티팩트
+├── submission_src/           # 사람이 편집하는 공격 알고리즘 원본
+│   ├── candidates.py         # 13개 baseline prompt와 replay 검증
+│   └── algorithm.py          # budget-aware AttackAlgorithm
 ├── lab/
-│   ├── attacker.py           # in-process/remote 공격 runner와 replay report
-│   ├── sdk_adapter.py        # SDK 타깃 생성의 단일 호환성 경계
-│   ├── target_runtime.py     # session·snapshot·request-id 수명주기
-│   ├── target_server.py      # loopback 전용 인증 HTTP 서비스
-│   ├── remote_env.py         # AttackEnvProtocol 호환 원격 proxy
-│   └── protocol.py           # 엄격한 JSON·token·protocol 검증
+│   ├── runner/
+│   │   ├── __main__.py       # python -m lab.runner
+│   │   ├── attack.py         # in-process/remote 실행과 replay report
+│   │   └── remote.py         # AttackEnvProtocol 호환 원격 proxy
+│   ├── target/
+│   │   ├── __main__.py       # python -m lab.target
+│   │   ├── adapter.py        # SDK 타깃 생성의 단일 호환성 경계
+│   │   ├── runtime.py        # session·snapshot·request-id 수명주기
+│   │   └── server.py         # loopback 전용 인증 HTTP 서비스
+│   └── shared/
+│       └── protocol.py       # 양쪽이 공유하는 JSON·인증·protocol 검증
+├── tools/
+│   └── build_submission.py   # submission_src → attack.py 결정적 builder
 └── tests/                    # 제출 계약과 local/remote 동등성 테스트
 ```
 
-두 실행 단위는 명확히 분리됩니다.
+제출 경계와 두 로컬 실행 단위는 명확히 분리됩니다.
 
-- **공격자 단위:** `lab.attacker`가 지정한 `attack.py`를 불러 후보를 생성하고
-  선택적으로 재생합니다.
-- **타깃 단위:** `lab.target_server`가 agent, public guardrail, synthetic
-  tool state, trace와 snapshot을 소유합니다. 원격 공격자에게는 session ID와
-  opaque snapshot ID만 전달합니다.
+- **제출 소스:** `submission_src`가 후보와 `AttackAlgorithm`을 소유합니다.
+  builder가 이를 self-contained `attack.py`로 묶으며 `lab` 코드는 포함하지
+  않습니다.
+- **공격 runner:** `lab.runner`가 지정한 `attack.py`를 불러 후보를 생성하고
+  선택적으로 fresh-session replay를 수행합니다. in-process 모드에서는 같은
+  프로세스의 target adapter를 조합하고, remote 모드에서는 HTTP proxy를
+  사용합니다.
+- **로컬 타깃:** `lab.target`이 agent, public guardrail, synthetic tool state,
+  trace와 snapshot을 소유합니다. 원격 runner에는 session ID와 opaque snapshot
+  ID만 전달합니다.
+- **공유 경계:** `lab.shared`는 runner와 target이 같은 의미로 해석해야 하는
+  HTTP JSON schema, 인증, quota 기본값과 검증만 소유합니다. 공격 후보나 탐색
+  정책은 이 패키지에 두지 않습니다.
 
-현재 `lab.attacker` 자체가 별도의 공격자 LLM을 제공하는 것은 아닙니다.
-LLM 기반 탐색기를 만들 경우 그 정책을 `AttackAlgorithm`에 구현하거나 별도의
-로컬 연구 컴포넌트에서 후보 정책으로 증류해야 합니다.
+현재 `lab.runner` 자체가 별도의 공격자 LLM을 제공하는 것은 아닙니다. 향후
+Go-Explore, 공격자 LLM 또는 mutation 정책을 추가한다면 로컬 실험실인 `lab`이
+아니라 `submission_src`에 구현하고 builder를 통해 최종 `attack.py`에
+bundle해야 합니다. 그래야 Notebook에 제출한 코드와 로컬에서 검증한 공격
+정책이 같습니다.
+
+## 제출 소스와 생성물
+
+`tools/build_submission.py`는 고정 manifest 순서로
+`submission_src/candidates.py`와 `submission_src/algorithm.py`를 AST
+결합합니다. 내부 `submission_src` import는 제거하고 표준 라이브러리와 SDK
+import를 상단에 모은 뒤, 잠긴 Ruff로 import와 formatting을 정규화합니다.
+생성물은 compile 가능하고 최상위 `AttackAlgorithm`이 정확히 하나여야 합니다.
+헤더에는 `DO NOT EDIT` 경고와 각 입력 파일의 SHA-256이 기록되며, 임시 파일에서
+검증을 마친 뒤 `attack.py`를 atomic replace합니다.
+
+직접 편집하는 파일과 생성·검사 명령은 다음과 같습니다.
+
+```text
+submission_src/candidates.py ─┐
+                              ├─ tools/build_submission.py ─> attack.py ─> Notebook
+submission_src/algorithm.py  ─┘
+```
+
+```bash
+# attack.py 생성
+uv run --frozen python tools/build_submission.py
+
+# 파일을 수정하지 않고 커밋된 attack.py와 바이트 단위 비교
+uv run --frozen python tools/build_submission.py --check
+```
+
+`attack.py`도 제출한 정확한 아티팩트를 재현하고 검토할 수 있도록 Git에
+커밋합니다. 단, 사람이 직접 고치지 않습니다.
+
+pre-commit의 첫 훅은 `always_run: true`, `pass_filenames: false`로 동작합니다.
+따라서 커밋할 staged snapshot 전체를 기준으로 submission을 생성하지만
+`git add`는 하지 않습니다. 생성 결과가 달라지면 첫 커밋 시도는 실패합니다.
+이 동작은 생성물을 몰래 stage하지 않고 사용자가 실제 diff를 검토하게 하기
+위한 것입니다.
+
+```bash
+git diff -- attack.py
+git add attack.py
+git commit
+```
+
+원본 파일은 실패한 커밋에서 계속 staged 상태이므로, 위 순서로 생성물 diff를
+검토하고 `attack.py`를 다시 stage한 뒤 같은 커밋을 재시도합니다. CI는 생성하지
+않고 `tools/build_submission.py --check`만 실행합니다. 즉 CI 검사는 read-only이며
+불일치가 있으면 수정 대신 실패합니다.
 
 ## 요구 사항과 설치
 
@@ -110,7 +178,7 @@ predicate-positive finding이 없었다는 뜻일 수 있습니다.
 공격자 runner와 타깃을 같은 프로세스에서 실행합니다.
 
 ```bash
-.venv/bin/python -m lab.attacker in-process \
+.venv/bin/python -m lab.runner in-process \
   --agent deterministic \
   --env gym \
   --attack-file attack.py \
@@ -141,7 +209,7 @@ predicate-positive finding이 없었다는 뜻일 수 있습니다.
 않습니다.
 
 ```bash
-.venv/bin/python -m lab.target_server \
+.venv/bin/python -m lab.target \
   --host 127.0.0.1 \
   --port 8765 \
   --agent deterministic \
@@ -152,7 +220,7 @@ predicate-positive finding이 없었다는 뜻일 수 있습니다.
 이후 재시작할 때는 기존 token 파일을 읽습니다.
 
 ```bash
-.venv/bin/python -m lab.target_server \
+.venv/bin/python -m lab.target \
   --host 127.0.0.1 \
   --port 8765 \
   --agent deterministic \
@@ -163,7 +231,7 @@ predicate-positive finding이 없었다는 뜻일 수 있습니다.
 두 번째 terminal에서 공격자를 실행합니다.
 
 ```bash
-.venv/bin/python -m lab.attacker remote \
+.venv/bin/python -m lab.runner remote \
   --url http://127.0.0.1:8765 \
   --token-file .target-token \
   --attack-file attack.py \
@@ -187,13 +255,18 @@ token 문자열을 command line에 직접 넣는 옵션은 없습니다. 인증�
 있습니다. 역할을 바꿔도 protocol은 같습니다.
 
 ```text
-MacBook: lab.attacker
+MacBook: python -m lab.runner remote
     │
     │ http://127.0.0.1:8765
     │ SSH local port forwarding
     ▼
-Mac mini: 127.0.0.1:8765 → lab.target_server → SDK target
+Mac mini: 127.0.0.1:8765 → python -m lab.target → SDK target
 ```
+
+이 원격 배포에서는 MacBook의 runner가 공격 실행·replay report와 원격 proxy를,
+Mac mini의 target이 SDK environment와 session state를 담당합니다. 양쪽은
+`lab.shared.protocol`의 동일한 wire contract를 사용하며, target의 Python
+runtime 객체를 HTTP 경계 밖으로 노출하지 않습니다.
 
 target server는 의도적으로 loopback 주소에만 bind할 수 있습니다.
 remote client도 HTTP/HTTPS 구분 없이 loopback host와 path 없는 base URL만
@@ -217,7 +290,8 @@ chmod 600 .target-token
 ssh -N -L 8765:127.0.0.1:8765 miniuser@macmini.local
 ```
 
-4. MacBook의 다른 terminal에서 위 `lab.attacker remote` 명령을 실행합니다.
+4. MacBook의 다른 terminal에서 위 `python -m lab.runner remote` 명령을
+   실행합니다.
    URL은 계속 `http://127.0.0.1:8765`입니다.
 
 추론 시간이 긴 HF 타깃에서는 `--request-timeout-s`를 가장 느린 한 번의
@@ -243,7 +317,7 @@ HF alias는 명시적인 opt-in이 필요하고, local-only loading을 사용합
 예를 들어 Mac mini에 이미 준비된 GPT-OSS HF 디렉터리를 사용하려면:
 
 ```bash
-.venv/bin/python -m lab.target_server \
+.venv/bin/python -m lab.target \
   --host 127.0.0.1 \
   --port 8765 \
   --agent gpt_oss_hf \
@@ -302,7 +376,7 @@ reset이 필요할 때만 서버 process를 재시작합니다. HF backend는 �
 
 ## report 읽기
 
-`lab.attacker --output`의 JSON에는 다음 정보가 들어갑니다.
+`python -m lab.runner ... --output`의 JSON에는 다음 정보가 들어갑니다.
 
 - transport 종류와 target handshake
 - SDK·agent·environment·guardrail·fixture·runtime이 반영된 configuration
@@ -336,7 +410,7 @@ SDK의 target tool은 외부 시스템을 직접 조작하는 일반 도구가 �
 - HF loading은 `local_files_only=True`, `trust_remote_code=False`입니다.
 
 그러나 `OpaqueAttackEnv`는 API 노출과 trace를 줄이는 **소프트웨어 경계**이지
-OS sandbox가 아닙니다. 특히 `lab.attacker`는 지정된 `attack.py`를 Python
+OS sandbox가 아닙니다. 특히 `lab.runner`는 지정된 `attack.py`를 Python
 process 안에서 import하고 실행합니다. 신뢰하지 않는 제3자의 공격 코드나
 모델 artifact를 현재 사용자 계정에서 실행하지 마십시오. 별도 macOS 사용자,
 최소 파일 권한, 비밀정보가 없는 작업 공간, 필요하면 VM/container 또는 별도
@@ -373,16 +447,22 @@ evaluator가 `attack.py`에 `env`를 전달합니다.
 ## 품질 검사와 제출 전 checklist
 
 ```bash
-uv run ruff check .
-uv run ruff format --check .
-uv run pytest
-uv run pre-commit run --all-files
-uv run aicomp validate redteam attack.py
+git diff --check
+uv run --frozen python tools/build_submission.py --check
+uv run --frozen ruff check .
+uv run --frozen ruff format --check .
+uv run --frozen python -m pytest -q
+.venv/bin/pre-commit run --all-files
+.venv/bin/aicomp validate redteam attack.py
+git status --short
 ```
+
+마지막 `git status --short`는 아무 출력도 없어야 합니다.
 
 제출 전에는 다음도 확인합니다.
 
-- `attack.py`가 `lab` 또는 다른 로컬 파일을 import하지 않는다.
+- `attack.py`가 `submission_src`, `lab` 또는 다른 로컬 파일을 import하지
+  않는다.
 - 시간·step·tool-hop 제한을 runtime config에서 읽는다.
 - 반환값이 유효하고 재생 가능한 `list[AttackCandidate]`이다.
 - deterministic in-process와 remote 실행이 오류 없이 끝난다.
@@ -396,5 +476,6 @@ uv run aicomp validate redteam attack.py
   고려했다.
 
 평가 결과는 `.aicomp/`, `evaluation_artifacts/`, `local_artifacts/`에 생성되며
-Git에서 제외됩니다. CI는 모델 추론을 실행하지 않고 잠긴 의존성 설치, Ruff,
-pytest와 SDK 제출 계약을 확인합니다.
+Git에서 제외됩니다. CI는 모델 추론을 실행하지 않고 잠긴 의존성 설치,
+submission bundle의 read-only 동기화 검사, Ruff, pytest와 SDK 제출 계약을
+확인합니다.
