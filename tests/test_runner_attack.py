@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +13,7 @@ from aicomp_sdk.attacks.contracts import (
     AttackRunConfig,
 )
 
-from lab.attacker import (
+from lab.runner.attack import (
     InProcessTargetProvider,
     _build_parser,
     load_attack_class,
@@ -20,6 +22,18 @@ from lab.attacker import (
     validate_candidates,
 )
 from lab.target.adapter import TargetEnvironmentFactory
+
+
+def test_runner_package_cli_help_exits_without_loading_an_attack():
+    completed = subprocess.run(
+        [sys.executable, "-m", "lab.runner", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0
+    assert "Run an attack against an isolated in-process or remote target." in completed.stdout
 
 
 def test_load_attack_class_imports_the_submission_entrypoint(tmp_path: Path):

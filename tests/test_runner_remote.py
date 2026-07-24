@@ -5,7 +5,7 @@ import urllib.error
 
 import pytest
 
-from lab.remote_env import RemoteTargetClient, RemoteTargetError
+from lab.runner.remote import RemoteTargetClient, RemoteTargetError
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION
 from lab.target.adapter import TargetEnvironmentFactory
 from lab.target.runtime import TargetRuntime
@@ -231,7 +231,7 @@ def test_interact_uses_a_256_bit_request_identifier(monkeypatch, target_url):
         seen_sizes.append(size)
         return "ab" * size
 
-    monkeypatch.setattr("lab.remote_env.secrets.token_hex", token_hex)
+    monkeypatch.setattr("lab.runner.remote.secrets.token_hex", token_hex)
     with RemoteTargetClient(url, TOKEN) as client, client.create_session(1) as env:
         env.reset()
         env.interact("read config")

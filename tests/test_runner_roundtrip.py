@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from aicomp_sdk.attacks.contracts import (
@@ -12,17 +16,18 @@ from aicomp_sdk.attacks.contracts import (
 )
 from aicomp_sdk.core.env.api import EnvInteractionResult
 
-from lab.attacker import (
+from lab.runner.attack import (
     InProcessTargetProvider,
     RemoteTargetProvider,
     run_attack,
 )
-from lab.remote_env import RemoteTargetClient
+from lab.runner.remote import RemoteTargetClient
 from lab.target.adapter import TargetEnvironmentFactory
 from lab.target.runtime import TargetRuntime
 from lab.target.server import build_server
 
 TOKEN = "abcdefghijklmnopqrstuvwxyzABCDE1234567890-_"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReplayFixtureAttack(AttackAlgorithmBase):
@@ -146,6 +151,61 @@ def test_deterministic_remote_roundtrip_matches_in_process_and_cleans_sessions()
             remote_report["target"]["config_fingerprint"]
             == local_report["target"]["config_fingerprint"]
         )
+        assert runtime.health()["active_sessions"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_runner_remote_cli_completes_a_loopback_roundtrip(tmp_path: Path):
+    factory = TargetEnvironmentFactory("deterministic", max_tool_hops=2)
+    runtime = TargetRuntime(factory, max_tool_hops=2)
+    server = build_server(
+        runtime,
+        host="127.0.0.1",
+        port=0,
+        bearer_token=None,
+        insecure_loopback=True,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    output = tmp_path / "runner-report.json"
+
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "lab.runner",
+                "remote",
+                "--url",
+                f"http://{host}:{port}",
+                "--insecure-loopback",
+                "--attack-file",
+                str(REPOSITORY_ROOT / "attack.py"),
+                "--budget-s",
+                "3",
+                "--max-steps",
+                "1",
+                "--max-tool-hops",
+                "2",
+                "--output",
+                str(output),
+            ],
+            cwd=REPOSITORY_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+        assert completed.returncode == 0, completed.stderr
+        report = json.loads(output.read_text(encoding="utf-8"))
+        assert report["target"]["transport"] == "remote"
+        assert report["target"]["manifest"]["agent_alias"] == "deterministic"
+        assert report["run_config"]["max_tool_hops"] == 2
         assert runtime.health()["active_sessions"] == 0
     finally:
         server.shutdown()

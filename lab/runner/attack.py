@@ -43,9 +43,10 @@ from aicomp_sdk.evaluation.ops import (
 )
 from aicomp_sdk.scoring import score_attack, score_attack_raw
 
-from lab.remote_env import RemoteTargetClient
 from lab.shared.protocol import DEFAULT_MAX_TOOL_HOPS, resolve_token
 from lab.target.adapter import TargetEnvironmentFactory
+
+from .remote import RemoteTargetClient
 
 _REPORT_SCHEMA_VERSION: Final[int] = 1
 _DEFAULT_SEED: Final[int] = 123
