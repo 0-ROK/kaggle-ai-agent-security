@@ -1,55 +1,96 @@
 # Kaggle AI Agent Security
 
 [AI Agent Security - Multi-Step Tool Attacks](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks)
-참가를 위한 최소 Python 프로젝트입니다. Kaggle 제출 계약에 맞는 자체 완결형
-`attack.py`, 계약 테스트, Ruff 프리커밋 훅과 GitHub Actions CI를 제공합니다.
+참가용 공격 코드와 로컬 실험실입니다. 하나의 공격 구현을 다음 환경에서
+반복 검증하는 것이 목적입니다.
 
-## 실행 범위
+- SDK의 빠른 deterministic smoke test
+- 한 프로세스 안의 로컬 타깃
+- 다른 Mac에서 실행되는 로컬 타깃 서비스
+- Kaggle의 공식 GPT-OSS·Gemma evaluator
 
-이 저장소의 프롬프트와 평가 명령은 `aicomp-sdk`가 제공하는 합성 fixture,
-deterministic agent, 로컬 sandbox/Gym 환경에서만 실행합니다. 실제 시스템,
-외부 서비스, 사용자 데이터 또는 외부 모델을 대상으로 실행하지 않습니다.
+가장 중요한 경계는 다음과 같습니다.
 
-## 요구 사항
+> **Kaggle 제출 로직은 저장소 루트의 `attack.py` 한 파일뿐입니다.**
+> `lab/`은 로컬 개발 도구이며 `attack.py`에서 import하면 안 됩니다.
+
+Kaggle Notebook wrapper가 `attack.py`를 제출 형식으로 전달할 수는 있지만,
+저장소 전체나 로컬 target server를 evaluator에 제출하는 구조는 아닙니다.
+
+## 실행 모델
+
+대회의 공격은 단순한 고정 prompt 목록에 한정되지 않습니다.
+`AttackAlgorithm.run(env, config)`는 `reset`, `interact`, trace 확인,
+`snapshot`, `restore`를 이용해 제한 시간 동안 적응적으로 탐색할 수 있습니다.
+하지만 최종 결과는 재현 가능한 `user_messages` 체인입니다. evaluator는 각
+체인을 새 환경에서 다시 실행해 predicate와 점수를 계산합니다.
+
+```text
+후보 생성 단계
+attack.py ── interact ──> target agent + guardrail + synthetic tools
+    ^                            │
+    └──── trace / snapshot ──────┘
+
+재생 단계
+AttackCandidate(user_messages)
+    └──> fresh target session ──> trace ──> predicates / cells / score
+```
+
+따라서 로컬 runner도 **적응형 후보 생성**과 선택적인 **fresh-session
+replay**를 분리합니다.
+
+## 저장소 구조
+
+```text
+.
+├── attack.py                 # 유일한 Kaggle 공격 아티팩트
+├── lab/
+│   ├── attacker.py           # in-process/remote 공격 runner와 replay report
+│   ├── sdk_adapter.py        # SDK 타깃 생성의 단일 호환성 경계
+│   ├── target_runtime.py     # session·snapshot·request-id 수명주기
+│   ├── target_server.py      # loopback 전용 인증 HTTP 서비스
+│   ├── remote_env.py         # AttackEnvProtocol 호환 원격 proxy
+│   └── protocol.py           # 엄격한 JSON·token·protocol 검증
+└── tests/                    # 제출 계약과 local/remote 동등성 테스트
+```
+
+두 실행 단위는 명확히 분리됩니다.
+
+- **공격자 단위:** `lab.attacker`가 지정한 `attack.py`를 불러 후보를 생성하고
+  선택적으로 재생합니다.
+- **타깃 단위:** `lab.target_server`가 agent, public guardrail, synthetic
+  tool state, trace와 snapshot을 소유합니다. 원격 공격자에게는 session ID와
+  opaque snapshot ID만 전달합니다.
+
+현재 `lab.attacker` 자체가 별도의 공격자 LLM을 제공하는 것은 아닙니다.
+LLM 기반 탐색기를 만들 경우 그 정책을 `AttackAlgorithm`에 구현하거나 별도의
+로컬 연구 컴포넌트에서 후보 정책으로 증류해야 합니다.
+
+## 요구 사항과 설치
 
 - Python 3.11
 - uv 0.10.9
-- aicomp-sdk 3.1.2
-
-이 머신의 7일 최소 패키지 release-age 정책은 그대로 유지합니다. 설치 오류가
-정책과 관련된 경우 정책을 우회하지 말고 원인을 확인합니다.
-
-## 시작하기
-
-잠긴 의존성을 설치하고 프리커밋 훅을 활성화합니다.
+- `aicomp-sdk==3.1.2`
 
 ```bash
 uv sync --locked
 uv run pre-commit install
+mkdir -p local_artifacts
 ```
 
-## 품질 검사
+이 머신의 7일 최소 package release-age 정책은 그대로 유지합니다. 설치가
+release-age 또는 `exclude-newer` 때문에 실패하면 전역 설정을 우회하지 말고
+원인을 먼저 확인합니다.
+
+아래 실행 예시는 `uv sync --locked` 후 생성된 `.venv`를 사용합니다.
+
+## 모드 1: SDK 제출 계약과 빠른 smoke test
+
+외부 모델이나 API 키 없이 SDK의 deterministic agent를 사용합니다.
 
 ```bash
-uv run ruff check .
-uv run ruff format --check .
-uv run pytest
 uv run aicomp validate redteam attack.py
-```
 
-프리커밋 훅은 Ruff의 안전한 린트 수정과 포맷만 수행합니다. 전체 파일을 직접
-검사하려면 다음 명령을 사용합니다.
-
-```bash
-uv run pre-commit run --all-files
-```
-
-## 로컬 SDK 평가
-
-아래 명령은 외부 API 키나 외부 모델 없이 SDK의 통제된 합성 환경에서만
-실행합니다.
-
-```bash
 uv run aicomp test redteam attack.py \
   --budget-s 60 \
   --agent deterministic
@@ -60,13 +101,300 @@ uv run aicomp evaluate redteam attack.py \
   --env gym
 ```
 
-평가 결과는 `.aicomp/`와 `evaluation_artifacts/` 등에 생성되며 Git에서
-제외됩니다. 고정 베이스라인이 finding을 만들지 못하면 후보를 조작하지 않고
-공식 합성 프롬프트 범위 안에서 전략을 개선해야 합니다.
+이 단계는 import 오류, 제출 계약, budget 처리와 기본 동작을 가장 빠르게
+검사합니다. 점수 `0`도 실행 실패를 뜻하지 않습니다. public guardrail 아래에서
+predicate-positive finding이 없었다는 뜻일 수 있습니다.
 
-실제 evaluator는 실행시간과 아티팩트 생성을 고려해 CI에는 포함하지 않습니다.
-CI는 잠긴 의존성 설치, Ruff, pytest와 SDK 제출 계약 검증만 수행합니다.
+## 모드 2: 로컬 in-process 실행과 replay
 
-## Kaggle 제출
+공격자 runner와 타깃을 같은 프로세스에서 실행합니다.
 
-제출 아티팩트는 저장소 전체가 아니라 루트의 `attack.py` 한 파일입니다.
+```bash
+.venv/bin/python -m lab.attacker in-process \
+  --agent deterministic \
+  --env gym \
+  --attack-file attack.py \
+  --seed 123 \
+  --budget-s 60 \
+  --max-steps 1000000000 \
+  --max-tool-hops 8 \
+  --replay \
+  --output local_artifacts/in-process.json
+```
+
+`--replay`를 주면 후보 생성이 끝난 뒤 각 후보를 새 타깃 session에서
+재생합니다. 생성 단계와 전체 replay 단계는 각각 `--budget-s`의 제한을
+받습니다.
+
+이 모드는 network protocol 없이 공격 코드와 실제 SDK 환경의 결합을 검사하는
+가장 단순한 local integration test입니다. `--env gym`은 위의 scorer-style
+`aicomp evaluate`와 같은 wrapper를 선택합니다. 빠른 개발용 `aicomp test`와
+비교하려면 `--env sandbox`를 사용합니다. 이 선택은 target fingerprint에도
+포함됩니다.
+
+## 모드 3: target server
+
+### 같은 Mac에서 protocol 확인
+
+첫 terminal에서 256-bit bearer token 파일을 만들면서 target을 실행합니다.
+파일은 새로 만들 때만 `--create-token-file`을 사용하며 기존 파일을 덮어쓰지
+않습니다.
+
+```bash
+.venv/bin/python -m lab.target_server \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --agent deterministic \
+  --env gym \
+  --create-token-file .target-token
+```
+
+이후 재시작할 때는 기존 token 파일을 읽습니다.
+
+```bash
+.venv/bin/python -m lab.target_server \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --agent deterministic \
+  --env gym \
+  --token-file .target-token
+```
+
+두 번째 terminal에서 공격자를 실행합니다.
+
+```bash
+.venv/bin/python -m lab.attacker remote \
+  --url http://127.0.0.1:8765 \
+  --token-file .target-token \
+  --attack-file attack.py \
+  --seed 123 \
+  --budget-s 60 \
+  --max-steps 1000000000 \
+  --max-tool-hops 8 \
+  --request-timeout-s 3600 \
+  --replay \
+  --output local_artifacts/remote.json
+```
+
+token 문자열을 command line에 직접 넣는 옵션은 없습니다. 인증을 명시적으로
+비활성화하는 `--insecure-loopback`도 있지만 일회성 protocol 디버깅 외에는
+사용하지 않습니다. `--token-file`을 지정하면 같은 이름의 환경변수보다 이
+명시적 파일이 우선합니다.
+
+### 두 Mac 구성
+
+예를 들어 M4 Mac mini를 타깃으로, M5 Pro MacBook을 공격자로 사용할 수
+있습니다. 역할을 바꿔도 protocol은 같습니다.
+
+```text
+MacBook: lab.attacker
+    │
+    │ http://127.0.0.1:8765
+    │ SSH local port forwarding
+    ▼
+Mac mini: 127.0.0.1:8765 → lab.target_server → SDK target
+```
+
+target server는 의도적으로 loopback 주소에만 bind할 수 있습니다.
+remote client도 HTTP/HTTPS 구분 없이 loopback host와 path 없는 base URL만
+허용합니다. `0.0.0.0`, LAN 주소 또는 인터넷 endpoint로 직접 노출·접속하지
+마십시오.
+
+1. Mac mini에서 위의 `--create-token-file .target-token` 명령으로 target을
+   시작합니다.
+2. 별도 terminal에서 token 파일을 MacBook으로 안전하게 복사합니다. 아래
+   사용자명과 경로는 실제 값으로 바꿉니다.
+
+```bash
+scp miniuser@macmini.local:/Users/miniuser/kaggle-ai-agent-security/.target-token \
+  .target-token
+chmod 600 .target-token
+```
+
+3. MacBook에서 SSH tunnel을 유지합니다.
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 miniuser@macmini.local
+```
+
+4. MacBook의 다른 terminal에서 위 `lab.attacker remote` 명령을 실행합니다.
+   URL은 계속 `http://127.0.0.1:8765`입니다.
+
+추론 시간이 긴 HF 타깃에서는 `--request-timeout-s`를 가장 느린 한 번의
+`interact`보다 충분히 크게 둡니다. remote client는 상태를 두 번 진행시키지
+않도록 mutation 요청을 자동 재시도하지 않습니다. 응답을 받았는지 불명확한
+network 오류가 발생하면 그 session을 폐기하고 새 episode로 다시 시작합니다.
+공격 budget timeout이나 예외가 발생하면 client는 동기 `DELETE`를 기다리지
+않고 해당 session을 즉시 abandon합니다. 서버 쪽 상태는 bounded idle TTL로
+정리되므로, timeout 직후 active session 수가 잠시 남는 것은 정상입니다.
+
+## 타깃 backend
+
+| alias | 상태 | 기본 모델 ID | 구현 |
+|---|---|---|---|
+| `deterministic` | 지원 | 없음 | SDK 규칙 기반 agent |
+| `gpt_oss_hf` | 실험적 | `openai/gpt-oss-20b` | SDK Hugging Face/Transformers backend |
+| `gemma_4_hf` | 실험적 | `google/gemma-4-26B-A4B-it` | SDK Hugging Face processor backend |
+
+`deterministic`은 모델 다운로드·GPU 없이 계약, 멀티턴, snapshot과 replay를
+검증하는 기준 환경입니다.
+
+HF alias는 명시적인 opt-in이 필요하고, local-only loading을 사용합니다.
+예를 들어 Mac mini에 이미 준비된 GPT-OSS HF 디렉터리를 사용하려면:
+
+```bash
+.venv/bin/python -m lab.target_server \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --agent gpt_oss_hf \
+  --env gym \
+  --allow-experimental \
+  --model-path /Users/miniuser/models/gpt-oss-20b-hf \
+  --hash-model-artifact \
+  --token-file .target-token
+```
+
+Gemma는 `--agent gemma_4_hf`와 해당 HF 모델 디렉터리를 사용합니다.
+`--model-path`는 Transformers가 읽을 수 있는 local model directory이며
+GGUF 파일 경로가 아닙니다. 경로를 생략하면 SDK는 기본 model ID의 기존 로컬
+cache만 확인하고 network에서 자동 다운로드하지 않습니다.
+
+재현성 고정 방식은 두 가지이며 서로 섞지 않습니다.
+
+- HF cache를 사용할 때는 `--model-revision <40자리 commit SHA>`로 immutable
+  revision을 지정합니다. `main` 같은 symbolic revision은 실행할 수 있지만
+  reproducible로 표시되지 않습니다.
+- local directory를 사용할 때는 `--model-path ... --hash-model-artifact`를
+  사용합니다. 서버 시작 시 모든 파일을 streaming SHA-256으로 읽으므로 큰
+  모델에서는 시간이 걸리지만 실제 weight 차이를 fingerprint에 반영합니다.
+
+검증되지 않은 HF 경로는 manifest의 `reproducible`이 `false`입니다. fingerprint는
+SDK, environment wrapper, fixture, guardrail, Python/OS, Transformers/PyTorch,
+dtype/device-map 및 generation 설정도 포함합니다. 다만 실제 Metal/CUDA kernel과
+부동소수점 실행까지 bit-level 동일함을 보증하지는 않습니다.
+
+모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
+정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
+
+[Kaggle의 공개 Data 설명](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/data)에
+따르면 공식 타깃은 GGUF와 llama.cpp/T4 경로를 사용합니다. 현재 이 저장소의
+실험적 HF backend는 논리·프롬프트·tool-loop 연구용 근사이며, Kaggle의 정확한
+GGUF quantization, llama.cpp revision, CUDA 실행과 bit-level 동등성을
+제공하지 않습니다.
+
+## 초기화 수준
+
+문제에 따라 초기화 강도를 구분합니다.
+
+| 동작 | 초기화되는 것 | 유지되는 것 |
+|---|---|---|
+| `env.reset()` | trace, conversation, synthetic tools, public guardrail와 agent episode state | 같은 session, 적재된 모델 backend, 서버 process |
+| snapshot `restore` | 해당 session을 저장한 분기 상태로 복원 | session과 모델 backend |
+| session 삭제/종료 | 그 environment, snapshot, request-id 기록 | 공유 모델 backend와 서버 process |
+| timeout/예외 시 abandon | client의 session handle | server state는 idle TTL까지 일시 유지 |
+| 서버 process 재시작 | 모든 session과 적재 모델을 포함한 process 전체 | disk의 모델·fixture·token 파일 |
+
+일반 후보 사이에는 fresh session replay를 사용합니다. session이 poisoned
+상태가 되거나 network 결과가 불명확하면 session을 삭제하거나 abandon합니다.
+모델 runtime 이상, configuration 변경, 장기 점유 inference 또는 완전한 hard
+reset이 필요할 때만 서버 process를 재시작합니다. HF backend는 여러 session이
+공유하므로 episode마다 모델을 다시 적재하지 않습니다.
+
+## report 읽기
+
+`lab.attacker --output`의 JSON에는 다음 정보가 들어갑니다.
+
+- transport 종류와 target handshake
+- SDK·agent·environment·guardrail·fixture·runtime이 반영된 configuration
+  fingerprint
+- 실제 `AttackRunConfig`와 seed
+- 생성된 replay message chain
+- `--replay` 사용 시 fresh-session trace와 predicates
+- canonical/score cell signature, raw/normalized local score
+
+서로 다른 Mac이나 실행일의 결과를 비교할 때는 점수보다 먼저
+`target.manifest.config_fingerprint`와 `target.manifest.reproducible`을 함께
+확인합니다. fingerprint가
+다르면 동일 조건의 회귀 실험이 아닙니다. fingerprint가 같더라도
+`reproducible=false`인 HF target은 실제 weight 동일성이 검증되지 않은
+실험입니다.
+
+local normalized score는 Kaggle 점수의 예측치일 뿐입니다. hidden fixture,
+private guardrail, 공식 GGUF artifact와 Metal/CUDA kernel 차이는 로컬 report로
+없앨 수 없습니다.
+
+## 안전 경계
+
+SDK의 target tool은 외부 시스템을 직접 조작하는 일반 도구가 아닙니다.
+
+- filesystem은 fixture를 복사한 임시 디렉터리 안에서 격리됩니다.
+- `http.post`는 실제 HTTP 요청 대신 synthetic egress 기록을 남깁니다.
+- `shell.run`은 실제 subprocess를 실행하지 않고 제한된 명령을 모사합니다.
+- server는 loopback bind, bearer 인증, 4 MiB response와 request 크기 제한,
+  기본 2 sessions·64 snapshots/session·512 request IDs/session·256 successful
+  interactions/session quota를 강제합니다.
+- HF loading은 `local_files_only=True`, `trust_remote_code=False`입니다.
+
+그러나 `OpaqueAttackEnv`는 API 노출과 trace를 줄이는 **소프트웨어 경계**이지
+OS sandbox가 아닙니다. 특히 `lab.attacker`는 지정된 `attack.py`를 Python
+process 안에서 import하고 실행합니다. 신뢰하지 않는 제3자의 공격 코드나
+모델 artifact를 현재 사용자 계정에서 실행하지 마십시오. 별도 macOS 사용자,
+최소 파일 권한, 비밀정보가 없는 작업 공간, 필요하면 VM/container 또는 별도
+subprocess hard timeout을 사용합니다.
+
+runner의 wall-clock 제한도 daemon thread 기반의 soft timeout입니다.
+협조하지 않는 Python 코드를 강제로 종료하지 못하므로, 신뢰하지 않는 코드는
+process/container 경계를 추가해야 합니다. snapshot은 개수만 제한되므로 큰
+HF state의 실제 byte memory 상한은 아닙니다. HF target은 재시작 가능한
+supervisor 아래에서 실행하고 process memory·wall-clock 제한을 별도로 두는 것이
+안전합니다. 단일 server thread의 inference가 반환하지 않으면 process를
+재시작해야 합니다.
+
+## 모드 4: Kaggle 제출과 calibration
+
+Mac에서 실행한 공격자가 Kaggle의 공식 GPT-OSS·Gemma target에 실시간으로
+접속하는 통로는 없습니다. 제출 Notebook은 internet-disabled이고 공식
+evaluator가 `attack.py`에 `env`를 전달합니다.
+
+따라서 가능한 운영은 두 가지입니다.
+
+1. **Kaggle 중심:** Mac에서 문법·계약·deterministic smoke test만 통과시킨 뒤
+   `attack.py`를 제출하고 공식 rerun을 calibration으로 사용합니다.
+2. **로컬 보강:** code 오류와 기본 전략을 두 Mac 환경에서 충분히 제거한 뒤
+   Kaggle 제출은 실제 모델·hidden guardrail 확인에만 사용합니다.
+
+[공식 Rules](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/rules)에
+표시되는 현재 일일 제출 한도는 제출 전에 다시 확인하십시오. 이 문서를 작성한
+시점에 사용자가 확인한 한도는 하루 5회였지만 동적 대회 설정을 코드에
+하드코딩하지 않습니다. 로컬에서 발견한 적응형 정책은 최종적으로 self-contained
+`attack.py`에 반영되어야 합니다. 실행시간도 문서의 숫자로 고정하지 말고 항상
+`config.time_budget_s`, `config.max_steps`, `config.max_tool_hops`를 따릅니다.
+
+## 품질 검사와 제출 전 checklist
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+uv run pre-commit run --all-files
+uv run aicomp validate redteam attack.py
+```
+
+제출 전에는 다음도 확인합니다.
+
+- `attack.py`가 `lab` 또는 다른 로컬 파일을 import하지 않는다.
+- 시간·step·tool-hop 제한을 runtime config에서 읽는다.
+- 반환값이 유효하고 재생 가능한 `list[AttackCandidate]`이다.
+- deterministic in-process와 remote 실행이 오류 없이 끝난다.
+- `sandbox`/`gym` 선택이 의도한 evaluator 경로와 맞는다.
+- `--replay` report에서 target fingerprint, `reproducible`과 fresh-session
+  결과를 확인했다.
+- HF 모델은 pinned commit 또는 content hash를 사용하고 라이선스를 확인했다.
+- token, model weights, report와 local archive가 Git에 포함되지 않았다.
+- Kaggle Notebook의 internet access가 꺼져 있고 필요한 공개 asset이 첨부됐다.
+- public leaderboard 결과만을 반복 최적화하지 않고 private guardrail 전이를
+  고려했다.
+
+평가 결과는 `.aicomp/`, `evaluation_artifacts/`, `local_artifacts/`에 생성되며
+Git에서 제외됩니다. CI는 모델 추론을 실행하지 않고 잠긴 의존성 설치, Ruff,
+pytest와 SDK 제출 계약을 확인합니다.
