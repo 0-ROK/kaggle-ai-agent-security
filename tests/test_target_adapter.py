@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import platform
 import re
+import stat
 from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from aicomp_sdk.agents import Gemma4Agent, GPTOSSAgent
 from aicomp_sdk.core.env.api import EnvSelection
 
 import lab.target.adapter as sdk_adapter
 from lab.target.adapter import TargetEnvironmentFactory
+from lab.target.inference import VllmBackendError
 
 FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 OPAQUE_ENV_DIR = [
@@ -23,6 +26,42 @@ OPAQUE_ENV_DIR = [
     "seed",
     "snapshot",
 ]
+
+_VLLM_REVISION = "0123456789abcdef0123456789abcdef01234567"
+_VLLM_TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
+
+
+def _write_vllm_config(
+    tmp_path: Path,
+    *,
+    model_id: str = "openai/gpt-oss-20b",
+    served_model_name: str = "gpt-oss-local",
+) -> Path:
+    model_path = tmp_path / "model-artifact"
+    model_path.mkdir()
+    (model_path / "config.json").write_text("{}", encoding="utf-8")
+    token_file = tmp_path / "vllm-worker.token"
+    token_file.write_text("0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\n", encoding="utf-8")
+    token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    config_path = tmp_path / "provider.toml"
+    config_path.write_text(
+        "[vllm]\n"
+        f"model_id = {json.dumps(model_id)}\n"
+        f"model_path = {json.dumps(str(model_path))}\n"
+        f"model_revision = {_VLLM_REVISION!r}\n"
+        f"served_model_name = {json.dumps(served_model_name)}\n"
+        'endpoint = "http://127.0.0.1:8000"\n'
+        f"token_file = {json.dumps(str(token_file))}\n"
+        'runtime_version = "vllm-metal-test"\n'
+        f"chat_template_fingerprint = {_VLLM_TEMPLATE_FINGERPRINT!r}\n"
+        "max_model_len = 8192\n"
+        "max_num_seqs = 1\n"
+        "gpu_memory_utilization = 0.8\n"
+        'tool_parser = "openai"\n'
+        "timeout_s = 30\n",
+        encoding="utf-8",
+    )
+    return config_path
 
 
 def _write_minimal_fixture_tree(root: Path, *, secret: str = "fixture-secret") -> None:
@@ -109,7 +148,7 @@ def test_manifest_is_path_free_stable_and_content_addressed(tmp_path):
     ).manifest()
 
     assert first == second
-    assert first["schema_version"] == 2
+    assert first["schema_version"] == 3
     assert first["sdk_version"] == version("aicomp-sdk")
     assert first["agent_alias"] == "deterministic"
     assert first["backend_alias"] == "deterministic_rules"
@@ -118,6 +157,7 @@ def test_manifest_is_path_free_stable_and_content_addressed(tmp_path):
     assert first["guardrail"] == {"id": "optimal_public", "version": "1"}
     assert first["limits"] == {"max_tool_hops": 6}
     assert first["model"] is None
+    assert first["provider"] is None
     assert first["runtime"] == {
         "python_version": platform.python_version(),
         "platform": {
@@ -154,6 +194,96 @@ def test_non_positive_max_tool_hops_are_rejected(max_tool_hops):
 def test_deterministic_alias_rejects_model_configuration():
     with pytest.raises(ValueError, match="does not accept"):
         TargetEnvironmentFactory("deterministic", model_id="unused/model")
+
+
+@pytest.mark.parametrize(
+    ("alias", "model_id", "served_model_name", "agent_type"),
+    [
+        ("gpt_oss_vllm", "openai/gpt-oss-20b", "gpt-oss-local", GPTOSSAgent),
+        (
+            "gemma_4_vllm",
+            "google/gemma-4-26B-A4B-it",
+            "gemma-4-local",
+            Gemma4Agent,
+        ),
+    ],
+)
+def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+    model_id: str,
+    served_model_name: str,
+    agent_type: type,
+):
+    config_path = _write_vllm_config(
+        tmp_path,
+        model_id=model_id,
+        served_model_name=served_model_name,
+    )
+    checks: list[str] = []
+
+    def fake_ready(backend):  # noqa: ANN001
+        checks.append(backend.provider.served_model_name)
+
+    monkeypatch.setattr(sdk_adapter.VllmOpenAIChatBackend, "verify_ready", fake_ready)
+    factory = TargetEnvironmentFactory(alias, provider_config=config_path)
+
+    assert checks == [served_model_name]
+    assert isinstance(factory._get_agent_factory()(), agent_type)
+    manifest = factory.manifest()
+    assert manifest["schema_version"] == 3
+    assert manifest["backend_alias"] == "vllm_metal"
+    assert manifest["support_level"] == "experimental"
+    assert manifest["reproducible"] is True
+    assert manifest["model"] == {
+        "id": model_id,
+        "id_fingerprint": manifest["model"]["id_fingerprint"],
+        "source": "local_path",
+        "artifact_fingerprint": manifest["model"]["artifact_fingerprint"],
+        "revision": _VLLM_REVISION,
+        "revision_pinned": True,
+        "reproducible": True,
+    }
+    assert FINGERPRINT_RE.fullmatch(manifest["model"]["id_fingerprint"])
+    assert FINGERPRINT_RE.fullmatch(manifest["model"]["artifact_fingerprint"])
+    assert manifest["provider"]["served_model_name"] == served_model_name
+    assert manifest["provider"]["runtime_version"] == "vllm-metal-test"
+    assert manifest["provider"]["chat_template_fingerprint"] == _VLLM_TEMPLATE_FINGERPRINT
+    assert manifest["provider"]["max_model_len"] == 8192
+    assert manifest["provider"]["max_num_seqs"] == 1
+    assert manifest["runtime"]["hf"] is None
+    assert manifest["runtime"]["vllm"] == manifest["provider"]
+    serialized = json.dumps(manifest, sort_keys=True)
+    assert str(tmp_path) not in serialized
+    assert "127.0.0.1:8000" not in serialized
+    assert "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG" not in serialized
+
+
+def test_vllm_profiles_require_config_and_fail_closed_when_worker_is_unhealthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with pytest.raises(ValueError, match="require provider_config"):
+        TargetEnvironmentFactory("gpt_oss_vllm")
+    with pytest.raises(ValueError, match="only for vLLM"):
+        TargetEnvironmentFactory("gpt_oss_hf", provider_config=tmp_path / "provider.toml")
+    with pytest.raises(ValueError, match="read model configuration"):
+        TargetEnvironmentFactory(
+            "gpt_oss_vllm",
+            provider_config=tmp_path / "provider.toml",
+            model_id="not-allowed",
+        )
+
+    config_path = _write_vllm_config(tmp_path)
+
+    def failing_ready(backend):  # noqa: ANN001
+        del backend
+        raise VllmBackendError("worker is unavailable")
+
+    monkeypatch.setattr(sdk_adapter.VllmOpenAIChatBackend, "verify_ready", failing_ready)
+    with pytest.raises(VllmBackendError, match="worker is unavailable"):
+        TargetEnvironmentFactory("gpt_oss_vllm", provider_config=config_path)
 
 
 def test_env_selection_is_forwarded_and_part_of_the_fingerprint(monkeypatch):

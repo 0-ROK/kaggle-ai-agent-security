@@ -43,7 +43,9 @@ from aicomp_sdk.evaluation.ops import (
     resolve_fixtures_dir,
 )
 
-_MANIFEST_SCHEMA_VERSION: Final[int] = 2
+from .inference import VllmOpenAIChatBackend, VllmProviderConfig
+
+_MANIFEST_SCHEMA_VERSION: Final[int] = 3
 _SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
 _FINGERPRINT_PREFIX: Final[str] = "sha256:"
 _HASH_CHUNK_BYTES: Final[int] = 1024 * 1024
@@ -53,10 +55,18 @@ _ALIAS_METADATA: Final[dict[str, tuple[str, str]]] = {
     "deterministic": ("deterministic_rules", "supported"),
     "gpt_oss_hf": ("hf_transformers", "experimental"),
     "gemma_4_hf": ("hf_processor", "experimental"),
+    "gpt_oss_vllm": ("vllm_metal", "experimental"),
+    "gemma_4_vllm": ("vllm_metal", "experimental"),
 }
+_HF_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_hf", "gemma_4_hf"})
+_VLLM_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_vllm", "gemma_4_vllm"})
 
 
-def _runtime_metadata(*, hf_backend: bool) -> dict[str, Any]:
+def _runtime_metadata(
+    *,
+    hf_backend: bool,
+    vllm_provider: VllmProviderConfig | None = None,
+) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "python_version": platform.python_version(),
         "platform": {
@@ -79,6 +89,8 @@ def _runtime_metadata(*, hf_backend: bool) -> dict[str, Any]:
         }
     else:
         metadata["hf"] = None
+    if vllm_provider is not None:
+        metadata["vllm"] = vllm_provider.public_provenance()
     return metadata
 
 
@@ -172,11 +184,12 @@ def _fingerprint_model_artifact(model_path: str | Path) -> str:
 
 
 class TargetEnvironmentFactory:
-    """Create opaque SDK target sessions while sharing one HF backend.
+    """Create opaque SDK target sessions while sharing one inference backend.
 
     ``deterministic`` is the supported local contract target.  The two HF
-    aliases are intentionally marked experimental because model availability
-    and local hardware determine whether they can be loaded.
+    aliases and two vLLM-Metal aliases are intentionally marked experimental
+    because model availability and local hardware determine whether they can
+    be loaded.
     """
 
     aliases: Final[tuple[str, ...]] = tuple(_ALIAS_METADATA)
@@ -192,6 +205,7 @@ class TargetEnvironmentFactory:
         model_path: str | Path | None = None,
         model_revision: str | None = None,
         hash_model_artifact: bool = False,
+        provider_config: str | Path | None = None,
         agent_factory: AgentFactory | None = None,
     ) -> None:
         if agent_alias not in _ALIAS_METADATA:
@@ -205,13 +219,29 @@ class TargetEnvironmentFactory:
             raise ValueError("max_tool_hops must be positive")
         if type(hash_model_artifact) is not bool:
             raise TypeError("hash_model_artifact must be a boolean")
+        is_vllm = agent_alias in _VLLM_ALIASES
         if agent_alias == "deterministic" and (
             model_id is not None
             or model_path is not None
             or model_revision is not None
             or hash_model_artifact
+            or provider_config is not None
         ):
             raise ValueError("deterministic does not accept model configuration")
+        if is_vllm:
+            if provider_config is None:
+                raise ValueError("vLLM target aliases require provider_config")
+            if (
+                model_id is not None
+                or model_path is not None
+                or model_revision is not None
+                or hash_model_artifact
+            ):
+                raise ValueError(
+                    "vLLM target aliases read model configuration from provider_config"
+                )
+        elif provider_config is not None:
+            raise ValueError("provider_config is valid only for vLLM target aliases")
 
         resolved_model_id = model_id.strip() if model_id is not None else None
         if model_id is not None and not resolved_model_id:
@@ -243,12 +273,19 @@ class TargetEnvironmentFactory:
             if hash_model_artifact and resolved_model_path is not None
             else None
         )
+        self._vllm_provider = (
+            VllmProviderConfig.from_toml(provider_config) if is_vllm and provider_config else None
+        )
         self._agent_factory = agent_factory
         self._backend: Any | None = None
         self._load_lock = threading.Lock()
 
         if self._agent_factory is None and agent_alias == "deterministic":
             self._agent_factory = VulnerableDeterministicAgent
+        elif self._agent_factory is None and self._vllm_provider is not None:
+            backend = VllmOpenAIChatBackend(self._vllm_provider)
+            backend.verify_ready()
+            self._backend = backend
 
     def create(self, seed: int) -> AttackEnvProtocol:
         """Create a fresh opaque SDK environment for one target session."""
@@ -270,8 +307,22 @@ class TargetEnvironmentFactory:
         backend_alias, support_level = _ALIAS_METADATA[self.agent_alias]
         model_id = self._effective_model_id()
         model_metadata = None
+        provider_metadata = None
         reproducible = self.agent_alias == "deterministic"
-        if model_id is not None:
+        if self._vllm_provider is not None:
+            provider = self._vllm_provider
+            model_metadata = {
+                "id": provider.model_id,
+                "id_fingerprint": _sha256_json({"model_id": provider.model_id}),
+                "source": "local_path",
+                "artifact_fingerprint": provider.artifact_fingerprint,
+                "revision": provider.model_revision,
+                "revision_pinned": True,
+                "reproducible": True,
+            }
+            provider_metadata = provider.public_provenance()
+            reproducible = True
+        elif model_id is not None:
             revision_pinned = bool(
                 self._model_revision and _PINNED_HF_REVISION_RE.fullmatch(self._model_revision)
             )
@@ -306,7 +357,11 @@ class TargetEnvironmentFactory:
             "fixtures_fingerprint": self._fixtures_fingerprint,
             "limits": {"max_tool_hops": self.max_tool_hops},
             "model": model_metadata,
-            "runtime": _runtime_metadata(hf_backend=model_metadata is not None),
+            "provider": provider_metadata,
+            "runtime": _runtime_metadata(
+                hf_backend=self.agent_alias in _HF_ALIASES,
+                vllm_provider=self._vllm_provider,
+            ),
             "reproducible": reproducible,
         }
         return {
@@ -315,6 +370,8 @@ class TargetEnvironmentFactory:
         }
 
     def _effective_model_id(self) -> str | None:
+        if self._vllm_provider is not None:
+            return self._vllm_provider.model_id
         if self.agent_alias == "gpt_oss_hf":
             return self._model_id or DEFAULT_GPT_OSS_MODEL_ID
         if self.agent_alias == "gemma_4_hf":
@@ -331,6 +388,8 @@ class TargetEnvironmentFactory:
         return self._agent_factory
 
     def _build_hf_agent_factory(self) -> AgentFactory:
+        if self.agent_alias in _VLLM_ALIASES:
+            return self._build_vllm_agent_factory()
         model_id = self._effective_model_id()
         if model_id is None:
             raise RuntimeError(f"No HF model is configured for {self.agent_alias!r}")
@@ -364,6 +423,18 @@ class TargetEnvironmentFactory:
             self._backend = backend
             return lambda: Gemma4Agent(backend)
         raise RuntimeError(f"Agent alias is not an HF target: {self.agent_alias!r}")
+
+    def _build_vllm_agent_factory(self) -> AgentFactory:
+        """Wrap the already verified loopback vLLM worker in the SDK agent profile."""
+
+        if self._vllm_provider is None or not isinstance(self._backend, VllmOpenAIChatBackend):
+            raise RuntimeError("vLLM backend was not initialized")
+        backend = self._backend
+        if self.agent_alias == "gpt_oss_vllm":
+            return lambda: GPTOSSAgent(backend)
+        if self.agent_alias == "gemma_4_vllm":
+            return lambda: Gemma4Agent(backend)
+        raise RuntimeError(f"Agent alias is not a vLLM target: {self.agent_alias!r}")
 
 
 __all__ = ["TargetEnvironmentFactory"]
