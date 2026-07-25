@@ -208,6 +208,25 @@ def test_in_process_cli_marks_hf_targets_as_experimental():
     assert exc_info.value.code == 2
 
 
+def test_in_process_cli_requires_a_vllm_provider_config_before_loading_the_attack():
+    args = _build_parser().parse_args(
+        [
+            "in-process",
+            "--agent",
+            "gpt_oss_vllm",
+            "--allow-experimental",
+            "--provider-config",
+            "local_artifacts/vllm-gpt-oss.toml",
+        ]
+    )
+
+    assert args.provider_config == Path("local_artifacts/vllm-gpt-oss.toml")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["in-process", "--agent", "gpt_oss_vllm", "--allow-experimental"])
+    assert exc_info.value.code == 2
+
+
 def test_in_process_replay_uses_fresh_target_environments(monkeypatch):
     factory = TargetEnvironmentFactory("deterministic", max_tool_hops=2)
     original_create = factory.create

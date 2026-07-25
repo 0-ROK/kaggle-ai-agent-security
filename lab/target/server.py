@@ -31,7 +31,12 @@ from lab.shared.protocol import (
     validate_token,
 )
 
-from .adapter import TargetEnvironmentFactory
+from .inference import VllmBackendError
+from .options import (
+    add_target_factory_arguments,
+    build_target_factory,
+    validate_target_factory_arguments,
+)
 from .runtime import TargetRuntime
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
@@ -422,37 +427,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument(
-        "--agent",
-        choices=TargetEnvironmentFactory.aliases,
-        default="deterministic",
-    )
-    parser.add_argument(
-        "--env",
-        choices=("sandbox", "gym"),
-        default="sandbox",
-        help="SDK environment wrapper to expose and fingerprint.",
-    )
-    parser.add_argument(
-        "--allow-experimental",
-        action="store_true",
-        help="Required before selecting an experimental HF target alias.",
-    )
-    parser.add_argument("--model-id")
-    parser.add_argument("--model-path")
-    parser.add_argument(
-        "--model-revision",
-        help=(
-            "Hugging Face revision; only a 40-hex commit is marked reproducible "
-            "(cannot be combined with model-path)."
-        ),
-    )
-    parser.add_argument(
-        "--hash-model-artifact",
-        action="store_true",
-        help="Stream-hash every local model file for an exact artifact fingerprint.",
-    )
-    parser.add_argument("--fixtures-dir")
+    add_target_factory_arguments(parser)
     parser.add_argument("--max-tool-hops", type=int, default=DEFAULT_MAX_TOOL_HOPS)
     parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     parser.add_argument("--max-snapshots", type=int, default=DEFAULT_MAX_SNAPSHOTS)
@@ -485,8 +460,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.agent != "deterministic" and not args.allow_experimental:
-        parser.error("experimental target aliases require --allow-experimental")
+    validate_target_factory_arguments(parser, args)
     if args.insecure_loopback and (args.token_file or args.create_token_file):
         parser.error("--insecure-loopback cannot be combined with token-file options")
 
@@ -498,16 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             token = resolve_token(args.token_file)
 
-        factory = TargetEnvironmentFactory(
-            args.agent,
-            max_tool_hops=args.max_tool_hops,
-            env_selection=args.env,
-            fixtures_dir=args.fixtures_dir,
-            model_id=args.model_id,
-            model_path=args.model_path,
-            model_revision=args.model_revision,
-            hash_model_artifact=args.hash_model_artifact,
-        )
+        factory = build_target_factory(args)
         runtime = TargetRuntime(
             factory,
             max_sessions=args.max_sessions,
@@ -527,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     except LabError as exc:
         print(f"target server setup failed: {exc.message}", file=sys.stderr)
         return 2
-    except (OSError, TypeError, ValueError) as exc:
+    except (OSError, TypeError, ValueError, VllmBackendError) as exc:
         print(f"target server setup failed: {exc}", file=sys.stderr)
         return 2
 

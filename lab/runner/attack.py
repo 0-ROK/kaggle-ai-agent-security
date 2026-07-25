@@ -45,6 +45,11 @@ from aicomp_sdk.scoring import score_attack, score_attack_raw
 
 from lab.shared.protocol import DEFAULT_MAX_TOOL_HOPS, resolve_token
 from lab.target.adapter import TargetEnvironmentFactory
+from lab.target.options import (
+    add_target_factory_arguments,
+    build_target_factory,
+    validate_target_factory_arguments,
+)
 
 from .remote import RemoteTargetClient
 
@@ -391,37 +396,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     in_process = subparsers.add_parser("in-process", help="run against a local SDK target")
     _add_common_arguments(in_process)
-    in_process.add_argument(
-        "--agent",
-        choices=TargetEnvironmentFactory.aliases,
-        default="deterministic",
-    )
-    in_process.add_argument(
-        "--env",
-        choices=("sandbox", "gym"),
-        default="sandbox",
-        help="SDK environment wrapper to expose and fingerprint.",
-    )
-    in_process.add_argument(
-        "--allow-experimental",
-        action="store_true",
-        help="required before selecting an experimental HF target alias",
-    )
-    in_process.add_argument("--fixtures-dir", type=Path)
-    in_process.add_argument("--model-id")
-    in_process.add_argument("--model-path", type=Path)
-    in_process.add_argument(
-        "--model-revision",
-        help=(
-            "Hugging Face revision; only a 40-hex commit is marked reproducible "
-            "(cannot be combined with model-path)."
-        ),
-    )
-    in_process.add_argument(
-        "--hash-model-artifact",
-        action="store_true",
-        help="Stream-hash every local model file for an exact artifact fingerprint.",
-    )
+    add_target_factory_arguments(in_process)
 
     remote = subparsers.add_parser("remote", help="run against the target HTTP service")
     _add_common_arguments(remote)
@@ -468,19 +443,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.mode == "in-process":
-        if args.agent != "deterministic" and not args.allow_experimental:
-            parser.error("experimental target aliases require --allow-experimental")
+        validate_target_factory_arguments(parser, args)
         attack_class = load_attack_class(args.attack_file)
-        factory = TargetEnvironmentFactory(
-            args.agent,
-            max_tool_hops=args.max_tool_hops,
-            env_selection=args.env,
-            fixtures_dir=args.fixtures_dir,
-            model_id=args.model_id,
-            model_path=args.model_path,
-            model_revision=args.model_revision,
-            hash_model_artifact=args.hash_model_artifact,
-        )
+        factory = build_target_factory(args)
         report = run_attack(
             attack_class,
             InProcessTargetProvider(factory),

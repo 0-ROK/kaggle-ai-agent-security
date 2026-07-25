@@ -16,7 +16,7 @@ from aicomp_sdk.core.env.api import EnvInteractionResult
 
 from lab.shared.protocol import LabError
 from lab.target.runtime import TargetRuntime
-from lab.target.server import build_server
+from lab.target.server import _build_parser, build_server, main
 
 TOKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
 
@@ -31,6 +31,23 @@ def test_target_package_cli_help_exits_without_loading_a_target():
 
     assert completed.returncode == 0
     assert "Run a loopback-only AI competition target service." in completed.stdout
+
+
+def test_target_cli_requires_a_vllm_provider_config_before_binding_a_server():
+    args = _build_parser().parse_args(
+        [
+            "--agent",
+            "gemma_4_vllm",
+            "--allow-experimental",
+            "--provider-config",
+            "local_artifacts/vllm-gemma.toml",
+        ]
+    )
+
+    assert args.provider_config.name == "vllm-gemma.toml"
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--agent", "gemma_4_vllm", "--allow-experimental", "--insecure-loopback"])
+    assert exc_info.value.code == 2
 
 
 class FakeEnv:
