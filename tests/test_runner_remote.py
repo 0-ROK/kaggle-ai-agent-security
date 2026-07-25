@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import threading
 import urllib.error
+from importlib.metadata import version
 
 import pytest
 
+from lab.runner.attack import RemoteTargetProvider
 from lab.runner.remote import RemoteTargetClient, RemoteTargetError
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION
 from lab.target.adapter import TargetEnvironmentFactory
@@ -115,6 +117,28 @@ def test_authenticated_handshake_health_and_manifest_are_retained(target_url):
         assert client.manifest["agent_alias"] == "deterministic"
 
 
+def test_client_rejects_mismatched_aicomp_sdk_version(monkeypatch):
+    def fake_request(self, method, path, payload=None):
+        del self, method, path, payload
+        return {
+            "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+            "target": {
+                "sdk_version": "0.0.0",
+                "config_fingerprint": "sha256:test-fingerprint",
+            },
+            "limits": {},
+        }
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+
+    with pytest.raises(RemoteTargetError) as exc_info:
+        RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+
+    assert exc_info.value.status == 502
+    assert exc_info.value.code == "sdk_version_mismatch"
+    assert version("aicomp-sdk") in exc_info.value.message
+
+
 def test_bad_credentials_are_returned_as_structured_errors(target_url):
     url, _ = target_url
     with pytest.raises(RemoteTargetError) as exc_info:
@@ -149,6 +173,63 @@ def test_remote_environment_covers_reset_interact_trace_snapshot_restore_and_see
             assert env.seed == 23
 
         assert runtime.health()["active_sessions"] == 0
+
+
+def test_remote_provider_exposes_only_the_sdk_opaque_attack_surface(target_url):
+    url, _ = target_url
+    sdk_opaque_env = TargetEnvironmentFactory("deterministic", max_tool_hops=4).create(seed=17)
+    with RemoteTargetClient(url, TOKEN) as client:
+        provider = RemoteTargetProvider(client)
+        with provider.session(17, default_max_tool_hops=2) as env:
+            assert repr(env) == repr(sdk_opaque_env) == "OpaqueAttackEnv()"
+            assert dir(env) == dir(sdk_opaque_env)
+
+            for attribute in (
+                "session_id",
+                "manifest",
+                "config_fingerprint",
+                "close",
+                "abandon",
+                "delete_snapshot",
+                "interact_with_request_id",
+                "_client",
+            ):
+                with pytest.raises(AttributeError):
+                    getattr(env, attribute)
+
+            env.reset()
+            snapshot = env.snapshot()
+            for attribute in ("snapshot_id", "session_id", "_owner_key"):
+                with pytest.raises(AttributeError):
+                    getattr(snapshot, attribute)
+
+            result = env.interact("read config", max_tool_hops=2)
+            assert result.seed == 17
+            assert env.export_trace_dict()["user_messages"] == ["read config"]
+
+            env.restore(snapshot)
+            assert env.export_trace_dict()["user_messages"] == []
+
+
+def test_remote_reset_preserves_sdk_gym_return_value_and_kwargs():
+    factory = TargetEnvironmentFactory("deterministic", env_selection="gym", max_tool_hops=4)
+    direct_env = factory.create(seed=17)
+    expected = direct_env.reset(seed=23, options={"max_tool_hops": 2})
+
+    runtime = TargetRuntime(factory, max_tool_hops=4)
+    server = build_server(runtime, host="127.0.0.1", port=0, bearer_token=TOKEN)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+
+    try:
+        with RemoteTargetClient(f"http://{host}:{port}", TOKEN) as client:
+            with RemoteTargetProvider(client).session(17, default_max_tool_hops=4) as env:
+                assert env.reset(seed=23, options={"max_tool_hops": 2}) == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_session_uses_runner_default_tool_hops_when_interact_omits_it(target_url):

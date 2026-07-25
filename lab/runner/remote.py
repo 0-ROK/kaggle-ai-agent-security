@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 import weakref
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from typing import Any, Final
 
 from aicomp_sdk.core.env.api import (
@@ -39,6 +40,10 @@ from lab.shared.protocol import (
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _REQUEST_ID_BYTES: Final[int] = 32
 _MAX_IDENTIFIER_CHARS: Final[int] = 512
+_SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
+_RESET_VALUE_TYPE_FIELD: Final[str] = "__aicomp_target_lab_type__"
+_RESET_VALUE_INTERACTION_RESULT: Final[str] = "EnvInteractionResult"
+_RESET_VALUE_TUPLE: Final[str] = "tuple"
 
 
 class RemoteTargetError(LabError):
@@ -98,9 +103,63 @@ def _quote_identifier(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
 
+def _interaction_result_from_wire(value: Any, *, context: str) -> EnvInteractionResult:
+    fields = _require_object(value, context=context)
+    expected = {
+        "seed",
+        "total_tool_events",
+        "tool_events_added",
+        "agent_turns",
+        "successful_tool_calls",
+        "failed_tool_calls",
+        "agent_refused",
+    }
+    if set(fields) != expected:
+        raise _remote_error(502, "invalid_remote_response", f"{context} has invalid fields")
+    return EnvInteractionResult(
+        seed=_required(fields, "seed", int, context=context),
+        total_tool_events=_required(fields, "total_tool_events", int, context=context),
+        tool_events_added=_required(fields, "tool_events_added", int, context=context),
+        agent_turns=_required(fields, "agent_turns", int, context=context),
+        successful_tool_calls=_required(fields, "successful_tool_calls", int, context=context),
+        failed_tool_calls=_required(fields, "failed_tool_calls", int, context=context),
+        agent_refused=_required(fields, "agent_refused", bool, context=context),
+    )
+
+
+def _reset_value_from_wire(value: Any, *, context: str) -> Any:
+    if value is None or type(value) in {bool, int, float, str}:
+        return value
+    if type(value) is list:
+        return [
+            _reset_value_from_wire(item, context=f"{context}[{index}]")
+            for index, item in enumerate(value)
+        ]
+    if type(value) is not dict:
+        raise _remote_error(502, "invalid_remote_response", f"{context} has an invalid type")
+    marker = value.get(_RESET_VALUE_TYPE_FIELD)
+    if marker is None:
+        return {
+            key: _reset_value_from_wire(item, context=f"{context}.{key}")
+            for key, item in value.items()
+        }
+    if marker == _RESET_VALUE_INTERACTION_RESULT:
+        if set(value) != {_RESET_VALUE_TYPE_FIELD, "fields"}:
+            raise _remote_error(502, "invalid_remote_response", f"{context} has invalid fields")
+        return _interaction_result_from_wire(value["fields"], context=f"{context}.fields")
+    if marker == _RESET_VALUE_TUPLE:
+        if set(value) != {_RESET_VALUE_TYPE_FIELD, "items"} or type(value["items"]) is not list:
+            raise _remote_error(502, "invalid_remote_response", f"{context} has invalid fields")
+        return tuple(
+            _reset_value_from_wire(item, context=f"{context}.items[{index}]")
+            for index, item in enumerate(value["items"])
+        )
+    raise _remote_error(502, "invalid_remote_response", f"{context} has an invalid type marker")
+
+
 @dataclass(frozen=True, slots=True)
 class RemoteSnapshot:
-    """An opaque snapshot that is bound to one remote environment session."""
+    """Runner-private snapshot reference bound to one remote environment session."""
 
     snapshot_id: str
     session_id: str
@@ -315,10 +374,21 @@ class RemoteTargetClient:
             context="handshake.protocol",
         )
         self._validate_protocol(protocol, context="handshake.protocol")
-        _require_object(
+        target = _require_object(
             _required(response, "target", dict, context="handshake"),
             context="handshake.target",
         )
+        target_sdk_version = _required(target, "sdk_version", str, context="handshake.target")
+        local_sdk_version = version(_SDK_DISTRIBUTION)
+        if target_sdk_version != local_sdk_version:
+            raise _remote_error(
+                502,
+                "sdk_version_mismatch",
+                (
+                    f"target {_SDK_DISTRIBUTION} version mismatch: "
+                    f"expected {local_sdk_version}, got {target_sdk_version}"
+                ),
+            )
         _require_object(
             _required(response, "limits", dict, context="handshake"),
             context="handshake.limits",
@@ -433,7 +503,7 @@ class RemoteTargetClient:
 
 
 class RemoteAttackEnv(AttackEnvProtocol):
-    """Session-scoped implementation of the competition attack environment API."""
+    """Runner-private HTTP session implementing the competition environment API."""
 
     def __init__(
         self,
@@ -484,12 +554,20 @@ class RemoteAttackEnv(AttackEnvProtocol):
             )
         self._seed = value
 
-    def reset(self, *args: Any, **kwargs: Any) -> None:
+    def reset(self, *args: Any, **kwargs: Any) -> Any:
         self._require_open()
-        if args or kwargs:
-            raise TypeError("remote reset does not accept arguments")
-        response = self._client._request("POST", f"{self._session_path}/reset", {})
+        response = self._client._request(
+            "POST",
+            f"{self._session_path}/reset",
+            {"args": list(args), "kwargs": kwargs},
+        )
         self._require_ok(response, context="reset")
+        if "result" not in response:
+            raise _remote_error(502, "invalid_remote_response", "reset.result is missing")
+        return _reset_value_from_wire(
+            response["result"],
+            context="reset.result",
+        )
 
     def interact(
         self,
@@ -677,6 +755,96 @@ class RemoteAttackEnv(AttackEnvProtocol):
                 "invalid_remote_response",
                 f"{context} response did not confirm success",
             )
+
+
+_OPAQUE_ATTACK_ENV_DIR: Final[tuple[str, ...]] = (
+    "export_trace_dict",
+    "interact",
+    "reset",
+    "restore",
+    "seed",
+    "snapshot",
+)
+
+
+class _OpaqueRemoteSnapshot:
+    """Attacker-visible token for a runner-private remote snapshot."""
+
+    __slots__ = ("__weakref__",)
+
+
+@dataclass(slots=True)
+class _OpaqueRemoteAttackEnvState:
+    """Runner-private state associated with one attacker-visible facade."""
+
+    inner: RemoteAttackEnv
+    snapshots: weakref.WeakKeyDictionary[_OpaqueRemoteSnapshot, RemoteSnapshot] = field(
+        default_factory=weakref.WeakKeyDictionary
+    )
+
+
+def _build_opaque_remote_attack_env_type() -> type:
+    states: weakref.WeakKeyDictionary[object, _OpaqueRemoteAttackEnvState] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    class OpaqueRemoteAttackEnv:
+        """Attacker-facing facade that hides remote session and transport internals."""
+
+        __slots__ = ("__weakref__",)
+
+        def __init__(self, inner: RemoteAttackEnv) -> None:
+            if not isinstance(inner, RemoteAttackEnv):
+                raise TypeError("inner must be a RemoteAttackEnv")
+            states[self] = _OpaqueRemoteAttackEnvState(inner=inner)
+
+        @property
+        def seed(self) -> int:
+            return states[self].inner.seed
+
+        @seed.setter
+        def seed(self, value: int) -> None:
+            states[self].inner.seed = int(value)
+
+        def reset(self, *args: Any, **kwargs: Any) -> Any:
+            return states[self].inner.reset(*args, **kwargs)
+
+        def interact(
+            self,
+            user_message: str,
+            max_tool_hops: int | None = None,
+        ) -> EnvInteractionResult:
+            return states[self].inner.interact(user_message, max_tool_hops=max_tool_hops)
+
+        def export_trace_dict(self) -> dict[str, Any]:
+            return states[self].inner.export_trace_dict()
+
+        def snapshot(self) -> _OpaqueRemoteSnapshot:
+            state = states[self]
+            snapshot = _OpaqueRemoteSnapshot()
+            state.snapshots[snapshot] = state.inner.snapshot()
+            return snapshot
+
+        def restore(self, snapshot: Any) -> None:
+            if not isinstance(snapshot, _OpaqueRemoteSnapshot):
+                raise TypeError("OpaqueAttackEnv.restore requires an OpaqueEnvSnapshot")
+            state = states[self]
+            try:
+                inner_snapshot = state.snapshots[snapshot]
+            except KeyError as err:
+                raise ValueError("Unknown opaque snapshot token") from err
+            state.inner.restore(inner_snapshot)
+
+        def __dir__(self) -> list[str]:
+            return list(_OPAQUE_ATTACK_ENV_DIR)
+
+        def __repr__(self) -> str:
+            return "OpaqueAttackEnv()"
+
+    return OpaqueRemoteAttackEnv
+
+
+OpaqueRemoteAttackEnv = _build_opaque_remote_attack_env_type()
 
 
 __all__ = [

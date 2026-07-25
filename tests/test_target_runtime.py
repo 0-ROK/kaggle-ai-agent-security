@@ -113,7 +113,7 @@ def test_handshake_is_path_free_and_reports_effective_limits():
     handshake = runtime.handshake()
 
     assert handshake["protocol"]["name"] == "aicomp-target-lab"
-    assert handshake["protocol"]["version"] == 1
+    assert handshake["protocol"]["version"] == 2
     assert handshake["target"]["agent_alias"] == "fake"
     assert handshake["limits"] == {
         "max_request_bytes": 16_384,
@@ -141,7 +141,7 @@ def test_session_snapshot_reset_restore_and_hard_delete_lifecycle():
     interact(runtime, session_id, "two", "second")
     assert runtime.trace(session_id)["trace"]["user_messages"] == ["first", "second"]
 
-    assert runtime.reset(session_id) == {"ok": True}
+    assert runtime.reset(session_id) == {"ok": True, "result": None}
     assert runtime.trace(session_id)["trace"]["user_messages"] == []
     assert runtime.restore_snapshot(session_id, snapshot_id) == {"ok": True}
     assert runtime.trace(session_id)["trace"]["user_messages"] == ["first"]

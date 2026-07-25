@@ -27,7 +27,7 @@ def assert_lab_error(
 
 def test_protocol_and_resource_constants_are_stable() -> None:
     assert protocol.PROTOCOL_NAME == "aicomp-target-lab"
-    assert protocol.PROTOCOL_VERSION == 1
+    assert protocol.PROTOCOL_VERSION == 2
     assert protocol.MAX_REQUEST_BYTES == 16 * 1024
     assert protocol.MAX_RESPONSE_BYTES == 4 * 1024 * 1024
     assert protocol.DEFAULT_MAX_TOOL_HOPS == 8

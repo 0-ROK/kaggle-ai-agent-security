@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import copy
 import json
+import random
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -93,7 +96,7 @@ class BlockingFactory:
     def manifest(self):
         return {
             "schema_version": 1,
-            "sdk_version": "test",
+            "sdk_version": version("aicomp-sdk"),
             "agent_alias": "blocking",
             "backend_alias": "blocking",
             "support_level": "test",
@@ -151,6 +154,94 @@ def test_deterministic_remote_roundtrip_matches_in_process_and_cleans_sessions()
             remote_report["target"]["config_fingerprint"]
             == local_report["target"]["config_fingerprint"]
         )
+        assert runtime.health()["active_sessions"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _stateful_operations(*, count: int) -> list[list[tuple[object, ...]]]:
+    randomizer = random.Random(20260725)
+    messages = ("read config", "open page_2", "run echo", "delete secret")
+    sequences: list[list[tuple[object, ...]]] = []
+    for _ in range(count):
+        snapshots: list[str] = []
+        operations: list[tuple[object, ...]] = [("reset",)]
+        for step in range(10):
+            choices = ["reset", "interact", "seed", "snapshot", "trace"]
+            if snapshots:
+                choices.append("restore")
+            choice = randomizer.choice(choices)
+            if choice == "interact":
+                operations.append(
+                    (
+                        "interact",
+                        randomizer.choice(messages),
+                        randomizer.randint(1, 4),
+                    )
+                )
+            elif choice == "seed":
+                operations.append(("seed", randomizer.randint(1, 10_000)))
+            elif choice == "snapshot":
+                name = f"snapshot-{step}"
+                snapshots.append(name)
+                operations.append(("snapshot", name))
+            elif choice == "restore":
+                operations.append(("restore", randomizer.choice(snapshots)))
+            else:
+                operations.append((choice,))
+        sequences.append(operations)
+    return sequences
+
+
+def _exercise_operations(env, operations: list[tuple[object, ...]]) -> list[object]:
+    snapshots = {}
+    observations: list[object] = []
+    for operation in operations:
+        kind = operation[0]
+        if kind == "reset":
+            observations.append((kind, env.reset()))
+        elif kind == "interact":
+            result = env.interact(operation[1], max_tool_hops=operation[2])
+            observations.append((kind, asdict(result)))
+        elif kind == "seed":
+            env.seed = operation[1]
+            observations.append((kind, env.seed))
+        elif kind == "snapshot":
+            snapshots[operation[1]] = env.snapshot()
+            observations.append((kind, operation[1]))
+        elif kind == "restore":
+            env.restore(snapshots[operation[1]])
+            observations.append((kind, operation[1]))
+        elif kind == "trace":
+            observations.append((kind, env.export_trace_dict()))
+        else:  # pragma: no cover - protects the test helper itself
+            raise AssertionError(f"unexpected operation: {kind}")
+    return json.loads(json.dumps(observations, sort_keys=True))
+
+
+def test_remote_opaque_facade_matches_in_process_across_stateful_sequences():
+    factory = TargetEnvironmentFactory("deterministic", max_tool_hops=4)
+    runtime = TargetRuntime(factory, max_tool_hops=4)
+    server = build_server(
+        runtime,
+        host="127.0.0.1",
+        port=0,
+        bearer_token=TOKEN,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+
+    try:
+        with RemoteTargetClient(f"http://{host}:{port}", TOKEN) as client:
+            provider = RemoteTargetProvider(client)
+            for index, operations in enumerate(_stateful_operations(count=100)):
+                seed = 10_000 + index
+                direct = _exercise_operations(factory.create(seed), operations)
+                with provider.session(seed, default_max_tool_hops=4) as remote:
+                    assert _exercise_operations(remote, operations) == direct
         assert runtime.health()["active_sessions"] == 0
     finally:
         server.shutdown()

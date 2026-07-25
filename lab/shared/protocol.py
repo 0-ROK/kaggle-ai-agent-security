@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 PROTOCOL_NAME = "aicomp-target-lab"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024

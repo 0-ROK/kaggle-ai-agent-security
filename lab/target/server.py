@@ -355,8 +355,20 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
         if endpoint == "session":
             return runtime.delete_session(arguments[0]), 200
         if endpoint == "reset":
-            validate_exact_fields(body, name="request body")
-            return runtime.reset(arguments[0]), 200
+            request = validate_exact_fields(
+                body,
+                optional=("args", "kwargs"),
+                name="request body",
+            )
+            reset_args = request.get("args", [])
+            reset_kwargs = request.get("kwargs", {})
+            if type(reset_args) is not list or type(reset_kwargs) is not dict:
+                raise LabError(400, "invalid_field_type", "reset args and kwargs have invalid types")
+            return runtime.reset(
+                arguments[0],
+                reset_args=reset_args,
+                reset_kwargs=reset_kwargs,
+            ), 200
         if endpoint == "interact":
             request = validate_exact_fields(
                 body,

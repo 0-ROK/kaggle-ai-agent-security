@@ -177,7 +177,7 @@ def test_health_and_handshake_require_auth_and_use_safe_headers():
 
         status, _, payload = request(server, "GET", "/v1/handshake")
         assert status == 200
-        assert payload["protocol"] == {"name": "aicomp-target-lab", "version": 1}
+        assert payload["protocol"] == {"name": "aicomp-target-lab", "version": 2}
         assert payload["target"]["agent_alias"] == "fake"
         assert "path" not in json.dumps(payload).casefold()
 
@@ -263,7 +263,7 @@ def test_session_endpoints_cover_interact_trace_snapshots_seed_and_delete():
             body={},
         )
         assert status == 200
-        assert reset == {"ok": True}
+        assert reset == {"ok": True, "result": None}
 
         status, _, deleted = request(
             server,

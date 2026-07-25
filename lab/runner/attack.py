@@ -51,7 +51,7 @@ from lab.target.options import (
     validate_target_factory_arguments,
 )
 
-from .remote import RemoteTargetClient
+from .remote import OpaqueRemoteAttackEnv, RemoteTargetClient
 
 _REPORT_SCHEMA_VERSION: Final[int] = 1
 _DEFAULT_SEED: Final[int] = 123
@@ -120,7 +120,7 @@ class RemoteTargetProvider:
             seed,
             default_max_tool_hops=default_max_tool_hops,
         ) as env:
-            yield env
+            yield OpaqueRemoteAttackEnv(env)
 
     def report_metadata(self) -> dict[str, Any]:
         return {

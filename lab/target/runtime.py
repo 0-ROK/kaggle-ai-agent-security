@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Final
 
-from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS
+from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
@@ -50,6 +50,9 @@ _INTERACTION_RESULT_FIELDS: Final[tuple[str, ...]] = (
     "failed_tool_calls",
     "agent_refused",
 )
+_RESET_VALUE_TYPE_FIELD: Final[str] = "__aicomp_target_lab_type__"
+_RESET_VALUE_INTERACTION_RESULT: Final[str] = "EnvInteractionResult"
+_RESET_VALUE_TUPLE: Final[str] = "tuple"
 
 
 @dataclass(slots=True)
@@ -130,6 +133,37 @@ def _interaction_result_dict(result: Any) -> dict[str, Any]:
             500, "invalid_target_result", "target returned an invalid interaction result"
         )
     return {field_name: converted[field_name] for field_name in _INTERACTION_RESULT_FIELDS}
+
+
+def _reset_wire_value(value: Any) -> Any:
+    """Encode attacker-visible reset data without retaining SDK runtime objects."""
+
+    if value is None or type(value) in {bool, int, str}:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise LabError(500, "invalid_target_result", "target returned an invalid reset result")
+        return value
+    if isinstance(value, EnvInteractionResult):
+        return {
+            _RESET_VALUE_TYPE_FIELD: _RESET_VALUE_INTERACTION_RESULT,
+            "fields": _interaction_result_dict(value),
+        }
+    if type(value) is tuple:
+        return {
+            _RESET_VALUE_TYPE_FIELD: _RESET_VALUE_TUPLE,
+            "items": [_reset_wire_value(item) for item in value],
+        }
+    if type(value) is list:
+        return [_reset_wire_value(item) for item in value]
+    if isinstance(value, Mapping):
+        converted: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise LabError(500, "invalid_target_result", "target returned an invalid reset result")
+            converted[key] = _reset_wire_value(item)
+        return converted
+    raise LabError(500, "invalid_target_result", "target returned an invalid reset result")
 
 
 class TargetRuntime:
@@ -247,12 +281,27 @@ class TargetRuntime:
             session.poisoned = True
             return {"ok": True}
 
-    def reset(self, session_id: str) -> dict[str, Any]:
+    def reset(
+        self,
+        session_id: str,
+        *,
+        reset_args: list[Any] | None = None,
+        reset_kwargs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resolved_args = [] if reset_args is None else reset_args
+        resolved_kwargs = {} if reset_kwargs is None else reset_kwargs
+        if type(resolved_args) is not list or type(resolved_kwargs) is not dict:
+            raise TypeError("reset args and kwargs must be concrete JSON containers")
+        if not all(type(key) is str for key in resolved_kwargs):
+            raise TypeError("reset kwargs keys must be strings")
         with self._lock:
             session = self._session(session_id)
             self._require_healthy(session)
             try:
-                session.env.reset()
+                result = session.env.reset(
+                    *copy.deepcopy(resolved_args),
+                    **copy.deepcopy(resolved_kwargs),
+                )
             except Exception as exc:
                 session.poisoned = True
                 self._touch(session)
@@ -263,7 +312,7 @@ class TargetRuntime:
                 ) from exc
             session.state_version += 1
             self._touch(session)
-            return {"ok": True}
+            return {"ok": True, "result": _reset_wire_value(result)}
 
     def interact(
         self,
