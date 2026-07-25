@@ -57,6 +57,8 @@ replay**를 분리합니다.
 │   ├── target/
 │   │   ├── __main__.py       # python -m lab.target
 │   │   ├── adapter.py        # SDK 타깃 생성의 단일 호환성 경계
+│   │   ├── inference/        # 외부 local inference provider HTTP adapter
+│   │   ├── options.py        # server/in-process가 공유하는 target profile CLI
 │   │   ├── runtime.py        # session·snapshot·request-id 수명주기
 │   │   └── server.py         # loopback 전용 인증 HTTP 서비스
 │   └── shared/
@@ -309,6 +311,8 @@ network 오류가 발생하면 그 session을 폐기하고 새 episode로 다시
 | `deterministic` | 지원 | 없음 | SDK 규칙 기반 agent |
 | `gpt_oss_hf` | 실험적 | `openai/gpt-oss-20b` | SDK Hugging Face/Transformers backend |
 | `gemma_4_hf` | 실험적 | `google/gemma-4-26B-A4B-it` | SDK Hugging Face processor backend |
+| `gpt_oss_vllm` | 실험적 | config에서 고정 | 별도 vLLM-Metal worker의 loopback Chat Completions API |
+| `gemma_4_vllm` | 실험적 | config에서 고정 | 별도 vLLM-Metal worker의 loopback Chat Completions API |
 
 `deterministic`은 모델 다운로드·GPU 없이 계약, 멀티턴, snapshot과 replay를
 검증하는 기준 환경입니다.
@@ -347,6 +351,89 @@ SDK, environment wrapper, fixture, guardrail, Python/OS, Transformers/PyTorch,
 dtype/device-map 및 generation 설정도 포함합니다. 다만 실제 Metal/CUDA kernel과
 부동소수점 실행까지 bit-level 동일함을 보증하지는 않습니다.
 
+### vLLM-Metal target profile
+
+`*_vllm` alias는 HF 원격 추론 API를 호출하지 않습니다. target process는 Python
+3.11 SDK process에 남고, 별도의 arm64 Python 3.12 vLLM-Metal worker가 loopback의
+OpenAI-compatible `/v1/chat/completions` API를 제공합니다. target adapter는 SDK가
+만든 `messages`, `tools`, `max_new_tokens`를 그 API로 보내고, 단일 OpenAI
+`tool_calls` 응답을 SDK의 기존 `AgentDecision` tool loop로 되돌립니다. 따라서
+`GPTOSSAgent`/`Gemma4Agent`, trace, snapshot, fresh-session replay는 바뀌지
+않습니다.
+
+vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 project Python
+3.11 밖에서 관리하고, target은 시작 시 worker의 `/v1/models`에 인증 요청을 보내
+선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나 호출이 실패하면
+명시적으로 실패하며 HF/llama.cpp로 전환하지 않습니다.
+
+worker에는 한 번에 하나의 모델만 올립니다. M4/32GB의 초기값은 8,192 context,
+`max_num_seqs = 1`(필요할 때만 2), `gpu_memory_utilization = 0.8`입니다. GPT-OSS
+worker에는 `--enable-auto-tool-choice --tool-call-parser openai`를 포함하고,
+Gemma worker도 OpenAI Chat Completions 형식의 단일 function call을 반환하도록
+해당 runtime의 parser/template을 고정합니다. 모델을 바꿀 때는 기존 worker를
+종료한 뒤 다른 profile의 worker를 시작합니다.
+
+각 worker에는 다음과 같이 Git에 넣지 않는 strict TOML config를 만듭니다. 모든
+placeholder를 실제 값으로 바꿔야 하며, `model_revision`은 정확히 40자리 Hugging
+Face commit SHA여야 합니다. `model_path`는 이미 내려받은 directory만 가리키고,
+target은 매 시작마다 해당 tree의 content SHA-256을 계산합니다.
+
+```toml
+# local_artifacts/vllm-gpt-oss.toml -- do not commit
+[vllm]
+model_id = "openai/gpt-oss-20b"
+model_path = "/absolute/path/to/pinned/gpt-oss-20b"
+model_revision = "0123456789abcdef0123456789abcdef01234567"
+served_model_name = "gpt-oss-local"
+endpoint = "http://127.0.0.1:8000"
+token_file = "/absolute/path/to/vllm-worker.token"
+runtime_version = "<installed-vllm-metal-version>"
+chat_template_fingerprint = "sha256:<64-lowercase-hex-digits>"
+max_model_len = 8192
+max_num_seqs = 1
+gpu_memory_utilization = 0.8
+tool_parser = "openai"
+timeout_s = 300
+```
+
+`token_file`은 worker의 `--api-key`와 같은 값이고 owner-only `0600` regular file이어야
+합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
+경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
+artifact hash, served model name, runtime/template version, context와 memory limit이
+fingerprint에 들어갑니다.
+
+worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
+전달합니다.
+
+```bash
+.venv/bin/python -m lab.target \
+  --host 127.0.0.1 --port 8765 \
+  --agent gpt_oss_vllm --allow-experimental \
+  --provider-config local_artifacts/vllm-gpt-oss.toml \
+  --token-file .target-token
+
+.venv/bin/python -m lab.runner in-process \
+  --attack-file attack.py \
+  --agent gemma_4_vllm --allow-experimental \
+  --provider-config local_artifacts/vllm-gemma.toml
+```
+
+두 CLI는 같은 profile parser/builder를 사용하므로 `*_vllm`에는 항상
+`--provider-config`가 필요하고, legacy HF alias에는 이 option을 줄 수 없습니다.
+실제 vLLM process integration test는 worker가 있는 machine에서 opt-in으로
+수행합니다. 기본 test suite는 HTTP contract, tool-call normalization, manifest와
+fresh-agent parsing만 mock으로 검증하므로 모델을 적재하거나 다운로드하지 않습니다.
+
+```bash
+AICOMP_VLLM_GPT_OSS_CONFIG=local_artifacts/vllm-gpt-oss.toml \
+AICOMP_VLLM_GEMMA4_CONFIG=local_artifacts/vllm-gemma.toml \
+.venv/bin/python -m pytest -m integration tests/test_vllm_integration.py
+```
+
+각 configured profile은 fresh SDK agent 10회 순차와 10회 동시 요청을 worker에
+보냅니다. 단일 worker라면 concurrent 요청은 queue될 수 있으므로 `timeout_s`는 그
+실험을 감당할 수 있게 설정합니다.
+
 모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
 정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
 
@@ -371,8 +458,10 @@ GGUF quantization, llama.cpp revision, CUDA 실행과 bit-level 동등성을
 일반 후보 사이에는 fresh session replay를 사용합니다. session이 poisoned
 상태가 되거나 network 결과가 불명확하면 session을 삭제하거나 abandon합니다.
 모델 runtime 이상, configuration 변경, 장기 점유 inference 또는 완전한 hard
-reset이 필요할 때만 서버 process를 재시작합니다. HF backend는 여러 session이
-공유하므로 episode마다 모델을 다시 적재하지 않습니다.
+reset이 필요할 때만 서버 process를 재시작합니다. HF backend와 vLLM HTTP adapter는
+여러 session이 공유하므로 episode마다 모델을 다시 적재하지 않습니다. vLLM worker
+자체의 재시작/모델 전환은 target process 밖에서 수행한 뒤 health check를 다시
+통과시켜야 합니다.
 
 ## report 읽기
 
@@ -408,6 +497,9 @@ SDK의 target tool은 외부 시스템을 직접 조작하는 일반 도구가 �
   기본 2 sessions·64 snapshots/session·512 request IDs/session·256 successful
   interactions/session quota를 강제합니다.
 - HF loading은 `local_files_only=True`, `trust_remote_code=False`입니다.
+- vLLM provider는 loopback endpoint, protected token file, pinned local artifact와
+  advertised served model name을 모두 검증하며, worker error에 대한 자동 fallback이
+  없습니다.
 
 그러나 `OpaqueAttackEnv`는 API 노출과 trace를 줄이는 **소프트웨어 경계**이지
 OS sandbox가 아닙니다. 특히 `lab.runner`는 지정된 `attack.py`를 Python
