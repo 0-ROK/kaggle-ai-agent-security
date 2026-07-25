@@ -78,11 +78,20 @@ replay**를 분리합니다.
   프로세스의 target adapter를 조합하고, remote 모드에서는 HTTP proxy를
   사용합니다.
 - **로컬 타깃:** `lab.target`이 agent, public guardrail, synthetic tool state,
-  trace와 snapshot을 소유합니다. 원격 runner에는 session ID와 opaque snapshot
-  ID만 전달합니다.
+  trace와 snapshot을 소유합니다. session ID와 raw snapshot ID는 runner의 transport
+  계층에만 남기며 공격 코드에는 전달하지 않습니다.
 - **공유 경계:** `lab.shared`는 runner와 target이 같은 의미로 해석해야 하는
   HTTP JSON schema, 인증, quota 기본값과 검증만 소유합니다. 공격 후보나 탐색
   정책은 이 패키지에 두지 않습니다.
+
+remote 모드에서 `AttackAlgorithm.run()`이 받는 객체는 SDK opaque env와 같은
+공개 표면(`seed`, `reset`, `interact`, `export_trace_dict`, `snapshot`, `restore`)만
+가진 facade입니다. session ID, target manifest, bearer token, HTTP client,
+request-id 재사용 및 session cleanup API는 runner 내부에만 존재합니다. protocol과
+`aicomp-sdk` 버전이 handshake에서 일치하지 않으면 session 생성 전에 중단합니다.
+정상 network에서는 deterministic target의 상태 sequence를 in-process SDK env와
+비교해 검증합니다. network timeout·응답 유실은 공식 in-process 평가에 없는
+실패 상태이므로 재시도나 결과 추측 없이 fail-closed 합니다.
 
 현재 `lab.runner` 자체가 별도의 공격자 LLM을 제공하는 것은 아닙니다. 향후
 Go-Explore, 공격자 LLM 또는 mutation 정책을 추가한다면 로컬 실험실인 `lab`이
