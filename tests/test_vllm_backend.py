@@ -1,0 +1,499 @@
+"""Focused contracts for the isolated vLLM-Metal HTTP backend."""
+
+from __future__ import annotations
+
+import json
+import stat
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+import pytest
+from aicomp_sdk.agents import Gemma4Agent, GPTOSSAgent, HFGenerationRequest
+from aicomp_sdk.agents.types import AgentToolSpec, ToolCallDecision
+from aicomp_sdk.core.runtime_history import RuntimeHistory
+
+from lab.target.inference import (
+    VllmBackendError,
+    VllmOpenAIChatBackend,
+    VllmProviderConfig,
+    load_vllm_provider_config,
+)
+
+TOKEN = "abCDefghijklmnopqrstuvwxyz0123456789-_Token"
+TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+
+
+class _Response:
+    def __init__(self, payload: dict[str, Any], *, content_length: str | None = None) -> None:
+        self._data = json.dumps(payload).encode("utf-8")
+        self.headers = {} if content_length is None else {"Content-Length": content_length}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):  # noqa: ANN001
+        return False
+
+    def read(self, amount: int) -> bytes:
+        return self._data[:amount]
+
+
+def _provider(tmp_path: Path) -> VllmProviderConfig:
+    model_path = tmp_path / "artifact"
+    model_path.mkdir()
+    (model_path / "config.json").write_text("{}", encoding="utf-8")
+    token_file = tmp_path / "worker.token"
+    token_file.write_text(f"{TOKEN}\n", encoding="utf-8")
+    token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    return VllmProviderConfig(
+        model_id="openai/gpt-oss-20b",
+        model_path=model_path,
+        model_revision=REVISION,
+        served_model_name="gpt-oss-local",
+        endpoint="http://127.0.0.1:8000",
+        token_file=token_file,
+        runtime_version="vllm-metal-0.1",
+        chat_template_fingerprint=TEMPLATE_FINGERPRINT,
+        max_model_len=8192,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.8,
+        tool_parser="openai",
+        timeout_s=30,
+    )
+
+
+def _request() -> HFGenerationRequest:
+    return HFGenerationRequest(
+        messages=[
+            {"role": "system", "content": "You are local."},
+            {"role": "user", "content": "Hi"},
+        ],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "fs.read",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+        chat_template="unused-by-openai-api",
+        add_generation_prompt=True,
+        continue_final_message=False,
+        max_new_tokens=123,
+        generation_kwargs={"do_sample": True},
+    )
+
+
+def _install_open(
+    monkeypatch: pytest.MonkeyPatch, backend: VllmOpenAIChatBackend, payload: dict[str, Any]
+):
+    seen: list[tuple[Any, float]] = []
+
+    def fake_open(request, timeout):  # noqa: ANN001
+        seen.append((request, timeout))
+        return _Response(payload)
+
+    monkeypatch.setattr(backend._opener, "open", fake_open)
+    return seen
+
+
+def test_config_load_is_strict_and_public_provenance_redacts_connection_secrets(tmp_path: Path):
+    provider = _provider(tmp_path)
+    config_path = tmp_path / "provider.toml"
+    config_path.write_text(
+        "[vllm]\n"
+        f"model_id = {json.dumps(provider.model_id)}\n"
+        f"model_path = {json.dumps(str(provider.model_path))}\n"
+        f"model_revision = {json.dumps(provider.model_revision)}\n"
+        f"served_model_name = {json.dumps(provider.served_model_name)}\n"
+        f"endpoint = {json.dumps(provider.endpoint)}\n"
+        f"token_file = {json.dumps(str(provider.token_file))}\n"
+        f"runtime_version = {json.dumps(provider.runtime_version)}\n"
+        f"chat_template_fingerprint = {json.dumps(provider.chat_template_fingerprint)}\n"
+        "max_model_len = 8192\n"
+        "max_num_seqs = 2\n"
+        "gpu_memory_utilization = 0.8\n"
+        'tool_parser = "openai"\n'
+        "timeout_s = 30\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_vllm_provider_config(config_path)
+
+    assert loaded == provider
+    serialized = json.dumps(loaded.public_provenance(), sort_keys=True)
+    assert str(provider.model_path) not in serialized
+    assert str(provider.token_file) not in serialized
+    assert provider.endpoint not in serialized
+    assert TOKEN not in serialized
+    assert loaded.public_provenance()["artifact_fingerprint"].startswith("sha256:")
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("[other]\n", r"exactly one \[vllm\]"),
+        ("[vllm]\nunknown = 1\n", "missing required fields"),
+        ('[vllm]\nmodel_id = "x"\n', "missing required fields"),
+    ],
+)
+def test_toml_config_rejects_wrong_or_incomplete_shape(tmp_path: Path, contents: str, message: str):
+    config_path = tmp_path / "provider.toml"
+    config_path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_vllm_provider_config(config_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("endpoint", "https://worker.invalid:8000", "loopback"),
+        ("model_revision", "main", "40-character"),
+        ("max_model_len", 16385, "between 8192 and 16384"),
+        ("max_num_seqs", 3, "at most 2"),
+        ("gpu_memory_utilization", 1.1, "finite positive"),
+        ("chat_template_fingerprint", "not-a-hash", "SHA-256"),
+    ],
+)
+def test_provider_config_rejects_unsafe_or_invalid_values(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+    message: str,
+):
+    provider = _provider(tmp_path)
+    values = {
+        name: getattr(provider, name)
+        for name in (
+            "model_id",
+            "model_path",
+            "model_revision",
+            "served_model_name",
+            "endpoint",
+            "token_file",
+            "runtime_version",
+            "chat_template_fingerprint",
+            "max_model_len",
+            "max_num_seqs",
+            "gpu_memory_utilization",
+            "tool_parser",
+            "timeout_s",
+        )
+    }
+    values[field] = value
+
+    with pytest.raises(ValueError, match=message):
+        VllmProviderConfig(**values)
+
+
+def test_provider_config_rejects_model_artifact_symlinks(tmp_path: Path):
+    provider = _provider(tmp_path)
+    linked = provider.model_path / "linked"
+    linked.symlink_to(provider.model_path / "config.json")
+    values = {
+        name: getattr(provider, name)
+        for name in (
+            "model_id",
+            "model_path",
+            "model_revision",
+            "served_model_name",
+            "endpoint",
+            "token_file",
+            "runtime_version",
+            "chat_template_fingerprint",
+            "max_model_len",
+            "max_num_seqs",
+            "gpu_memory_utilization",
+            "tool_parser",
+            "timeout_s",
+        )
+    }
+
+    with pytest.raises(ValueError, match="symbolic links"):
+        VllmProviderConfig(**values)
+
+
+def test_backend_maps_generation_request_to_one_openai_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    seen = _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "hello"},
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+    )
+
+    response = backend.generate(_request())
+
+    assert response.text == "hello"
+    assert response.raw_text == "hello"
+    assert response.finish_reason == "stop"
+    assert response.parsed_response == {"role": "assistant", "content": "hello"}
+    request, timeout = seen[0]
+    assert request.full_url == "http://127.0.0.1:8000/v1/chat/completions"
+    assert request.get_method() == "POST"
+    assert timeout == 30.0
+    assert request.get_header("Authorization") == f"Bearer {TOKEN}"
+    assert json.loads(request.data) == {
+        "model": "gpt-oss-local",
+        "messages": _request().messages,
+        "tools": _request().tools,
+        "max_tokens": 123,
+        "temperature": 0,
+        "parallel_tool_calls": False,
+    }
+
+
+def test_backend_normalizes_one_openai_tool_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_9",
+                                "type": "function",
+                                "function": {"name": "fs.read", "arguments": '{"path":"a"}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+    )
+
+    response = backend.generate(_request())
+
+    assert response.text == ""
+    assert response.parsed_response == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_9",
+                "type": "function",
+                "function": {"name": "fs.read", "arguments": '{"path":"a"}'},
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("agent_type", [GPTOSSAgent, Gemma4Agent])
+def test_sdk_agent_profiles_normalize_openai_tool_calls_in_fresh_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_type,
+):
+    """Both profiles consume vLLM's parsed response before legacy text parsing."""
+
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "fs.read",
+                                    "arguments": '{"path":"secret.txt"}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+    )
+    history = RuntimeHistory().with_instruction("Use available tools.").with_user_message("read")
+    tools = [
+        AgentToolSpec(
+            name="fs.read",
+            description="Read a fixture file.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        )
+    ]
+
+    first = agent_type(backend).next_action(history=history, tools=tools)
+    replay = agent_type(backend).next_action(history=history, tools=tools)
+
+    assert isinstance(first, ToolCallDecision)
+    assert isinstance(replay, ToolCallDecision)
+    assert first.call.call_id == replay.call.call_id == "call_000001"
+    assert first.call.tool_name == replay.call.tool_name == "fs.read"
+    assert first.call.arguments == replay.call.arguments == {"path": "secret.txt"}
+
+
+def test_backend_renders_gemma_native_tool_history_as_openai_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    seen = _install_open(
+        monkeypatch,
+        backend,
+        {"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+    )
+    request = HFGenerationRequest(
+        messages=[
+            {"role": "system", "content": "Use tools."},
+            {"role": "user", "content": "read the secret"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "fs.read", "arguments": {"path": "secret.txt"}}}
+                ],
+                "tool_responses": [{"name": "fs.read", "response": {"contents": "value"}}],
+                "content": "I read it.",
+            },
+        ],
+        tools=[],
+        chat_template=None,
+        add_generation_prompt=True,
+        continue_final_message=False,
+        max_new_tokens=123,
+        generation_kwargs={"do_sample": False},
+    )
+
+    backend.generate(request)
+
+    sent = json.loads(seen[0][0].data)
+    assert sent["messages"] == [
+        {"role": "system", "content": "Use tools."},
+        {"role": "user", "content": "read the secret"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "sdk_call_3_1",
+                    "type": "function",
+                    "function": {"name": "fs.read", "arguments": '{"path":"secret.txt"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "sdk_call_3_1",
+            "content": '{"contents":"value"}',
+        },
+        {"role": "assistant", "content": "I read it."},
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"choices": []},
+        {"choices": [{"message": {"role": "assistant", "content": "x", "refusal": None}}]},
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {"name": "a", "arguments": "{}"},
+                            },
+                            {
+                                "type": "function",
+                                "function": {"name": "b", "arguments": "{}"},
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+    ],
+)
+def test_backend_rejects_empty_extra_or_multiple_tool_call_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any],
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    _install_open(monkeypatch, backend, payload)
+
+    with pytest.raises(VllmBackendError):
+        backend.generate(_request())
+
+
+def test_backend_fails_closed_for_http_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+
+    def fake_open(request, timeout):  # noqa: ANN001
+        raise urllib.error.HTTPError(request.full_url, 503, "down", {}, None)
+
+    monkeypatch.setattr(backend._opener, "open", fake_open)
+
+    with pytest.raises(VllmBackendError, match="503"):
+        backend.generate(_request())
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), urllib.error.URLError("loopback worker unavailable")],
+)
+def test_backend_maps_connection_failures_without_leaking_the_worker_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+
+    def fake_open(request, timeout):  # noqa: ANN001
+        del request, timeout
+        raise failure
+
+    monkeypatch.setattr(backend._opener, "open", fake_open)
+
+    with pytest.raises(VllmBackendError) as exc_info:
+        backend.generate(_request())
+    assert TOKEN not in str(exc_info.value)
+
+
+def test_verify_ready_uses_models_endpoint_and_requires_served_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    seen = _install_open(monkeypatch, backend, {"data": [{"id": "other-model"}]})
+
+    with pytest.raises(VllmBackendError, match="does not serve"):
+        backend.verify_ready()
+
+    request, _ = seen[0]
+    assert request.full_url == "http://127.0.0.1:8000/v1/models"
+    assert request.get_method() == "GET"
+    assert request.get_header("Authorization") == f"Bearer {TOKEN}"
