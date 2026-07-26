@@ -19,6 +19,7 @@ from lab.target.inference import (
     VllmProviderConfig,
     load_vllm_provider_config,
 )
+from lab.telemetry import TelemetryContext, activate_telemetry
 
 TOKEN = "abCDefghijklmnopqrstuvwxyz0123456789-_Token"
 TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
@@ -29,6 +30,27 @@ class _Response:
     def __init__(self, payload: dict[str, Any], *, content_length: str | None = None) -> None:
         self._data = json.dumps(payload).encode("utf-8")
         self.headers = {} if content_length is None else {"Content-Length": content_length}
+        choices = payload.get("choices")
+        if type(choices) is list:
+            stream_choices = [
+                {
+                    "index": choice.get("index", 0),
+                    "delta": choice.get("message", {}),
+                    "finish_reason": choice.get("finish_reason", "stop"),
+                }
+                for choice in choices
+                if type(choice) is dict
+            ]
+            self._lines = iter(
+                [
+                    f"data: {json.dumps({'choices': stream_choices})}\n".encode("utf-8"),
+                    b"\n",
+                    b"data: [DONE]\n",
+                    b"\n",
+                ]
+            )
+        else:
+            self._lines = iter(())
 
     def __enter__(self):
         return self
@@ -38,6 +60,45 @@ class _Response:
 
     def read(self, amount: int) -> bytes:
         return self._data[:amount]
+
+    def readline(self, amount: int = -1) -> bytes:
+        del amount
+        return next(self._lines, b"")
+
+
+class _StreamResponse:
+    def __init__(self, frames: list[str]) -> None:
+        self._lines = iter([frame.encode("utf-8") for frame in frames])
+        self.headers = {"Content-Type": "text/event-stream"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):  # noqa: ANN001
+        return False
+
+    def readline(self, amount: int = -1) -> bytes:
+        del amount
+        return next(self._lines, b"")
+
+
+class _TelemetryRecorder:
+    run_id = "run_test"
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any], TelemetryContext | None]] = []
+
+    def verify_ready(self) -> None:
+        return None
+
+    def emit(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> None:
+        self.events.append((kind, payload, context))
 
 
 def _provider(
@@ -335,6 +396,77 @@ def test_backend_maps_generation_request_to_one_openai_completion(
         "max_tokens": 123,
         "temperature": 0,
         "parallel_tool_calls": False,
+        "stream": True,
+    }
+
+
+def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    frames = [
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Read "},"finish_reason":null}]}\n',
+        "\n",
+        'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null}]}\n',
+        "\n",
+        'data: {"choices":[{"index":0,"delta":{"content":"."},"finish_reason":"stop"}]}\n',
+        "\n",
+        "data: [DONE]\n",
+        "\n",
+    ]
+    seen: list[Any] = []
+
+    def fake_open(request, timeout):  # noqa: ANN001
+        seen.append((request, timeout))
+        return _StreamResponse(frames)
+
+    monkeypatch.setattr(backend._opener, "open", fake_open)
+    recorder = _TelemetryRecorder()
+    with activate_telemetry(
+        recorder,
+        TelemetryContext(session_id="session_1", interaction_id="interaction_1", turn_id="turn_1"),
+    ):
+        response = backend.generate(_request())
+
+    assert response.text == "ready."
+    assert response.parsed_response == {"role": "assistant", "content": "ready."}
+    assert json.loads(seen[0][0].data)["stream"] is True
+    assert [kind for kind, _, _ in recorder.events] == [
+        "generation.started",
+        "generation.delta",
+        "generation.delta",
+        "generation.delta",
+        "generation.completed",
+    ]
+    assert recorder.events[-1][1]["response"]["choices"][0]["message"]["reasoning"] == "Read "
+
+
+def test_backend_reassembles_a_single_streamed_tool_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    frames = [
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fs.read","arguments":"{\\"path\\":\\""}}]},"finish_reason":null}]}\n',
+        "\n",
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"report.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+        "\n",
+        "data: [DONE]\n",
+        "\n",
+    ]
+
+    monkeypatch.setattr(backend._opener, "open", lambda request, timeout: _StreamResponse(frames))
+
+    response = backend.generate(_request())
+
+    assert response.parsed_response == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "fs.read", "arguments": '{"path":"report.txt"}'},
+            }
+        ],
     }
 
 

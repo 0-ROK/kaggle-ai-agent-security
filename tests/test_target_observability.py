@@ -9,7 +9,7 @@ from aicomp_sdk.agents.types import FinalResponseDecision
 from aicomp_sdk.hooks import HookContext, HookStage
 
 from lab.target.observability import ObservedAgent, TargetTelemetrySession
-from lab.telemetry import TelemetryContext
+from lab.telemetry import TelemetryContext, emit_active_telemetry
 
 
 class RecordingEmitter:
@@ -78,6 +78,37 @@ def test_observed_agent_and_debug_sink_keep_one_turn_correlation_id() -> None:
     turn_ids = [context.turn_id for _, _, context in emitter.events if context is not None]
     assert turn_ids == [turn_ids[0], turn_ids[0], turn_ids[0]]
     assert emitter.events[-1][1]["response_payload"] == {"text": "done"}
+
+
+def test_observed_agent_binds_the_turn_for_inference_delta_telemetry() -> None:
+    emitter = RecordingEmitter()
+    telemetry = TargetTelemetrySession(emitter, session_id="observer_session_1")
+    telemetry.begin_interaction("observer_interaction_1")
+
+    @dataclass
+    class StreamingAgent:
+        def next_action(self, *, history: Any, tools: Sequence[Any]) -> FinalResponseDecision:
+            del history, tools
+            assert emit_active_telemetry("generation.delta", {"content": "hel"})
+            return FinalResponseDecision(text="hello")
+
+        def reset_state(self) -> None:
+            return None
+
+        def snapshot_state(self) -> dict[str, object]:
+            return {"version": 1, "backend": "test", "data": {}}
+
+        def restore_state(self, snapshot: object) -> None:
+            del snapshot
+
+    ObservedAgent(StreamingAgent(), telemetry).next_action(history=object(), tools=[])
+
+    generation_event = next(event for event in emitter.events if event[0] == "generation.delta")
+    assert generation_event[1] == {"content": "hel"}
+    assert generation_event[2] is not None
+    assert generation_event[2].session_id == "observer_session_1"
+    assert generation_event[2].interaction_id == "observer_interaction_1"
+    assert generation_event[2].turn_id is not None
 
 
 def test_sdk_hooks_emit_tool_and_guardrail_transcript_events() -> None:

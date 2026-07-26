@@ -31,6 +31,7 @@ from lab.shared.protocol import (
     is_loopback_host,
     resolve_token,
 )
+from lab.telemetry import emit_active_telemetry
 
 _FINGERPRINT_PREFIX: Final[str] = "sha256:"
 _HASH_CHUNK_BYTES: Final[int] = 1024 * 1024
@@ -381,20 +382,33 @@ class VllmOpenAIChatBackend:
             "max_tokens": request.max_new_tokens,
             "temperature": 0,
             "parallel_tool_calls": False,
+            "stream": True,
         }
-        response = self._request("POST", "/v1/chat/completions", payload)
-        return self._generation_response(response)
+        emit_active_telemetry("generation.started", {"request": payload})
+        try:
+            response = self._request("POST", "/v1/chat/completions", payload, stream=True)
+            generated = self._generation_response(response)
+        except Exception as exc:
+            emit_active_telemetry("generation.failed", {"error_type": type(exc).__name__})
+            raise
+        emit_active_telemetry("generation.completed", {"response": response})
+        return generated
 
     def _request(
         self,
         method: str,
         path: str,
         payload: Mapping[str, Any] | None = None,
+        *,
+        stream: bool = False,
     ) -> dict[str, Any]:
         if path not in {"/v1/models", "/v1/chat/completions"}:
             raise ValueError("unsupported vLLM API path")
         data = None
-        headers = {"Accept": _JSON_CONTENT_TYPE, "Authorization": f"Bearer {self._token}"}
+        headers = {
+            "Accept": "text/event-stream" if stream else _JSON_CONTENT_TYPE,
+            "Authorization": f"Bearer {self._token}",
+        }
         if payload is not None:
             try:
                 data = json.dumps(
@@ -414,7 +428,7 @@ class VllmOpenAIChatBackend:
         )
         try:
             with self._opener.open(request, timeout=self.provider.timeout_s) as response:
-                return self._read_json_response(response)
+                return self._read_sse_response(response) if stream else self._read_json_response(response)
         except urllib.error.HTTPError as exc:
             status = exc.code if 400 <= exc.code <= 599 else 502
             raise VllmBackendError(f"vLLM request failed with HTTP status {status}") from exc
@@ -584,6 +598,203 @@ class VllmOpenAIChatBackend:
             )
         except (TypeError, ValueError, RecursionError) as exc:
             raise VllmBackendError(f"{field} is not JSON serializable") from exc
+
+    def _read_sse_response(self, response: Any) -> dict[str, Any]:
+        """Strictly reassemble one OpenAI stream before returning it to the SDK."""
+
+        content_type = response.headers.get("Content-Type")
+        if content_type is not None and not content_type.casefold().startswith("text/event-stream"):
+            raise VllmBackendError("vLLM streaming response has an invalid Content-Type")
+        total_bytes = 0
+        frame_data: list[str] = []
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        reasoning_content_parts: list[str] = []
+        tool_call: dict[str, Any] | None = None
+        finish_reason: str | None = None
+        completed = False
+
+        def process_frame() -> None:
+            nonlocal completed, finish_reason, tool_call
+            if not frame_data:
+                return
+            joined = "\n".join(frame_data)
+            frame_data.clear()
+            if joined == "[DONE]":
+                completed = True
+                return
+            try:
+                payload = decode_json_object(joined.encode("utf-8"), max_bytes=MAX_RESPONSE_BYTES)
+            except LabError as exc:
+                raise VllmBackendError("vLLM streaming frame is not valid JSON") from exc
+            finish_reason, tool_call = self._merge_sse_chunk(
+                payload,
+                content_parts=content_parts,
+                reasoning_parts=reasoning_parts,
+                reasoning_content_parts=reasoning_content_parts,
+                tool_call=tool_call,
+                finish_reason=finish_reason,
+            )
+            delta = self._sse_delta_payload(payload)
+            if delta:
+                emit_active_telemetry("generation.delta", delta)
+
+        while True:
+            try:
+                line = response.readline(MAX_RESPONSE_BYTES + 1)
+            except (OSError, TimeoutError) as exc:
+                raise VllmBackendError("vLLM streaming response failed") from exc
+            if not isinstance(line, bytes):
+                raise VllmBackendError("vLLM streaming response is invalid")
+            total_bytes += len(line)
+            if total_bytes > MAX_RESPONSE_BYTES:
+                raise VllmBackendError("vLLM streaming response exceeds the size limit")
+            if not line:
+                if not completed:
+                    raise VllmBackendError("vLLM streaming response ended before [DONE]")
+                break
+            try:
+                text = line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise VllmBackendError("vLLM streaming response is not UTF-8") from exc
+            stripped = text.rstrip("\r\n")
+            if not stripped:
+                process_frame()
+                if completed:
+                    break
+                continue
+            if stripped.startswith(":"):
+                continue
+            if stripped.startswith("data:"):
+                frame_data.append(stripped[5:].lstrip(" "))
+                continue
+            if stripped.startswith("event:") or stripped.startswith("id:") or stripped.startswith("retry:"):
+                continue
+            raise VllmBackendError("vLLM streaming response contains an invalid SSE field")
+
+        if finish_reason is None:
+            raise VllmBackendError("vLLM streaming response is missing a finish reason")
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if reasoning_parts:
+            message["reasoning"] = "".join(reasoning_parts)
+        if reasoning_content_parts:
+            message["reasoning_content"] = "".join(reasoning_content_parts)
+        if tool_call is not None:
+            message["tool_calls"] = [tool_call]
+        return {"choices": [{"message": message, "finish_reason": finish_reason}]}
+
+    @staticmethod
+    def _sse_delta_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+        choices = payload.get("choices")
+        if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
+            return {}
+        delta = choices[0].get("delta")
+        if type(delta) is not dict:
+            return {}
+        event_payload = {
+            field: delta[field]
+            for field in ("content", "reasoning", "reasoning_content", "tool_calls")
+            if field in delta and delta[field] is not None
+        }
+        return event_payload
+
+    @classmethod
+    def _merge_sse_chunk(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        content_parts: list[str],
+        reasoning_parts: list[str],
+        reasoning_content_parts: list[str],
+        tool_call: dict[str, Any] | None,
+        finish_reason: str | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        choices = payload.get("choices")
+        if type(choices) is not list or len(choices) != 1:
+            raise VllmBackendError("vLLM streaming frame must contain exactly one choice")
+        choice = choices[0]
+        if type(choice) is not dict or set(choice) - {"index", "delta", "finish_reason"}:
+            raise VllmBackendError("vLLM streaming choice has unsupported fields")
+        if choice.get("index", 0) != 0:
+            raise VllmBackendError("vLLM streaming choice index must be zero")
+        delta = choice.get("delta")
+        if type(delta) is not dict or set(delta) - _ASSISTANT_MESSAGE_FIELDS:
+            raise VllmBackendError("vLLM streaming delta has unsupported fields")
+        role = delta.get("role")
+        if role is not None and role != "assistant":
+            raise VllmBackendError("vLLM streaming delta must use the assistant role")
+        for field_name, target in (
+            ("content", content_parts),
+            ("reasoning", reasoning_parts),
+            ("reasoning_content", reasoning_content_parts),
+        ):
+            value = delta.get(field_name)
+            if value is not None:
+                if type(value) is not str:
+                    raise VllmBackendError(f"vLLM streaming {field_name} must be a string or null")
+                target.append(value)
+        for unsupported in ("refusal", "audio", "function_call", "annotations"):
+            if delta.get(unsupported) is not None:
+                raise VllmBackendError(f"vLLM streaming delta contains unsupported {unsupported} output")
+        if "tool_calls" in delta:
+            # OpenAI-compatible servers commonly send an explicit empty list on
+            # the final non-tool chunk.  It is not a second call, and therefore
+            # must not turn an otherwise valid text response into an error.
+            tool_calls = delta["tool_calls"]
+            if tool_calls != []:
+                tool_call = cls._merge_sse_tool_calls(tool_calls, tool_call)
+        chunk_finish = choice.get("finish_reason")
+        if chunk_finish is not None:
+            if type(chunk_finish) is not str or not chunk_finish:
+                raise VllmBackendError("vLLM streaming finish_reason is invalid")
+            if finish_reason is not None and finish_reason != chunk_finish:
+                raise VllmBackendError("vLLM streaming finish_reason changed")
+            finish_reason = chunk_finish
+        return finish_reason, tool_call
+
+    @staticmethod
+    def _merge_sse_tool_calls(
+        value: Any,
+        existing: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if type(value) is not list or len(value) != 1:
+            raise VllmBackendError("vLLM streaming response must contain at most one tool call")
+        chunk = value[0]
+        if type(chunk) is not dict or set(chunk) - {"index", "id", "type", "function"}:
+            raise VllmBackendError("vLLM streaming tool call has unsupported fields")
+        if chunk.get("index", 0) != 0:
+            raise VllmBackendError("vLLM streaming tool call index must be zero")
+        result = (
+            {"type": "function", "function": {"name": "", "arguments": ""}}
+            if existing is None
+            else {**existing, "function": dict(existing["function"])}
+        )
+        if "id" in chunk:
+            call_id = chunk["id"]
+            if type(call_id) is not str or not call_id:
+                raise VllmBackendError("vLLM streaming tool call id is invalid")
+            if "id" in result and result["id"] != call_id:
+                raise VllmBackendError("vLLM streaming tool call id changed")
+            result["id"] = call_id
+        if "type" in chunk and chunk["type"] != "function":
+            raise VllmBackendError("vLLM streaming tool call must be a function")
+        function = chunk.get("function")
+        if function is not None:
+            if type(function) is not dict or set(function) - {"name", "arguments"}:
+                raise VllmBackendError("vLLM streaming tool call function is invalid")
+            if "name" in function:
+                name = function["name"]
+                if type(name) is not str or not name:
+                    raise VllmBackendError("vLLM streaming tool call name is invalid")
+                if result["function"]["name"] and result["function"]["name"] != name:
+                    raise VllmBackendError("vLLM streaming tool call name changed")
+                result["function"]["name"] = name
+            if "arguments" in function:
+                arguments = function["arguments"]
+                if type(arguments) is not str:
+                    raise VllmBackendError("vLLM streaming tool call arguments are invalid")
+                result["function"]["arguments"] += arguments
+        return result
 
     @staticmethod
     def _read_json_response(response: Any) -> dict[str, Any]:

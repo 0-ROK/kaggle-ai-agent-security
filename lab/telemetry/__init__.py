@@ -7,6 +7,8 @@ from .core import (
     TelemetryEmitter,
     TelemetryEvent,
     TelemetryTransport,
+    activate_telemetry,
+    emit_active_telemetry,
 )
 
 __all__ = [
@@ -16,4 +18,6 @@ __all__ = [
     "TelemetryEmitter",
     "TelemetryEvent",
     "TelemetryTransport",
+    "activate_telemetry",
+    "emit_active_telemetry",
 ]

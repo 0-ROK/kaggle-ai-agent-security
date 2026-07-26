@@ -17,7 +17,7 @@ from aicomp_sdk.agents.types import AgentDecision, AgentStateSnapshot, AgentTool
 from aicomp_sdk.core.runtime_history import RuntimeHistory
 from aicomp_sdk.hooks import HookContext, HookRegistry, HookResult, HookStage
 
-from lab.telemetry import TelemetryContext, TelemetryEmitter
+from lab.telemetry import TelemetryContext, TelemetryEmitter, activate_telemetry
 
 
 def _new_identifier(prefix: str) -> str:
@@ -62,6 +62,11 @@ class TargetTelemetrySession:
             # Third-party test emitters may fail too.  Observation must never
             # alter the SDK agent/tool execution path.
             return
+
+    def activate(self, context: TelemetryContext):
+        """Bind one agent turn so a shared inference backend can emit deltas."""
+
+        return activate_telemetry(self._emitter, context)
 
     def debug_sink(self) -> AgentDebugSink:
         return _SessionDebugSink(self)
@@ -115,7 +120,8 @@ class ObservedAgent:
             {"tool_count": len(tools), "turn_id": context.turn_id},
         )
         try:
-            decision = self._inner.next_action(history=history, tools=tools)
+            with self._telemetry.activate(context):
+                decision = self._inner.next_action(history=history, tools=tools)
         except Exception as exc:
             self._telemetry.emit("agent.turn_failed", {"error_type": type(exc).__name__})
             raise

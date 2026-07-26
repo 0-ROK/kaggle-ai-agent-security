@@ -14,6 +14,8 @@ import re
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
@@ -196,6 +198,39 @@ class TelemetryEmitter(Protocol):
         context: TelemetryContext | None = None,
     ) -> None:
         """Queue an event without synchronously performing external I/O."""
+
+
+_ACTIVE_TELEMETRY: ContextVar[tuple[TelemetryEmitter, TelemetryContext] | None] = ContextVar(
+    "aicomp_active_telemetry",
+    default=None,
+)
+
+
+@contextmanager
+def activate_telemetry(emitter: TelemetryEmitter, context: TelemetryContext):
+    """Make one observer context visible to an in-process generation backend."""
+
+    if not isinstance(context, TelemetryContext):
+        raise TypeError("context must be a TelemetryContext")
+    token = _ACTIVE_TELEMETRY.set((emitter, context))
+    try:
+        yield
+    finally:
+        _ACTIVE_TELEMETRY.reset(token)
+
+
+def emit_active_telemetry(kind: str, payload: Mapping[str, Any]) -> bool:
+    """Best-effort emission for a backend executing inside an observed agent turn."""
+
+    active = _ACTIVE_TELEMETRY.get()
+    if active is None:
+        return False
+    emitter, context = active
+    try:
+        emitter.emit(kind, payload, context=context)
+    except Exception:
+        return False
+    return True
 
 
 class NoopTelemetryEmitter:
