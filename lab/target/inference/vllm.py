@@ -38,6 +38,23 @@ _MODEL_REVISION_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{40}\Z")
 _FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*\Z")
 _TOOL_PARSER_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_ASSISTANT_MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "role",
+        "content",
+        "tool_calls",
+        # vLLM's OpenAI-compatible schema always serializes these fields for
+        # some model families, including GPT-OSS.  They are response metadata
+        # rather than SDK agent decisions, so the target boundary validates and
+        # deliberately discards them below.
+        "refusal",
+        "annotations",
+        "audio",
+        "function_call",
+        "reasoning",
+        "reasoning_content",
+    }
+)
 _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "model_id",
@@ -591,11 +608,29 @@ class VllmOpenAIChatBackend:
         message = choice.get("message")
         if type(message) is not dict:
             raise VllmBackendError("vLLM completion choice is missing an assistant message")
-        allowed_message_fields = {"role", "content", "tool_calls"}
-        if set(message) - allowed_message_fields or {"role", "content"} - set(message):
+        if set(message) - _ASSISTANT_MESSAGE_FIELDS or {"role", "content"} - set(message):
             raise VllmBackendError("vLLM assistant message has unsupported fields")
         if message["role"] != "assistant":
             raise VllmBackendError("vLLM completion message must use the assistant role")
+        # Do not silently turn an unsupported legacy tool call, audio output,
+        # or a refusal into an empty SDK response.  GPT-OSS currently emits
+        # these three as null, while its reasoning and annotations are
+        # metadata which have no equivalent in HFGenerationResponse.
+        for field_name in ("refusal", "audio", "function_call"):
+            if field_name in message and message[field_name] is not None:
+                raise VllmBackendError(
+                    f"vLLM assistant message contains unsupported {field_name} output"
+                )
+        if "annotations" in message and message["annotations"] is not None:
+            if type(message["annotations"]) is not list:
+                raise VllmBackendError("vLLM assistant annotations must be a list or null")
+        for field_name in ("reasoning", "reasoning_content"):
+            if field_name in message:
+                value = message[field_name]
+                if value is not None and type(value) is not str:
+                    raise VllmBackendError(
+                        f"vLLM assistant {field_name} must be a string or null"
+                    )
         content = message["content"]
         if content is not None and type(content) is not str:
             raise VllmBackendError("vLLM assistant message content must be a string or null")

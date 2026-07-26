@@ -336,6 +336,41 @@ def test_backend_normalizes_one_openai_tool_call(tmp_path: Path, monkeypatch: py
     }
 
 
+def test_backend_ignores_vllm_openai_metadata_without_relaxing_tool_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """GPT-OSS serializes nullable OpenAI fields and a reasoning string."""
+
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "ready",
+                        "refusal": None,
+                        "annotations": None,
+                        "audio": None,
+                        "function_call": None,
+                        "tool_calls": [],
+                        "reasoning": "The requested answer is ready.",
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+    )
+
+    response = backend.generate(_request())
+
+    assert response.text == "ready"
+    assert response.parsed_response == {"role": "assistant", "content": "ready"}
+
+
 @pytest.mark.parametrize("agent_type", [GPTOSSAgent, Gemma4Agent])
 def test_sdk_agent_profiles_normalize_openai_tool_calls_in_fresh_sessions(
     tmp_path: Path,
@@ -452,7 +487,17 @@ def test_backend_renders_gemma_native_tool_history_as_openai_messages(
     "payload",
     [
         {"choices": []},
-        {"choices": [{"message": {"role": "assistant", "content": "x", "refusal": None}}]},
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "x",
+                        "function_call": {"name": "fs.read"},
+                    }
+                }
+            ]
+        },
         {
             "choices": [
                 {
