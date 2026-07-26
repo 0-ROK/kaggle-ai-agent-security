@@ -104,15 +104,27 @@ class ObserverStore:
             ).fetchall()
         return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
 
-    def events_for_run(self, run_id: str, *, limit: int = 10_000) -> list[dict[str, Any]]:
+    def events_for_run(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        limit: int = 1_000,
+    ) -> list[dict[str, Any]]:
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("run_id must be a non-empty string")
-        if type(limit) is not int or not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10000")
+        if type(after) is not int or after < 0:
+            raise ValueError("after must be a non-negative event cursor")
+        if type(limit) is not int or not 1 <= limit <= 1_000:
+            raise ValueError("limit must be between 1 and 1000")
         with self._lock:
             rows = self._connection.execute(
-                "SELECT id, event_json FROM events WHERE run_id = ? ORDER BY sequence ASC, id ASC LIMIT ?",
-                (run_id, limit),
+                """
+                SELECT id, event_json FROM events
+                WHERE run_id = ? AND id > ?
+                ORDER BY id ASC LIMIT ?
+                """,
+                (run_id, after, limit),
             ).fetchall()
         return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
 

@@ -129,6 +129,51 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         assert b"generation.delta" in response.readline()
 
 
+def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observer) -> None:
+    url, _ = observer
+    events = [
+        TelemetryEvent.create(
+            run_id="run_123",
+            sequence=index,
+            kind="generation.delta",
+            payload={"content": f"chunk-{index}"},
+        )
+        for index in (1, 2, 3)
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in events]},
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ):
+        pass
+
+    cookies = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    login_request = urllib.request.Request(
+        f"{url}/v1/auth/session",
+        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with opener.open(login_request, timeout=2):
+        pass
+
+    with opener.open(f"{url}/v1/runs/run_123/events?after=1&limit=1", timeout=2) as response:
+        page = json.load(response)
+    assert [item["event"]["sequence"] for item in page["events"]] == [2]
+    assert page["next_cursor"] == 2
+
+    reconnect = urllib.request.Request(
+        f"{url}/v1/stream?after=0",
+        headers={"Last-Event-ID": "2"},
+    )
+    with opener.open(reconnect, timeout=2) as response:
+        assert response.readline().decode("utf-8") == "id: 3\n"
+        assert b"chunk-3" in response.readline() + response.readline()
+
+
 def test_observer_module_has_a_console_entrypoint() -> None:
     from lab.observer.__main__ import main
 

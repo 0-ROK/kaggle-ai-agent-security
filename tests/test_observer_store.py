@@ -53,6 +53,25 @@ def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path:
         reopened.close()
 
 
+def test_store_pages_one_run_by_the_persisted_event_cursor(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _event(1, "session.created"),
+                _event(2, "agent.response_received"),
+                _event(3, "interaction.completed"),
+            ]
+        )
+        first_page = store.events_for_run("run_123", after=0, limit=2)
+        assert [item["event"]["sequence"] for item in first_page] == [1, 2]
+
+        second_page = store.events_for_run("run_123", after=first_page[-1]["id"], limit=2)
+        assert [item["event"]["sequence"] for item in second_page] == [3]
+    finally:
+        store.close()
+
+
 def test_store_deletes_one_run_without_removing_other_history(tmp_path: Path) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     try:

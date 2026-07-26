@@ -230,11 +230,18 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query, strict_parsing=False)
             try:
                 limit = int(query.get("limit", ["1000"])[0])
-                events = self.observer.store.events_for_run(parts[3], limit=limit)
+                after = int(query.get("after", ["0"])[0])
+                events = self.observer.store.events_for_run(parts[3], after=after, limit=limit)
             except (TypeError, ValueError):
                 self._error(400, "events query is invalid")
                 return
-            self._json(200, {"events": events})
+            self._json(
+                200,
+                {
+                    "events": events,
+                    "next_cursor": events[-1]["id"] if len(events) == limit else None,
+                },
+            )
             return
         self._error(404, "endpoint was not found")
 
@@ -247,6 +254,12 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             cursor = int(query.get("after", ["0"])[0])
             if cursor < 0:
                 raise ValueError
+            last_event_id = self.headers.get("Last-Event-ID")
+            if last_event_id is not None:
+                reconnect_cursor = int(last_event_id)
+                if reconnect_cursor < 0:
+                    raise ValueError
+                cursor = max(cursor, reconnect_cursor)
         except (TypeError, ValueError):
             self._error(400, "stream cursor is invalid")
             return

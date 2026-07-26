@@ -186,6 +186,17 @@ async function loadRuns() {
   if (!state.activeRun && runs[0]) await openRun(runs[0].run_id);
 }
 
+async function loadRunEvents(runId) {
+  const events = [];
+  let cursor = 0;
+  while (true) {
+    const page = await request(`/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}&limit=1000`);
+    events.push(...page.events);
+    if (page.next_cursor === null) return events;
+    cursor = page.next_cursor;
+  }
+}
+
 async function openRun(runId) {
   state.activeRun = runId;
   state.eventCount = 0;
@@ -195,7 +206,7 @@ async function openRun(runId) {
   $("#timeline-label").textContent = "RECORDED TRACE";
   $("#timeline-title").textContent = runId;
   $("#delete-run").disabled = false;
-  const { events } = await request(`/v1/runs/${encodeURIComponent(runId)}/events`);
+  const events = await loadRunEvents(runId);
   for (const record of events) appendEvent(record);
   await loadRuns();
 }
