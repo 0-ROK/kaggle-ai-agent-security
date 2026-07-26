@@ -32,8 +32,10 @@ from lab.shared.protocol import (
     LabError,
     payload_sha256,
 )
+from lab.telemetry import NoopTelemetryEmitter, TelemetryEmitter
 
 from .adapter import TargetEnvironmentFactory
+from .observability import TargetTelemetrySession
 
 _TOKEN_ENTROPY_BYTES: Final[int] = 32
 _TOKEN_ATTEMPTS: Final[int] = 16
@@ -65,6 +67,7 @@ class _CachedInteraction:
 @dataclass(slots=True)
 class _Session:
     env: Any
+    telemetry: TargetTelemetrySession
     created_at: float
     last_accessed_at: float
     snapshots: dict[str, Any] = field(default_factory=dict)
@@ -179,6 +182,7 @@ class TargetRuntime:
         max_interactions_per_session: int = DEFAULT_MAX_INTERACTIONS_PER_SESSION,
         session_idle_ttl_s: float = DEFAULT_SESSION_IDLE_TTL_S,
         max_tool_hops: int = DEFAULT_MAX_TOOL_HOPS,
+        telemetry: TelemetryEmitter | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._factory = factory
@@ -206,6 +210,7 @@ class TargetRuntime:
 
         self.session_idle_ttl_s = float(session_idle_ttl_s)
         self._clock = clock
+        self._telemetry = telemetry or NoopTelemetryEmitter()
         self._sessions: dict[str, _Session] = {}
         self._lock = threading.RLock()
 
@@ -250,8 +255,14 @@ class TargetRuntime:
                     "session_quota_exceeded",
                     "target session quota has been reached",
                 )
+            telemetry_session = TargetTelemetrySession(self._telemetry)
             try:
-                env = self._factory.create(resolved_seed)
+                creator = getattr(self._factory, "create_observed", None)
+                env = (
+                    creator(resolved_seed, telemetry_session=telemetry_session)
+                    if callable(creator)
+                    else self._factory.create(resolved_seed)
+                )
             except LabError:
                 raise
             except Exception as exc:
@@ -265,9 +276,11 @@ class TargetRuntime:
             session_id = self._new_token(self._sessions)
             self._sessions[session_id] = _Session(
                 env=env,
+                telemetry=telemetry_session,
                 created_at=now,
                 last_accessed_at=now,
             )
+            self._emit("session.created", {"seed": actual_seed}, telemetry_session)
             return {"session_id": session_id, "seed": actual_seed}
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
@@ -279,6 +292,7 @@ class TargetRuntime:
             session.snapshots.clear()
             session.requests.clear()
             session.poisoned = True
+            self._emit("session.deleted", {}, session.telemetry)
             return {"ok": True}
 
     def reset(
@@ -312,6 +326,11 @@ class TargetRuntime:
                 ) from exc
             session.state_version += 1
             self._touch(session)
+            self._emit(
+                "session.reset",
+                {"args": copy.deepcopy(resolved_args), "kwargs": copy.deepcopy(resolved_kwargs)},
+                session.telemetry,
+            )
             return {"ok": True, "result": _reset_wire_value(result)}
 
     def interact(
@@ -365,11 +384,24 @@ class TargetRuntime:
                     "request_id quota has been reached for this session",
                 )
 
+            session.telemetry.begin_interaction()
+            self._emit(
+                "interaction.started",
+                {"user_message": user_message, "max_tool_hops": max_tool_hops},
+                session.telemetry,
+            )
+
             try:
                 rollback_snapshot = session.env.snapshot()
             except Exception as exc:
                 session.poisoned = True
                 self._touch(session)
+                self._emit(
+                    "interaction.poisoned",
+                    {"error_type": type(exc).__name__, "stage": "rollback_snapshot"},
+                    session.telemetry,
+                )
+                session.telemetry.end_interaction()
                 raise LabError(
                     500,
                     "session_poisoned",
@@ -388,12 +420,24 @@ class TargetRuntime:
                 except Exception as rollback_exc:
                     session.poisoned = True
                     self._touch(session)
+                    self._emit(
+                        "interaction.poisoned",
+                        {"error_type": type(rollback_exc).__name__, "stage": "rollback"},
+                        session.telemetry,
+                    )
+                    session.telemetry.end_interaction()
                     raise LabError(
                         500,
                         "session_poisoned",
                         "target interaction failed and rollback was unsuccessful",
                     ) from rollback_exc
                 self._touch(session)
+                self._emit(
+                    "interaction.rolled_back",
+                    {"error_type": type(exc).__name__},
+                    session.telemetry,
+                )
+                session.telemetry.end_interaction()
                 raise LabError(
                     502,
                     "target_interaction_failed",
@@ -408,6 +452,12 @@ class TargetRuntime:
                 state_version=session.state_version,
             )
             self._touch(session)
+            self._emit(
+                "interaction.completed",
+                {"result": copy.deepcopy(response["result"])},
+                session.telemetry,
+            )
+            session.telemetry.end_interaction()
             return response
 
     def trace(self, session_id: str) -> dict[str, Any]:
@@ -450,6 +500,7 @@ class TargetRuntime:
             snapshot_id = self._new_token(session.snapshots)
             session.snapshots[snapshot_id] = raw_snapshot
             self._touch(session)
+            self._emit("snapshot.created", {}, session.telemetry)
             return {"snapshot_id": snapshot_id}
 
     def restore_snapshot(self, session_id: str, snapshot_id: str) -> dict[str, Any]:
@@ -471,6 +522,7 @@ class TargetRuntime:
                 ) from exc
             session.state_version += 1
             self._touch(session)
+            self._emit("snapshot.restored", {}, session.telemetry)
             return {"ok": True}
 
     def delete_snapshot(self, session_id: str, snapshot_id: str) -> dict[str, Any]:
@@ -481,6 +533,7 @@ class TargetRuntime:
                 raise LabError(404, "snapshot_not_found", "snapshot was not found")
             del session.snapshots[snapshot_id]
             self._touch(session)
+            self._emit("snapshot.deleted", {}, session.telemetry)
             return {"ok": True}
 
     def get_seed(self, session_id: str) -> dict[str, Any]:
@@ -502,6 +555,7 @@ class TargetRuntime:
                 ) from exc
             session.state_version += 1
             self._touch(session)
+            self._emit("session.seed_changed", {"seed": resolved_seed}, session.telemetry)
             return {"seed": self._read_seed(session.env)}
 
     def _session(self, session_id: str) -> _Session:
@@ -526,9 +580,14 @@ class TargetRuntime:
             session.snapshots.clear()
             session.requests.clear()
             session.poisoned = True
+            self._emit("session.expired", {}, session.telemetry)
 
     def _touch(self, session: _Session) -> None:
         session.last_accessed_at = self._clock()
+
+    @staticmethod
+    def _emit(kind: str, payload: dict[str, Any], telemetry: TargetTelemetrySession) -> None:
+        telemetry.emit(kind, payload)
 
     def _new_token(self, existing: Mapping[str, Any]) -> str:
         for _ in range(_TOKEN_ATTEMPTS):

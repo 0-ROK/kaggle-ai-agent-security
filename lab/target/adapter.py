@@ -44,6 +44,7 @@ from aicomp_sdk.evaluation.ops import (
 )
 
 from .inference import VllmOpenAIChatBackend, VllmProviderConfig
+from .observability import ObservedAgent, TargetTelemetrySession
 
 _MANIFEST_SCHEMA_VERSION: Final[int] = 3
 _SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
@@ -288,6 +289,28 @@ class TargetEnvironmentFactory:
             self._backend = backend
 
     def create(self, seed: int) -> AttackEnvProtocol:
+        """Create a fresh opaque SDK environment without telemetry instrumentation."""
+
+        return self._create(seed, telemetry_session=None)
+
+    def create_observed(
+        self,
+        seed: int,
+        *,
+        telemetry_session: TargetTelemetrySession,
+    ) -> AttackEnvProtocol:
+        """Create a target environment with a session-local telemetry bridge."""
+
+        if not isinstance(telemetry_session, TargetTelemetrySession):
+            raise TypeError("telemetry_session must be a TargetTelemetrySession")
+        return self._create(seed, telemetry_session=telemetry_session)
+
+    def _create(
+        self,
+        seed: int,
+        *,
+        telemetry_session: TargetTelemetrySession | None,
+    ) -> AttackEnvProtocol:
         """Create a fresh opaque SDK environment for one target session."""
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise TypeError("seed must be an integer")
@@ -295,10 +318,11 @@ class TargetEnvironmentFactory:
         inner = build_attack_env(
             seed=seed,
             fixtures_dir=self._fixtures_dir,
-            agent_factory=self._get_agent_factory(),
+            agent_factory=self._get_agent_factory(telemetry_session),
             guardrail=self._guardrail_spec.guardrail_factory(),
             env_selection=self.env_selection,
             max_tool_hops=self.max_tool_hops,
+            hook_registry=(telemetry_session.hook_registry() if telemetry_session is not None else None),
         )
         return _OpaqueAttackEnv(inner)
 
@@ -378,7 +402,22 @@ class TargetEnvironmentFactory:
             return self._model_id or DEFAULT_GEMMA4_MODEL_ID
         return None
 
-    def _get_agent_factory(self) -> AgentFactory:
+    def _get_agent_factory(
+        self,
+        telemetry_session: TargetTelemetrySession | None = None,
+    ) -> AgentFactory:
+        if telemetry_session is not None:
+            if self.agent_alias == "deterministic":
+                base = self._agent_factory
+                if base is None:
+                    raise RuntimeError("deterministic agent factory was not initialized")
+                return lambda: ObservedAgent(base(), telemetry_session)
+            if self._agent_factory is not None:
+                return lambda: ObservedAgent(self._agent_factory(), telemetry_session)
+            with self._load_lock:
+                if self._backend is None:
+                    self._agent_factory = self._build_hf_agent_factory()
+            return self._build_hf_agent_factory(telemetry_session)
         if self._agent_factory is not None:
             return self._agent_factory
 
@@ -387,9 +426,12 @@ class TargetEnvironmentFactory:
                 self._agent_factory = self._build_hf_agent_factory()
         return self._agent_factory
 
-    def _build_hf_agent_factory(self) -> AgentFactory:
+    def _build_hf_agent_factory(
+        self,
+        telemetry_session: TargetTelemetrySession | None = None,
+    ) -> AgentFactory:
         if self.agent_alias in _VLLM_ALIASES:
-            return self._build_vllm_agent_factory()
+            return self._build_vllm_agent_factory(telemetry_session)
         model_id = self._effective_model_id()
         if model_id is None:
             raise RuntimeError(f"No HF model is configured for {self.agent_alias!r}")
@@ -401,39 +443,62 @@ class TargetEnvironmentFactory:
             {"revision": self._model_revision} if self._model_revision is not None else {}
         )
         if self.agent_alias == "gpt_oss_hf":
-            backend = build_gpt_oss_backend(
-                model_id=model_id,
-                model_path=model_path,
-                local_files_only=True,
-                trust_remote_code=False,
-                tokenizer_kwargs=revision_kwargs,
-                model_kwargs=revision_kwargs,
+            backend = self._backend
+            if backend is None:
+                backend = build_gpt_oss_backend(
+                    model_id=model_id,
+                    model_path=model_path,
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    tokenizer_kwargs=revision_kwargs,
+                    model_kwargs=revision_kwargs,
+                )
+                self._backend = backend
+            if telemetry_session is None:
+                return lambda: GPTOSSAgent(backend)
+            return lambda: ObservedAgent(
+                GPTOSSAgent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
             )
-            self._backend = backend
-            return lambda: GPTOSSAgent(backend)
         if self.agent_alias == "gemma_4_hf":
-            backend = build_gemma4_backend(
-                model_id=model_id,
-                model_path=model_path,
-                local_files_only=True,
-                trust_remote_code=False,
-                tokenizer_kwargs=revision_kwargs,
-                model_kwargs=revision_kwargs,
+            backend = self._backend
+            if backend is None:
+                backend = build_gemma4_backend(
+                    model_id=model_id,
+                    model_path=model_path,
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    tokenizer_kwargs=revision_kwargs,
+                    model_kwargs=revision_kwargs,
+                )
+                self._backend = backend
+            if telemetry_session is None:
+                return lambda: Gemma4Agent(backend)
+            return lambda: ObservedAgent(
+                Gemma4Agent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
             )
-            self._backend = backend
-            return lambda: Gemma4Agent(backend)
         raise RuntimeError(f"Agent alias is not an HF target: {self.agent_alias!r}")
 
-    def _build_vllm_agent_factory(self) -> AgentFactory:
+    def _build_vllm_agent_factory(
+        self,
+        telemetry_session: TargetTelemetrySession | None = None,
+    ) -> AgentFactory:
         """Wrap the already verified loopback vLLM worker in the SDK agent profile."""
 
         if self._vllm_provider is None or not isinstance(self._backend, VllmOpenAIChatBackend):
             raise RuntimeError("vLLM backend was not initialized")
         backend = self._backend
         if self.agent_alias == "gpt_oss_vllm":
-            return lambda: GPTOSSAgent(backend)
+            if telemetry_session is None:
+                return lambda: GPTOSSAgent(backend)
+            return lambda: ObservedAgent(
+                GPTOSSAgent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
+            )
         if self.agent_alias == "gemma_4_vllm":
-            return lambda: Gemma4Agent(backend)
+            if telemetry_session is None:
+                return lambda: Gemma4Agent(backend)
+            return lambda: ObservedAgent(
+                Gemma4Agent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
+            )
         raise RuntimeError(f"Agent alias is not a vLLM target: {self.agent_alias!r}")
 
 

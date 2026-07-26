@@ -9,6 +9,7 @@ from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
 from lab.shared.protocol import LabError
 from lab.target.runtime import TargetRuntime
+from lab.telemetry import TelemetryContext
 
 
 class FakeClock:
@@ -60,11 +61,16 @@ class FakeEnv:
 class FakeFactory:
     def __init__(self) -> None:
         self.environments: list[FakeEnv] = []
+        self.telemetry_sessions: list[object | None] = []
 
-    def create(self, seed: int) -> FakeEnv:
+    def create(self, seed: int, *, telemetry_session: object | None = None) -> FakeEnv:
         env = FakeEnv(seed)
         self.environments.append(env)
+        self.telemetry_sessions.append(telemetry_session)
         return env
+
+    def create_observed(self, seed: int, *, telemetry_session: object) -> FakeEnv:
+        return self.create(seed, telemetry_session=telemetry_session)
 
     def manifest(self) -> dict[str, object]:
         return {
@@ -237,6 +243,43 @@ def test_failed_interaction_rolls_back_before_returning_an_error():
     assert failure.value.status == 502
     assert error_code(failure) == "target_interaction_failed"
     assert runtime.trace(session_id)["trace"]["user_messages"] == ["safe"]
+
+
+class RecordingTelemetryEmitter:
+    run_id = "run_test"
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object], TelemetryContext | None]] = []
+
+    def verify_ready(self) -> None:
+        return None
+
+    def emit(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> None:
+        self.events.append((kind, payload, context))
+
+
+def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
+    emitter = RecordingTelemetryEmitter()
+    runtime, factory = create_runtime(telemetry=emitter)
+    session_id = runtime.create_session(5)["session_id"]
+    interact(runtime, session_id, "one", "hello")
+    runtime.delete_session(session_id)
+
+    kinds = [kind for kind, _, _ in emitter.events]
+    assert kinds == [
+        "session.created",
+        "interaction.started",
+        "interaction.completed",
+        "session.deleted",
+    ]
+    assert factory.telemetry_sessions[0] is not None
+    assert session_id not in repr(emitter.events)
 
 
 def test_failed_rollback_poisons_session_until_hard_delete():
