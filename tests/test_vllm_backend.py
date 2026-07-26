@@ -44,6 +44,8 @@ def _provider(
     tmp_path: Path,
     *,
     reasoning_parser: str | None = None,
+    paged_attention: bool = True,
+    max_num_seqs: int = 2,
 ) -> VllmProviderConfig:
     model_path = tmp_path / "artifact"
     model_path.mkdir()
@@ -61,11 +63,12 @@ def _provider(
         runtime_version="vllm-metal-0.1",
         chat_template_fingerprint=TEMPLATE_FINGERPRINT,
         max_model_len=8192,
-        max_num_seqs=2,
+        max_num_seqs=max_num_seqs,
         gpu_memory_utilization=0.8,
         tool_parser="openai",
         timeout_s=30,
         reasoning_parser=reasoning_parser,
+        paged_attention=paged_attention,
     )
 
 
@@ -137,11 +140,18 @@ def test_config_load_is_strict_and_public_provenance_redacts_connection_secrets(
     assert TOKEN not in serialized
     assert loaded.public_provenance()["artifact_fingerprint"].startswith("sha256:")
     assert loaded.reasoning_parser is None
+    assert loaded.paged_attention is True
     assert loaded.public_provenance()["reasoning_parser"] is None
+    assert loaded.public_provenance()["paged_attention"] is True
 
 
 def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_path: Path):
-    provider = _provider(tmp_path, reasoning_parser="gemma4")
+    provider = _provider(
+        tmp_path,
+        reasoning_parser="gemma4",
+        paged_attention=False,
+        max_num_seqs=1,
+    )
     config_path = tmp_path / "provider.toml"
     config_path.write_text(
         "[vllm]\n"
@@ -154,10 +164,11 @@ def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_
         f"runtime_version = {json.dumps(provider.runtime_version)}\n"
         f"chat_template_fingerprint = {json.dumps(provider.chat_template_fingerprint)}\n"
         "max_model_len = 8192\n"
-        "max_num_seqs = 2\n"
+        "max_num_seqs = 1\n"
         "gpu_memory_utilization = 0.8\n"
         'tool_parser = "openai"\n'
         'reasoning_parser = "gemma4"\n'
+        "paged_attention = false\n"
         "timeout_s = 30\n",
         encoding="utf-8",
     )
@@ -166,6 +177,7 @@ def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_
 
     assert loaded == provider
     assert loaded.public_provenance()["reasoning_parser"] == "gemma4"
+    assert loaded.public_provenance()["paged_attention"] is False
 
 
 @pytest.mark.parametrize(
@@ -194,6 +206,7 @@ def test_toml_config_rejects_wrong_or_incomplete_shape(tmp_path: Path, contents:
         ("gpu_memory_utilization", 1.1, "finite positive"),
         ("chat_template_fingerprint", "not-a-hash", "SHA-256"),
         ("reasoning_parser", "gemma 4", "unsupported characters"),
+        ("paged_attention", "false", "must be a boolean"),
     ],
 )
 def test_provider_config_rejects_unsafe_or_invalid_values(
@@ -220,11 +233,40 @@ def test_provider_config_rejects_unsafe_or_invalid_values(
             "tool_parser",
             "timeout_s",
             "reasoning_parser",
+            "paged_attention",
         )
     }
     values[field] = value
 
     with pytest.raises(ValueError, match=message):
+        VllmProviderConfig(**values)
+
+
+def test_provider_config_restricts_non_paged_attention_to_one_sequence(tmp_path: Path):
+    provider = _provider(tmp_path)
+    values = {
+        name: getattr(provider, name)
+        for name in (
+            "model_id",
+            "model_path",
+            "model_revision",
+            "served_model_name",
+            "endpoint",
+            "token_file",
+            "runtime_version",
+            "chat_template_fingerprint",
+            "max_model_len",
+            "max_num_seqs",
+            "gpu_memory_utilization",
+            "tool_parser",
+            "timeout_s",
+            "reasoning_parser",
+            "paged_attention",
+        )
+    }
+    values["paged_attention"] = False
+
+    with pytest.raises(ValueError, match="requires max_num_seqs=1"):
         VllmProviderConfig(**values)
 
 
@@ -249,6 +291,7 @@ def test_provider_config_rejects_model_artifact_symlinks(tmp_path: Path):
             "tool_parser",
             "timeout_s",
             "reasoning_parser",
+            "paged_attention",
         )
     }
 

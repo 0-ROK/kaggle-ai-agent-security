@@ -402,6 +402,8 @@ max_model_len = 8192
 max_num_seqs = 1
 gpu_memory_utilization = 0.8
 tool_parser = "openai"
+# Set false only when qualifying the vLLM-Metal single-sequence fallback path.
+paged_attention = false
 timeout_s = 300
 ```
 
@@ -417,8 +419,11 @@ reasoning_parser = "gemma4"
 `token_file`은 worker의 `--api-key`와 같은 값이고 owner-only `0600` regular file이어야
 합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
 경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
-artifact hash, served model name, runtime/template version, tool/reasoning parser, context와
-memory limit이 fingerprint에 들어갑니다.
+artifact hash, served model name, runtime/template version, tool/reasoning parser, paged-attention
+mode, context와 memory limit이 fingerprint에 들어갑니다. vLLM-Metal 0.2.0에서 GPT-OSS의
+paged-attention worker가 qualification 중 실패하면 `paged_attention = false`와
+`VLLM_METAL_USE_PAGED_ATTENTION=0`을 함께 설정하여 single-sequence fallback을 명시적으로
+기록할 수 있습니다. 이 mode는 `max_num_seqs = 1`에서만 승인 대상으로 취급합니다.
 
 worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
 전달합니다.

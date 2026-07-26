@@ -72,7 +72,9 @@ _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "timeout_s",
     }
 )
-_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset({"reasoning_parser"})
+_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+    {"paged_attention", "reasoning_parser"}
+)
 _CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 
@@ -217,6 +219,7 @@ class VllmProviderConfig:
     tool_parser: str
     timeout_s: float
     reasoning_parser: str | None = None
+    paged_attention: bool = True
     artifact_fingerprint: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -263,6 +266,10 @@ class VllmProviderConfig:
                 pattern=_TOOL_PARSER_RE,
             )
         )
+        if type(self.paged_attention) is not bool:
+            raise ValueError("paged_attention must be a boolean")
+        if not self.paged_attention and max_num_seqs != 1:
+            raise ValueError("paged_attention=false requires max_num_seqs=1")
 
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "model_path", model_path)
@@ -278,6 +285,7 @@ class VllmProviderConfig:
         object.__setattr__(self, "timeout_s", timeout_s)
         object.__setattr__(self, "tool_parser", tool_parser)
         object.__setattr__(self, "reasoning_parser", reasoning_parser)
+        object.__setattr__(self, "paged_attention", self.paged_attention)
         object.__setattr__(self, "artifact_fingerprint", _artifact_fingerprint(model_path))
 
     @classmethod
@@ -320,6 +328,7 @@ class VllmProviderConfig:
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "tool_parser": self.tool_parser,
             "reasoning_parser": self.reasoning_parser,
+            "paged_attention": self.paged_attention,
         }
 
 

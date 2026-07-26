@@ -38,6 +38,7 @@ def _write_vllm_config(
     served_model_name: str = "gpt-oss-local",
     tool_parser: str = "openai",
     reasoning_parser: str | None = None,
+    paged_attention: bool = True,
 ) -> Path:
     model_path = tmp_path / "model-artifact"
     model_path.mkdir()
@@ -64,6 +65,7 @@ def _write_vllm_config(
         "gpu_memory_utilization = 0.8\n"
         f"tool_parser = {json.dumps(tool_parser)}\n"
         + reasoning_parser_line
+        + f"paged_attention = {str(paged_attention).lower()}\n"
         + "timeout_s = 30\n",
         encoding="utf-8",
     )
@@ -264,6 +266,7 @@ def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenanc
     assert manifest["provider"]["chat_template_fingerprint"] == _VLLM_TEMPLATE_FINGERPRINT
     assert manifest["provider"]["tool_parser"] == tool_parser
     assert manifest["provider"]["reasoning_parser"] == reasoning_parser
+    assert manifest["provider"]["paged_attention"] is True
     assert manifest["provider"]["max_model_len"] == 8192
     assert manifest["provider"]["max_num_seqs"] == 1
     assert manifest["runtime"]["hf"] is None
