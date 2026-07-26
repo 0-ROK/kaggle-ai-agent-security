@@ -1,0 +1,148 @@
+"""SQLite-backed append-only telemetry history owned by the observer process."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from lab.telemetry import TelemetryEvent
+
+
+class ObserverStore:
+    """Persist observer events without importing target execution code."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA foreign_keys=ON")
+        self._lock = threading.RLock()
+        self._create_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def append(self, events: Sequence[TelemetryEvent]) -> int:
+        if not isinstance(events, Sequence) or not all(isinstance(event, TelemetryEvent) for event in events):
+            raise TypeError("events must be a sequence of TelemetryEvent values")
+        if not events:
+            return 0
+        inserted = 0
+        with self._lock, self._connection:
+            for event in events:
+                value = event.to_dict()
+                self._connection.execute(
+                    """
+                    INSERT INTO runs(run_id, first_occurred_at, last_occurred_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET last_occurred_at=excluded.last_occurred_at
+                    """,
+                    (event.run_id, event.occurred_at, event.occurred_at),
+                )
+                cursor = self._connection.execute(
+                    """
+                    INSERT OR IGNORE INTO events(
+                        event_id, run_id, sequence, occurred_at, kind,
+                        session_id, interaction_id, turn_id, event_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.event_id,
+                        event.run_id,
+                        event.sequence,
+                        event.occurred_at,
+                        event.kind,
+                        event.context.session_id,
+                        event.context.interaction_id,
+                        event.context.turn_id,
+                        json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                    ),
+                )
+                inserted += cursor.rowcount
+        return inserted
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT runs.run_id, COUNT(events.id), runs.first_occurred_at, runs.last_occurred_at
+                FROM runs LEFT JOIN events ON events.run_id = runs.run_id
+                GROUP BY runs.run_id
+                ORDER BY runs.last_occurred_at DESC, runs.run_id DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "run_id": row[0],
+                "event_count": row[1],
+                "first_occurred_at": row[2],
+                "last_occurred_at": row[3],
+            }
+            for row in rows
+        ]
+
+    def events_after(self, event_id: int, *, limit: int = 200) -> list[dict[str, Any]]:
+        if type(event_id) is not int or event_id < 0:
+            raise ValueError("event_id must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 1_000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, event_json FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (event_id, limit),
+            ).fetchall()
+        return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
+
+    def events_for_run(self, run_id: str, *, limit: int = 10_000) -> list[dict[str, Any]]:
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be between 1 and 10000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, event_json FROM events WHERE run_id = ? ORDER BY sequence ASC, id ASC LIMIT ?",
+                (run_id, limit),
+            ).fetchall()
+        return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
+
+    def delete_run(self, run_id: str) -> bool:
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        with self._lock, self._connection:
+            cursor = self._connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+        return cursor.rowcount == 1
+
+    def _create_schema(self) -> None:
+        with self._lock, self._connection:
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    first_occurred_at TEXT NOT NULL,
+                    last_occurred_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    session_id TEXT,
+                    interaction_id TEXT,
+                    turn_id TEXT,
+                    event_json TEXT NOT NULL,
+                    UNIQUE(run_id, sequence)
+                );
+                CREATE INDEX IF NOT EXISTS events_run_sequence_idx ON events(run_id, sequence);
+                """
+            )
+
+
+__all__ = ["ObserverStore"]

@@ -116,6 +116,57 @@ class TelemetryEvent:
             "payload": copy.deepcopy(self.payload),
         }
 
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "TelemetryEvent":
+        if not isinstance(value, Mapping):
+            raise TypeError("telemetry event must be an object")
+        required = {
+            "schema_version",
+            "event_id",
+            "run_id",
+            "sequence",
+            "occurred_at",
+            "kind",
+            "context",
+            "payload",
+        }
+        if set(value) != required or value.get("schema_version") != _SCHEMA_VERSION:
+            raise ValueError("telemetry event has an unsupported schema")
+        event_id = value["event_id"]
+        if type(event_id) is not str or not event_id.startswith("event_"):
+            raise ValueError("telemetry event_id is invalid")
+        run_id = value["run_id"]
+        _require_identifier(run_id, name="run_id")
+        sequence = value["sequence"]
+        if type(sequence) is not int or sequence <= 0:
+            raise ValueError("telemetry sequence is invalid")
+        occurred_at = value["occurred_at"]
+        if type(occurred_at) is not str:
+            raise ValueError("telemetry occurred_at is invalid")
+        try:
+            dt.datetime.fromisoformat(occurred_at)
+        except ValueError as exc:
+            raise ValueError("telemetry occurred_at is invalid") from exc
+        kind = value["kind"]
+        if type(kind) is not str or _EVENT_KIND_RE.fullmatch(kind) is None:
+            raise ValueError("telemetry kind is invalid")
+        raw_context = value["context"]
+        if type(raw_context) is not dict or set(raw_context) != {
+            "session_id",
+            "interaction_id",
+            "turn_id",
+        }:
+            raise ValueError("telemetry context is invalid")
+        return cls(
+            event_id=event_id,
+            run_id=run_id,
+            sequence=sequence,
+            occurred_at=occurred_at,
+            kind=kind,
+            payload=_json_copy(value["payload"]),
+            context=TelemetryContext(**raw_context),
+        )
+
 
 class TelemetryTransport(Protocol):
     """The observer-facing transport, invoked only from a producer worker thread."""

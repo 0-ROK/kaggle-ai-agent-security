@@ -1,0 +1,381 @@
+"""Loopback-only collector and read-only browser API for target telemetry."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import threading
+import time
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Final
+from urllib.parse import parse_qs, urlsplit
+
+from lab.shared.protocol import (
+    MAX_RESPONSE_BYTES,
+    create_token_file,
+    require_loopback_host,
+    resolve_token,
+    token_matches,
+    validate_token,
+)
+from lab.telemetry import TelemetryEvent
+
+from .store import ObserverStore
+
+_JSON_CONTENT_TYPE: Final[str] = "application/json"
+_MAX_INGEST_EVENTS: Final[int] = 1_000
+_CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
+_SESSION_TTL_S: Final[int] = 8 * 60 * 60
+_STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
+_STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+}
+
+
+class ObserverHTTPServer(ThreadingHTTPServer):
+    """Separate observer process state; it never owns or proxies target control."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: ObserverStore,
+        *,
+        ingest_token: str,
+        console_token: str,
+    ) -> None:
+        host, port = server_address
+        require_loopback_host(host)
+        if type(port) is not int or not 0 <= port <= 65_535:
+            raise ValueError("port must be an integer from 0 through 65535")
+        self.store = store
+        self.ingest_token = validate_token(ingest_token)
+        self.console_token = validate_token(console_token)
+        self._sessions: set[str] = set()
+        self._sessions_lock = threading.Lock()
+        super().__init__(server_address, ObserverRequestHandler)
+
+    def create_console_session(self) -> str:
+        value = secrets.token_urlsafe(32)
+        with self._sessions_lock:
+            self._sessions.add(value)
+        return value
+
+    def valid_console_session(self, value: str | None) -> bool:
+        if value is None:
+            return False
+        with self._sessions_lock:
+            return value in self._sessions
+
+
+def build_observer_server(
+    store: ObserverStore,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    ingest_token: str,
+    console_token: str,
+) -> ObserverHTTPServer:
+    """Build the loopback-only observer service without starting it."""
+
+    if not isinstance(store, ObserverStore):
+        raise TypeError("store must be an ObserverStore")
+    require_loopback_host(host)
+    return ObserverHTTPServer(
+        (host, port),
+        store,
+        ingest_token=ingest_token,
+        console_token=console_token,
+    )
+
+
+class ObserverRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "aicomp-observer"
+    sys_version = ""
+
+    @property
+    def observer(self) -> ObserverHTTPServer:
+        if not isinstance(self.server, ObserverHTTPServer):
+            raise RuntimeError("unexpected observer server")
+        return self.server
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
+    def log_message(self, format: str, *args: Any) -> None:
+        del format, args
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urlsplit(self.path)
+        if method == "GET" and parsed.path in _STATIC_FILES:
+            self._static(parsed.path)
+            return
+        if parsed.path == "/v1/ingest/health" and method == "GET":
+            if not self._ingest_authenticated():
+                self._error(401, "ingest authentication is required")
+                return
+            self._json(200, {"status": "ok"})
+            return
+        if parsed.path == "/v1/ingest/events" and method == "POST":
+            self._ingest_events()
+            return
+        if parsed.path == "/v1/auth/session" and method == "POST":
+            self._login()
+            return
+        if parsed.path == "/v1/stream" and method == "GET":
+            self._stream(parsed)
+            return
+        if parsed.path == "/v1/runs" and method == "GET":
+            if not self._console_authenticated():
+                self._error(401, "console authentication is required")
+                return
+            self._json(200, {"runs": self.observer.store.list_runs()})
+            return
+        if parsed.path.startswith("/v1/runs/"):
+            self._run_route(method, parsed)
+            return
+        self._error(404, "endpoint was not found")
+
+    def _static(self, path: str) -> None:
+        filename, content_type = _STATIC_FILES[path]
+        try:
+            data = (_STATIC_DIR / filename).read_bytes()
+        except OSError:
+            self._error(500, "static console asset is unavailable")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def _ingest_events(self) -> None:
+        if not self._ingest_authenticated():
+            self._error(401, "ingest authentication is required")
+            return
+        try:
+            body = self._read_json()
+            if set(body) != {"events"} or type(body["events"]) is not list:
+                raise ValueError("events must be an array")
+            if not body["events"] or len(body["events"]) > _MAX_INGEST_EVENTS:
+                raise ValueError("events array length is invalid")
+            events = [TelemetryEvent.from_dict(item) for item in body["events"]]
+            accepted = self.observer.store.append(events)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            self._error(400, "ingest payload is invalid")
+            return
+        self._json(200, {"accepted": accepted})
+
+    def _login(self) -> None:
+        try:
+            body = self._read_json()
+            if set(body) != {"token"} or type(body["token"]) is not str:
+                raise ValueError("token is invalid")
+        except (ValueError, json.JSONDecodeError):
+            self._error(400, "login payload is invalid")
+            return
+        if not token_matches(self.observer.console_token, body["token"]):
+            self._error(401, "console authentication is required")
+            return
+        session = self.observer.create_console_session()
+        self._json(
+            200,
+            {"ok": True},
+            extra_headers={
+                "Set-Cookie": (
+                    f"{_CONSOLE_COOKIE}={session}; HttpOnly; SameSite=Strict; "
+                    f"Path=/; Max-Age={_SESSION_TTL_S}"
+                )
+            },
+        )
+
+    def _run_route(self, method: str, parsed: Any) -> None:
+        if not self._console_authenticated():
+            self._error(401, "console authentication is required")
+            return
+        parts = parsed.path.split("/")
+        if len(parts) == 4 and parts[:3] == ["", "v1", "runs"]:
+            run_id = parts[3]
+            if not run_id:
+                self._error(404, "endpoint was not found")
+                return
+            if method == "DELETE":
+                self._json(200, {"deleted": self.observer.store.delete_run(run_id)})
+                return
+        if len(parts) == 5 and parts[:3] == ["", "v1", "runs"] and parts[4] == "events":
+            if method != "GET" or not parts[3]:
+                self._error(405, "method is not allowed")
+                return
+            query = parse_qs(parsed.query, strict_parsing=False)
+            try:
+                limit = int(query.get("limit", ["1000"])[0])
+                events = self.observer.store.events_for_run(parts[3], limit=limit)
+            except (TypeError, ValueError):
+                self._error(400, "events query is invalid")
+                return
+            self._json(200, {"events": events})
+            return
+        self._error(404, "endpoint was not found")
+
+    def _stream(self, parsed: Any) -> None:
+        if not self._console_authenticated():
+            self._error(401, "console authentication is required")
+            return
+        query = parse_qs(parsed.query, strict_parsing=False)
+        try:
+            cursor = int(query.get("after", ["0"])[0])
+            if cursor < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            self._error(400, "stream cursor is invalid")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            while True:
+                events = self.observer.store.events_after(cursor)
+                for item in events:
+                    cursor = item["id"]
+                    encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(f"id: {cursor}\nevent: telemetry\ndata: {encoded}\n\n".encode("utf-8"))
+                if events:
+                    self.wfile.flush()
+                time.sleep(0.1)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _ingest_authenticated(self) -> bool:
+        return self._bearer_matches(self.observer.ingest_token)
+
+    def _console_authenticated(self) -> bool:
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie is None:
+            return False
+        try:
+            jar = cookies.SimpleCookie(raw_cookie)
+        except cookies.CookieError:
+            return False
+        morsel = jar.get(_CONSOLE_COOKIE)
+        return morsel is not None and self.observer.valid_console_session(morsel.value)
+
+    def _bearer_matches(self, expected: str) -> bool:
+        values = self.headers.get_all("Authorization", failobj=[])
+        if len(values) != 1:
+            return False
+        scheme, separator, presented = values[0].partition(" ")
+        return separator == " " and scheme == "Bearer" and token_matches(expected, presented)
+
+    def _read_json(self) -> dict[str, Any]:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not raw_length.isdecimal():
+            raise ValueError("content length is invalid")
+        length = int(raw_length)
+        if length < 1 or length > MAX_RESPONSE_BYTES:
+            raise ValueError("content length is invalid")
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE:
+            raise ValueError("content type is invalid")
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("request body is incomplete")
+        value = json.loads(data.decode("utf-8"))
+        if type(value) is not dict:
+            raise ValueError("request body must be an object")
+        return value
+
+    def _json(
+        self,
+        status: int,
+        value: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for name, header_value in extra_headers.items():
+                self.send_header(name, header_value)
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, {"error": {"message": message}})
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the loopback target observatory.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--ingest-token-file", type=Path)
+    parser.add_argument("--console-token-file", type=Path)
+    parser.add_argument("--create-ingest-token-file", type=Path)
+    parser.add_argument("--create-console-token-file", type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if bool(args.ingest_token_file) == bool(args.create_ingest_token_file):
+        parser.error("provide exactly one ingest token-file option")
+    if bool(args.console_token_file) == bool(args.create_console_token_file):
+        parser.error("provide exactly one console token-file option")
+    ingest_token = (
+        create_token_file(args.create_ingest_token_file)
+        if args.create_ingest_token_file
+        else resolve_token(args.ingest_token_file)
+    )
+    console_token = (
+        create_token_file(args.create_console_token_file)
+        if args.create_console_token_file
+        else resolve_token(args.console_token_file)
+    )
+    store = ObserverStore(args.database)
+    try:
+        server = build_observer_server(
+            store,
+            host=args.host,
+            port=args.port,
+            ingest_token=ingest_token,
+            console_token=console_token,
+        )
+    except Exception:
+        store.close()
+        raise
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        store.close()
+    return 0
+
+
+__all__ = ["ObserverHTTPServer", "ObserverRequestHandler", "build_observer_server", "main"]

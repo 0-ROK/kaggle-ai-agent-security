@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Target Observatory</title>
+    <link rel="stylesheet" href="/app.css">
+  </head>
+  <body>
+    <main class="console" aria-live="polite">
+      <header class="masthead">
+        <div>
+          <p class="eyebrow">LOCAL FLIGHT RECORDER</p>
+          <h1>Target Observatory</h1>
+        </div>
+        <div class="connection" id="connection" data-state="offline">offline</div>
+      </header>
+
+      <section class="login" id="login-panel">
+        <p class="eyebrow">CONSOLE ACCESS</p>
+        <h2>Open the local record</h2>
+        <p>Enter the observer console token. It is never stored in this browser.</p>
+        <form id="login-form">
+          <label for="console-token">Console token</label>
+          <input id="console-token" name="token" type="password" autocomplete="off" required>
+          <button type="submit">Open observatory</button>
+          <output id="login-error" role="status"></output>
+        </form>
+      </section>
+
+      <section class="deck" id="deck" hidden>
+        <aside class="runs" aria-label="Recorded runs">
+          <div class="panel-heading">
+            <p class="eyebrow">RUN ARCHIVE</p>
+            <button class="quiet" id="refresh-runs" type="button">Refresh</button>
+          </div>
+          <ol id="run-list"></ol>
+        </aside>
+
+        <section class="timeline-panel" aria-label="Live target event timeline">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow" id="timeline-label">LIVE TRACE</p>
+              <h2 id="timeline-title">Waiting for a target run</h2>
+            </div>
+            <span id="event-count">0 events</span>
+          </div>
+          <div class="signal-rule" aria-hidden="true"><span></span></div>
+          <ol class="timeline" id="timeline"></ol>
+        </section>
+
+        <aside class="inspector" aria-label="Selected event details">
+          <div class="panel-heading">
+            <p class="eyebrow">INSPECTOR</p>
+            <button class="quiet danger" id="delete-run" type="button" disabled>Delete run</button>
+          </div>
+          <p class="empty" id="detail-empty">Select a trace event to inspect its full stored payload.</p>
+          <pre id="detail" hidden></pre>
+        </aside>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
