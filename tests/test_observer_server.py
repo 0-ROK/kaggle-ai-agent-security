@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lab.observer.server import build_observer_server
+from lab.observer.server import DEFAULT_OBSERVER_DATABASE, _build_parser, build_observer_server
 from lab.observer.store import ObserverStore
 from lab.telemetry import TelemetryEvent
 
@@ -133,3 +133,9 @@ def test_observer_module_has_a_console_entrypoint() -> None:
     from lab.observer.__main__ import main
 
     assert callable(main)
+
+
+def test_observer_defaults_to_the_private_application_support_database() -> None:
+    args = _build_parser().parse_args([])
+
+    assert args.database == DEFAULT_OBSERVER_DATABASE

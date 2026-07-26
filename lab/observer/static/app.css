@@ -68,6 +68,20 @@ time { color: var(--fog); }
 .reasoning { color: var(--reason); }
 .streaming::after { animation: blink 1s step-end infinite; color: var(--signal); content: "▍"; }
 @keyframes blink { 50% { opacity: 0; } }
+.assistant-card { border-left-color: var(--signal); cursor: pointer; }
+.assistant-text { font-family: "SF Mono", Menlo, monospace; font-size: .8rem; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.reasoning-card { border-left: 2px solid var(--reason); color: var(--reason); font-family: "SF Mono", Menlo, monospace; font-size: .72rem; margin-top: .2rem; padding-left: .55rem; }
+.reasoning-card summary { cursor: pointer; }
+.reasoning-card pre { color: var(--reason); font: inherit; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.tool-card-wrap { border-left-color: var(--tool); cursor: pointer; }
+.tool-card { background: color-mix(in srgb, var(--tool) 7%, transparent); border: 1px solid color-mix(in srgb, var(--tool) 45%, var(--rule)); padding: .45rem .55rem; }
+.tool-card summary { align-items: center; cursor: pointer; display: flex; font-family: "SF Mono", Menlo, monospace; font-size: .76rem; justify-content: space-between; gap: .5rem; }
+.tool-state { color: var(--fog); font-size: .68rem; }
+.tool-card[data-state="completed"] .tool-state { color: var(--tool); }
+.tool-card[data-state="failed"] { border-color: var(--fault); }
+.tool-card[data-state="failed"] .tool-state { color: var(--fault); }
+.tool-stages { display: grid; font-family: "SF Mono", Menlo, monospace; font-size: .72rem; gap: .35rem; list-style: none; margin: .65rem 0 .15rem; padding: 0; }
+.tool-stage { border-top: 1px solid color-mix(in srgb, var(--rule) 65%, transparent); overflow-wrap: anywhere; padding-top: .35rem; white-space: pre-wrap; }
 .inspector pre { background: #e0eaee; font-family: "SF Mono", Menlo, monospace; font-size: .7rem; line-height: 1.45; max-height: 70vh; overflow: auto; padding: .75rem; white-space: pre-wrap; }
 .empty { color: var(--fog); font-size: .85rem; line-height: 1.5; margin-top: 1rem; }
 

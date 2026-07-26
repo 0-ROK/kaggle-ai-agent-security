@@ -25,6 +25,9 @@ credentials*.json
 *.key
 *.token
 .target-token
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Local lab reports, archives, and model weights
 local_artifacts/

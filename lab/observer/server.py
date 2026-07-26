@@ -31,6 +31,10 @@ _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
+DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
+    Path.home() / "Library" / "Application Support" / "aicomp-observer"
+)
+DEFAULT_OBSERVER_DATABASE: Final[Path] = DEFAULT_OBSERVER_DATA_DIR / "observer.sqlite3"
 _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -332,7 +336,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the loopback target observatory.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--database", type=Path, default=DEFAULT_OBSERVER_DATABASE)
     parser.add_argument("--ingest-token-file", type=Path)
     parser.add_argument("--console-token-file", type=Path)
     parser.add_argument("--create-ingest-token-file", type=Path)
@@ -379,4 +383,11 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["ObserverHTTPServer", "ObserverRequestHandler", "build_observer_server", "main"]
+__all__ = [
+    "DEFAULT_OBSERVER_DATA_DIR",
+    "DEFAULT_OBSERVER_DATABASE",
+    "ObserverHTTPServer",
+    "ObserverRequestHandler",
+    "build_observer_server",
+    "main",
+]

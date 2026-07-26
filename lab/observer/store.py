@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,15 +19,17 @@ class ObserverStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _require_private_directory(self.path.parent)
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._lock = threading.RLock()
         self._create_schema()
+        self._secure_database_files()
 
     def close(self) -> None:
         with self._lock:
+            self._secure_database_files()
             self._connection.close()
 
     def append(self, events: Sequence[TelemetryEvent]) -> int:
@@ -65,6 +69,7 @@ class ObserverStore:
                     ),
                 )
                 inserted += cursor.rowcount
+            self._secure_database_files()
         return inserted
 
     def list_runs(self) -> list[dict[str, Any]]:
@@ -143,6 +148,39 @@ class ObserverStore:
                 CREATE INDEX IF NOT EXISTS events_run_sequence_idx ON events(run_id, sequence);
                 """
             )
+
+    def _secure_database_files(self) -> None:
+        for path in (
+            self.path,
+            self.path.with_name(f"{self.path.name}-wal"),
+            self.path.with_name(f"{self.path.name}-shm"),
+        ):
+            if not path.exists():
+                continue
+            try:
+                metadata = path.lstat()
+            except OSError as exc:
+                raise ValueError("observer database file is unavailable") from exc
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+                raise ValueError("observer database file must be a current-user regular file")
+            try:
+                os.chmod(path, 0o600)
+            except OSError as exc:
+                raise ValueError("observer database file permissions cannot be secured") from exc
+
+
+def _require_private_directory(path: Path) -> None:
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        metadata = path.lstat()
+    except OSError as exc:
+        raise ValueError("observer data directory is unavailable") from exc
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise ValueError("observer data directory must be a current-user mode-0700 directory")
 
 
 __all__ = ["ObserverStore"]

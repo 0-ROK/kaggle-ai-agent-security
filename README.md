@@ -61,6 +61,8 @@ replay**를 분리합니다.
 │   │   ├── options.py        # server/in-process가 공유하는 target profile CLI
 │   │   ├── runtime.py        # session·snapshot·request-id 수명주기
 │   │   └── server.py         # loopback 전용 인증 HTTP 서비스
+│   ├── telemetry/            # target → observer의 fail-open event contract
+│   ├── observer/             # SQLite collector, SSE API, same-origin UI
 │   └── shared/
 │       └── protocol.py       # 양쪽이 공유하는 JSON·인증·protocol 검증
 ├── tools/
@@ -459,6 +461,107 @@ AICOMP_VLLM_GEMMA4_CONFIG=local_artifacts/vllm-gemma.toml \
 
 모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
 정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
+
+## Target Observatory: local transcript flight recorder
+
+`lab.observer`는 local target의 생성·reasoning·tool loop를 기록하는 **수동
+관측 프로세스**입니다. target 및 vLLM worker를 제어하거나, runner/제출 코드의
+request를 proxy하지 않습니다. 따라서 `submission_src/`와 생성된 `attack.py`에는
+observer import·URL·token이 포함되지 않습니다.
+
+```mermaid
+flowchart LR
+  T["lab.target\ntarget agent"] -->|"ingest token · loopback events"| O["lab.observer\ncollector + SQLite + SSE"]
+  V["vLLM-Metal worker"] -->|"stream=true completion"| T
+  O -->|"console cookie · same-origin UI"| B["127.0.0.1:8766 browser"]
+  B -. "no target / worker control" .-> T
+```
+
+관측을 활성화하지 않은 target은 no-op emitter를 사용하므로 기존 wire protocol,
+target manifest, trace 및 snapshot 동작이 달라지지 않습니다. 활성화했을 때만
+target은 bind 전에 observer ingest health/auth를 확인합니다. 이미 시작한 뒤
+collector가 종료되거나 queue가 가득 차면 target은 계속 실행하며, 다음 정상
+전송 시 `telemetry.dropped` 이벤트로 누락 수를 남깁니다.
+
+### 처음 실행하기
+
+observer는 기본으로 다음 private directory에 데이터를 둡니다.
+
+```text
+/Users/<your-user>/Library/Application Support/aicomp-observer/
+├── observer.sqlite3            # transcript history, WAL mode, 0600
+├── observer-ingest.token       # target만 읽는 256-bit bearer token, 0600
+└── observer-console.token      # browser login용 별도 token, 0600
+```
+
+directory는 `0700`, database 및 SQLite WAL/SHM 파일은 `0600`이어야 합니다.
+observer가 새 directory와 database를 만들 때 이 권한을 설정하고, 기존 경로가
+다른 사용자 소유이거나 권한이 넓으면 시작을 거절합니다. 첫 실행에서는
+존재하지 않는 두 token file을 명시해 생성합니다.
+
+```bash
+mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-observer"
+
+.venv/bin/python -m lab.observer \
+  --host 127.0.0.1 --port 8766 \
+  --create-ingest-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-ingest.token" \
+  --create-console-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-console.token"
+```
+
+재시작할 때는 `--create-*` 대신 각각 `--ingest-token-file`과
+`--console-token-file`을 사용합니다. observer의 default database를 바꾸려면
+`--database`를 주되, 그 parent directory도 current-user `0700` directory여야
+합니다.
+
+다음으로 target이 읽을 **별도** `0600` TOML file을 만듭니다. 이 file과 ingest
+token은 Git, `local_artifacts/`, submission 밖의 private location에 둡니다.
+
+```toml
+# /Users/<your-user>/Library/Application Support/aicomp-observer/target-observer.toml
+endpoint = "http://127.0.0.1:8766"
+ingest_token_file = "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-ingest.token"
+queue_capacity = 10000
+```
+
+```bash
+chmod 600 "/Users/<your-user>/Library/Application Support/aicomp-observer/target-observer.toml"
+
+.venv/bin/python -m lab.target \
+  --host 127.0.0.1 --port 8765 \
+  --agent gpt_oss_vllm --allow-experimental \
+  --provider-config local_artifacts/vllm-gpt-oss.toml \
+  --telemetry-config "/Users/<your-user>/Library/Application Support/aicomp-observer/target-observer.toml" \
+  --token-file .target-token
+```
+
+마지막으로 browser에서 [http://127.0.0.1:8766](http://127.0.0.1:8766)을 열고
+`observer-console.token`의 한 줄 값을 입력합니다. browser에는 console token도
+그 뒤 발급되는 HttpOnly·SameSite cookie 외에는 저장하지 않습니다.
+
+세 token은 역할과 값이 모두 달라야 합니다.
+
+| token file | 읽는 주체 | 보호하는 경계 |
+|---|---|---|
+| target server token | runner ↔ target | target session/control protocol |
+| vLLM worker token | target ↔ worker | local inference API |
+| observer ingest token | target → observer | event 수집 API |
+| observer console token | 사람이 browser login에 한 번 입력 | read-only transcript console |
+
+observer DB에는 system/user message, assistant text, raw `reasoning` 및
+`reasoning_content`, tool schema/arguments/result, guardrail 결과, SDK parse/error
+debug payload를 영구 보존합니다. vLLM profile은 OpenAI SSE stream을 엄격하게
+재조립하며 text/reasoning/tool-call delta를 즉시 관측기에 전송한 뒤, 완성된 단일
+응답만 기존 SDK tool loop에 넘깁니다. HF/deterministic profile은 SDK phase와
+완료 transcript를 기록합니다. target의 raw session ID/snapshot ID, target·worker
+token, worker endpoint, absolute model/config path는 telemetry contract에 넣지
+않습니다.
+
+UI의 좌측은 과거 run archive, 중앙은 live/recorded timeline, 우측은 선택 event의
+raw JSON inspector입니다. text delta는 실행 중 하나의 assistant card에 이어 쓰고,
+reasoning은 기본 접힘 상태이며, tool은 생성 → guardrail → result를 하나의
+확장 카드로 표시합니다. run 삭제는 UI에서 명시적으로 수행하는 유일한 data
+mutation이며 automatic expiry는 없습니다. observer API에는 target control endpoint가
+없습니다.
 
 [Kaggle의 공개 Data 설명](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/data)에
 따르면 공식 타깃은 GGUF와 llama.cpp/T4 경로를 사용합니다. 현재 이 저장소의

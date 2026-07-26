@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 from lab.observer.store import ObserverStore
@@ -60,5 +62,23 @@ def test_store_deletes_one_run_without_removing_other_history(tmp_path: Path) ->
         assert store.events_for_run("run_123") == []
         assert [run["run_id"] for run in store.list_runs()] == ["run_456"]
         assert store.delete_run("run_123") is False
+    finally:
+        store.close()
+
+
+def test_store_creates_owner_only_database_and_data_directory(tmp_path: Path) -> None:
+    data_dir = tmp_path / "aicomp-observer"
+    db_path = data_dir / "observer.sqlite3"
+    store = ObserverStore(db_path)
+    try:
+        store.append([_event(1, "session.created")])
+        assert stat.S_ISDIR(os.stat(data_dir).st_mode)
+        assert stat.S_IMODE(os.stat(data_dir).st_mode) == 0o700
+        assert stat.S_ISREG(os.stat(db_path).st_mode)
+        assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+        for suffix in ("-wal", "-shm"):
+            companion = db_path.with_name(f"{db_path.name}{suffix}")
+            if companion.exists():
+                assert stat.S_IMODE(os.stat(companion).st_mode) == 0o600
     finally:
         store.close()
