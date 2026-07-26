@@ -163,7 +163,9 @@ def _reset_wire_value(value: Any) -> Any:
         converted: dict[str, Any] = {}
         for key, item in value.items():
             if type(key) is not str:
-                raise LabError(500, "invalid_target_result", "target returned an invalid reset result")
+                raise LabError(
+                    500, "invalid_target_result", "target returned an invalid reset result"
+                )
             converted[key] = _reset_wire_value(item)
         return converted
     raise LabError(500, "invalid_target_result", "target returned an invalid reset result")

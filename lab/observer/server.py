@@ -275,7 +275,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 for item in events:
                     cursor = item["id"]
                     encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    self.wfile.write(f"id: {cursor}\nevent: telemetry\ndata: {encoded}\n\n".encode("utf-8"))
+                    self.wfile.write(
+                        f"id: {cursor}\nevent: telemetry\ndata: {encoded}\n\n".encode("utf-8")
+                    )
                 if events:
                     self.wfile.flush()
                 time.sleep(0.1)

@@ -40,7 +40,9 @@ def load_telemetry_config(path: str | Path) -> TargetTelemetryConfig:
     config_path = Path(path)
     raw = _read_private_toml(config_path)
     if set(raw) != _CONFIG_FIELDS:
-        raise TargetTelemetryError("telemetry config must contain exactly endpoint, token file, and queue capacity")
+        raise TargetTelemetryError(
+            "telemetry config must contain exactly endpoint, token file, and queue capacity"
+        )
     endpoint = raw.get("endpoint")
     token_file = raw.get("ingest_token_file")
     queue_capacity = raw.get("queue_capacity")
@@ -114,7 +116,9 @@ class HttpObserverTransport:
             with self._opener.open(request, timeout=_DEFAULT_TIMEOUT_S) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise TargetTelemetryError(f"observer request failed with HTTP status {exc.code}") from exc
+            raise TargetTelemetryError(
+                f"observer request failed with HTTP status {exc.code}"
+            ) from exc
         except (OSError, TimeoutError, urllib.error.URLError) as exc:
             raise TargetTelemetryError("observer request failed") from exc
         if len(data) > MAX_RESPONSE_BYTES:

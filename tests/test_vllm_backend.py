@@ -442,7 +442,9 @@ def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
     assert recorder.events[-1][1]["response"]["choices"][0]["message"]["reasoning"] == "Read "
 
 
-def test_backend_reassembles_a_single_streamed_tool_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_backend_reassembles_a_single_streamed_tool_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     backend = VllmOpenAIChatBackend(_provider(tmp_path))
     frames = [
         'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fs.read","arguments":"{\\"path\\":\\""}}]},"finish_reason":null}]}\n',

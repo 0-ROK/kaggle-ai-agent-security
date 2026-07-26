@@ -97,7 +97,12 @@ def test_async_emitter_reports_queue_overflow_as_a_later_gap_event() -> None:
             threading.Event().wait(0.05)
 
         kinds = [event.kind for batch in transport.batches for event in batch]
-        gaps = [event for batch in transport.batches for event in batch if event.kind == "telemetry.dropped"]
+        gaps = [
+            event
+            for batch in transport.batches
+            for event in batch
+            if event.kind == "telemetry.dropped"
+        ]
         assert "generation.started" in kinds
         assert "generation.completed" in kinds
         assert gaps and gaps[0].payload["count"] >= 1

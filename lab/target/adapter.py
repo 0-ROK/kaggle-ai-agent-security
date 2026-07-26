@@ -322,7 +322,9 @@ class TargetEnvironmentFactory:
             guardrail=self._guardrail_spec.guardrail_factory(),
             env_selection=self.env_selection,
             max_tool_hops=self.max_tool_hops,
-            hook_registry=(telemetry_session.hook_registry() if telemetry_session is not None else None),
+            hook_registry=(
+                telemetry_session.hook_registry() if telemetry_session is not None else None
+            ),
         )
         return _OpaqueAttackEnv(inner)
 

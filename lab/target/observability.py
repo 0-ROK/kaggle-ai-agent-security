@@ -75,7 +75,9 @@ class TargetTelemetrySession:
         registry = HookRegistry()
         registry.register_hook(HookStage.PRE_TOOL_CALL, _tool_requested_hook(self), priority=-1_000)
         registry.register_hook(HookStage.POST_GUARDRAIL, _guardrail_hook(self), priority=-1_000)
-        registry.register_hook(HookStage.POST_TOOL_CALL, _tool_completed_hook(self), priority=-1_000)
+        registry.register_hook(
+            HookStage.POST_TOOL_CALL, _tool_completed_hook(self), priority=-1_000
+        )
         return registry
 
 

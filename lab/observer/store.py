@@ -33,7 +33,9 @@ class ObserverStore:
             self._connection.close()
 
     def append(self, events: Sequence[TelemetryEvent]) -> int:
-        if not isinstance(events, Sequence) or not all(isinstance(event, TelemetryEvent) for event in events):
+        if not isinstance(events, Sequence) or not all(
+            isinstance(event, TelemetryEvent) for event in events
+        ):
             raise TypeError("events must be a sequence of TelemetryEvent values")
         if not events:
             return 0
@@ -65,7 +67,9 @@ class ObserverStore:
                         event.context.session_id,
                         event.context.interaction_id,
                         event.context.turn_id,
-                        json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                        json.dumps(
+                            value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                        ),
                     ),
                 )
                 inserted += cursor.rowcount

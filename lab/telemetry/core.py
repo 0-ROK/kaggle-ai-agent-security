@@ -36,7 +36,9 @@ def _json_copy(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError("payload must be a mapping")
     try:
-        encoded = json.dumps(dict(value), allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        encoded = json.dumps(
+            dict(value), allow_nan=False, ensure_ascii=False, separators=(",", ":")
+        )
         decoded = json.loads(encoded)
     except (TypeError, ValueError, RecursionError) as exc:
         raise TypeError("payload must be JSON serializable") from exc
@@ -262,7 +264,11 @@ class AsyncTelemetryEmitter:
         batch_size: int = 64,
         run_id: str | None = None,
     ) -> None:
-        if not isinstance(queue_capacity, int) or isinstance(queue_capacity, bool) or queue_capacity <= 0:
+        if (
+            not isinstance(queue_capacity, int)
+            or isinstance(queue_capacity, bool)
+            or queue_capacity <= 0
+        ):
             raise ValueError("queue_capacity must be a positive integer")
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")

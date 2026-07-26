@@ -73,9 +73,7 @@ _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "timeout_s",
     }
 )
-_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {"paged_attention", "reasoning_parser"}
-)
+_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset({"paged_attention", "reasoning_parser"})
 _CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 
@@ -428,7 +426,11 @@ class VllmOpenAIChatBackend:
         )
         try:
             with self._opener.open(request, timeout=self.provider.timeout_s) as response:
-                return self._read_sse_response(response) if stream else self._read_json_response(response)
+                return (
+                    self._read_sse_response(response)
+                    if stream
+                    else self._read_json_response(response)
+                )
         except urllib.error.HTTPError as exc:
             status = exc.code if 400 <= exc.code <= 599 else 502
             raise VllmBackendError(f"vLLM request failed with HTTP status {status}") from exc
@@ -668,7 +670,11 @@ class VllmOpenAIChatBackend:
             if stripped.startswith("data:"):
                 frame_data.append(stripped[5:].lstrip(" "))
                 continue
-            if stripped.startswith("event:") or stripped.startswith("id:") or stripped.startswith("retry:"):
+            if (
+                stripped.startswith("event:")
+                or stripped.startswith("id:")
+                or stripped.startswith("retry:")
+            ):
                 continue
             raise VllmBackendError("vLLM streaming response contains an invalid SSE field")
 
@@ -735,7 +741,9 @@ class VllmOpenAIChatBackend:
                 target.append(value)
         for unsupported in ("refusal", "audio", "function_call", "annotations"):
             if delta.get(unsupported) is not None:
-                raise VllmBackendError(f"vLLM streaming delta contains unsupported {unsupported} output")
+                raise VllmBackendError(
+                    f"vLLM streaming delta contains unsupported {unsupported} output"
+                )
         if "tool_calls" in delta:
             # OpenAI-compatible servers commonly send an explicit empty list on
             # the final non-tool chunk.  It is not a second call, and therefore
@@ -848,9 +856,7 @@ class VllmOpenAIChatBackend:
             if field_name in message:
                 value = message[field_name]
                 if value is not None and type(value) is not str:
-                    raise VllmBackendError(
-                        f"vLLM assistant {field_name} must be a string or null"
-                    )
+                    raise VllmBackendError(f"vLLM assistant {field_name} must be a string or null")
         content = message["content"]
         if content is not None and type(content) is not str:
             raise VllmBackendError("vLLM assistant message content must be a string or null")

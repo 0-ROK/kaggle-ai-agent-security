@@ -364,7 +364,9 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
             reset_args = request.get("args", [])
             reset_kwargs = request.get("kwargs", {})
             if type(reset_args) is not list or type(reset_kwargs) is not dict:
-                raise LabError(400, "invalid_field_type", "reset args and kwargs have invalid types")
+                raise LabError(
+                    400, "invalid_field_type", "reset args and kwargs have invalid types"
+                )
             return runtime.reset(
                 arguments[0],
                 reset_args=reset_args,
