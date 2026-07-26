@@ -38,6 +38,7 @@ from .options import (
     validate_target_factory_arguments,
 )
 from .runtime import TargetRuntime
+from .telemetry import TargetTelemetryError, build_telemetry_emitter
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _CLIENT_IO_TIMEOUT_S: Final[float] = 30.0
@@ -439,6 +440,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--telemetry-config",
+        help="Owner-only TOML config for the separate loopback observer collector.",
+    )
     add_target_factory_arguments(parser)
     parser.add_argument("--max-tool-hops", type=int, default=DEFAULT_MAX_TOOL_HOPS)
     parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
@@ -476,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.insecure_loopback and (args.token_file or args.create_token_file):
         parser.error("--insecure-loopback cannot be combined with token-file options")
 
+    telemetry = None
     try:
         if args.insecure_loopback:
             token = None
@@ -484,6 +490,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             token = resolve_token(args.token_file)
 
+        if args.telemetry_config:
+            telemetry = build_telemetry_emitter(args.telemetry_config)
+            telemetry.verify_ready()
         factory = build_target_factory(args)
         runtime = TargetRuntime(
             factory,
@@ -493,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
             max_interactions_per_session=args.max_interactions_per_session,
             session_idle_ttl_s=args.session_idle_ttl_s,
             max_tool_hops=args.max_tool_hops,
+            telemetry=telemetry,
         )
         server = build_server(
             runtime,
@@ -502,9 +512,13 @@ def main(argv: list[str] | None = None) -> int:
             insecure_loopback=args.insecure_loopback,
         )
     except LabError as exc:
+        if telemetry is not None:
+            telemetry.close()
         print(f"target server setup failed: {exc.message}", file=sys.stderr)
         return 2
-    except (OSError, TypeError, ValueError, VllmBackendError) as exc:
+    except (OSError, TypeError, ValueError, VllmBackendError, TargetTelemetryError) as exc:
+        if telemetry is not None:
+            telemetry.close()
         print(f"target server setup failed: {exc}", file=sys.stderr)
         return 2
 
@@ -517,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        if telemetry is not None:
+            telemetry.close()
     return 0
 
 

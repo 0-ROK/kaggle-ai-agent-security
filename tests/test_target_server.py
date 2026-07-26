@@ -50,6 +50,12 @@ def test_target_cli_requires_a_vllm_provider_config_before_binding_a_server():
     assert exc_info.value.code == 2
 
 
+def test_target_cli_accepts_an_optional_private_telemetry_config():
+    args = _build_parser().parse_args(["--telemetry-config", "/private/observer.toml"])
+
+    assert args.telemetry_config == "/private/observer.toml"
+
+
 class FakeEnv:
     def __init__(self, seed: int) -> None:
         self.seed = seed

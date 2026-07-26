@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import sqlite3
 import threading
 import time
 from http import cookies
@@ -261,7 +262,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 if events:
                     self.wfile.flush()
                 time.sleep(0.1)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
             self.close_connection = True
 
     def _ingest_authenticated(self) -> bool:
