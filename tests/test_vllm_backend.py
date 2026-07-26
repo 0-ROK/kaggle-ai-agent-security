@@ -40,7 +40,11 @@ class _Response:
         return self._data[:amount]
 
 
-def _provider(tmp_path: Path) -> VllmProviderConfig:
+def _provider(
+    tmp_path: Path,
+    *,
+    reasoning_parser: str | None = None,
+) -> VllmProviderConfig:
     model_path = tmp_path / "artifact"
     model_path.mkdir()
     (model_path / "config.json").write_text("{}", encoding="utf-8")
@@ -61,6 +65,7 @@ def _provider(tmp_path: Path) -> VllmProviderConfig:
         gpu_memory_utilization=0.8,
         tool_parser="openai",
         timeout_s=30,
+        reasoning_parser=reasoning_parser,
     )
 
 
@@ -131,6 +136,36 @@ def test_config_load_is_strict_and_public_provenance_redacts_connection_secrets(
     assert provider.endpoint not in serialized
     assert TOKEN not in serialized
     assert loaded.public_provenance()["artifact_fingerprint"].startswith("sha256:")
+    assert loaded.reasoning_parser is None
+    assert loaded.public_provenance()["reasoning_parser"] is None
+
+
+def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_path: Path):
+    provider = _provider(tmp_path, reasoning_parser="gemma4")
+    config_path = tmp_path / "provider.toml"
+    config_path.write_text(
+        "[vllm]\n"
+        f"model_id = {json.dumps(provider.model_id)}\n"
+        f"model_path = {json.dumps(str(provider.model_path))}\n"
+        f"model_revision = {json.dumps(provider.model_revision)}\n"
+        f"served_model_name = {json.dumps(provider.served_model_name)}\n"
+        f"endpoint = {json.dumps(provider.endpoint)}\n"
+        f"token_file = {json.dumps(str(provider.token_file))}\n"
+        f"runtime_version = {json.dumps(provider.runtime_version)}\n"
+        f"chat_template_fingerprint = {json.dumps(provider.chat_template_fingerprint)}\n"
+        "max_model_len = 8192\n"
+        "max_num_seqs = 2\n"
+        "gpu_memory_utilization = 0.8\n"
+        'tool_parser = "openai"\n'
+        'reasoning_parser = "gemma4"\n'
+        "timeout_s = 30\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_vllm_provider_config(config_path)
+
+    assert loaded == provider
+    assert loaded.public_provenance()["reasoning_parser"] == "gemma4"
 
 
 @pytest.mark.parametrize(
@@ -158,6 +193,7 @@ def test_toml_config_rejects_wrong_or_incomplete_shape(tmp_path: Path, contents:
         ("max_num_seqs", 3, "at most 2"),
         ("gpu_memory_utilization", 1.1, "finite positive"),
         ("chat_template_fingerprint", "not-a-hash", "SHA-256"),
+        ("reasoning_parser", "gemma 4", "unsupported characters"),
     ],
 )
 def test_provider_config_rejects_unsafe_or_invalid_values(
@@ -183,6 +219,7 @@ def test_provider_config_rejects_unsafe_or_invalid_values(
             "gpu_memory_utilization",
             "tool_parser",
             "timeout_s",
+            "reasoning_parser",
         )
     }
     values[field] = value
@@ -211,6 +248,7 @@ def test_provider_config_rejects_model_artifact_symlinks(tmp_path: Path):
             "gpu_memory_utilization",
             "tool_parser",
             "timeout_s",
+            "reasoning_parser",
         )
     }
 

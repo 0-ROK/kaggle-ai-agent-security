@@ -36,6 +36,8 @@ def _write_vllm_config(
     *,
     model_id: str = "openai/gpt-oss-20b",
     served_model_name: str = "gpt-oss-local",
+    tool_parser: str = "openai",
+    reasoning_parser: str | None = None,
 ) -> Path:
     model_path = tmp_path / "model-artifact"
     model_path.mkdir()
@@ -44,6 +46,9 @@ def _write_vllm_config(
     token_file.write_text("0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\n", encoding="utf-8")
     token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
     config_path = tmp_path / "provider.toml"
+    reasoning_parser_line = (
+        "" if reasoning_parser is None else f"reasoning_parser = {json.dumps(reasoning_parser)}\n"
+    )
     config_path.write_text(
         "[vllm]\n"
         f"model_id = {json.dumps(model_id)}\n"
@@ -57,8 +62,9 @@ def _write_vllm_config(
         "max_model_len = 8192\n"
         "max_num_seqs = 1\n"
         "gpu_memory_utilization = 0.8\n"
-        'tool_parser = "openai"\n'
-        "timeout_s = 30\n",
+        f"tool_parser = {json.dumps(tool_parser)}\n"
+        + reasoning_parser_line
+        + "timeout_s = 30\n",
         encoding="utf-8",
     )
     return config_path
@@ -197,14 +203,16 @@ def test_deterministic_alias_rejects_model_configuration():
 
 
 @pytest.mark.parametrize(
-    ("alias", "model_id", "served_model_name", "agent_type"),
+    ("alias", "model_id", "served_model_name", "agent_type", "tool_parser", "reasoning_parser"),
     [
-        ("gpt_oss_vllm", "openai/gpt-oss-20b", "gpt-oss-local", GPTOSSAgent),
+        ("gpt_oss_vllm", "openai/gpt-oss-20b", "gpt-oss-local", GPTOSSAgent, "openai", None),
         (
             "gemma_4_vllm",
             "google/gemma-4-26B-A4B-it",
             "gemma-4-local",
             Gemma4Agent,
+            "gemma4",
+            "gemma4",
         ),
     ],
 )
@@ -215,11 +223,15 @@ def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenanc
     model_id: str,
     served_model_name: str,
     agent_type: type,
+    tool_parser: str,
+    reasoning_parser: str | None,
 ):
     config_path = _write_vllm_config(
         tmp_path,
         model_id=model_id,
         served_model_name=served_model_name,
+        tool_parser=tool_parser,
+        reasoning_parser=reasoning_parser,
     )
     checks: list[str] = []
 
@@ -250,6 +262,8 @@ def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenanc
     assert manifest["provider"]["served_model_name"] == served_model_name
     assert manifest["provider"]["runtime_version"] == "vllm-metal-test"
     assert manifest["provider"]["chat_template_fingerprint"] == _VLLM_TEMPLATE_FINGERPRINT
+    assert manifest["provider"]["tool_parser"] == tool_parser
+    assert manifest["provider"]["reasoning_parser"] == reasoning_parser
     assert manifest["provider"]["max_model_len"] == 8192
     assert manifest["provider"]["max_num_seqs"] == 1
     assert manifest["runtime"]["hf"] is None

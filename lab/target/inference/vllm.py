@@ -38,7 +38,7 @@ _MODEL_REVISION_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{40}\Z")
 _FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*\Z")
 _TOOL_PARSER_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
-_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+_REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "model_id",
         "model_path",
@@ -55,6 +55,8 @@ _CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "timeout_s",
     }
 )
+_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset({"reasoning_parser"})
+_CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 
 
@@ -197,6 +199,7 @@ class VllmProviderConfig:
     gpu_memory_utilization: float
     tool_parser: str
     timeout_s: float
+    reasoning_parser: str | None = None
     artifact_fingerprint: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -234,6 +237,15 @@ class VllmProviderConfig:
         tool_parser = _nonempty_string(
             self.tool_parser, name="tool_parser", pattern=_TOOL_PARSER_RE
         )
+        reasoning_parser = (
+            None
+            if self.reasoning_parser is None
+            else _nonempty_string(
+                self.reasoning_parser,
+                name="reasoning_parser",
+                pattern=_TOOL_PARSER_RE,
+            )
+        )
 
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "model_path", model_path)
@@ -248,6 +260,7 @@ class VllmProviderConfig:
         object.__setattr__(self, "gpu_memory_utilization", gpu_memory_utilization)
         object.__setattr__(self, "timeout_s", timeout_s)
         object.__setattr__(self, "tool_parser", tool_parser)
+        object.__setattr__(self, "reasoning_parser", reasoning_parser)
         object.__setattr__(self, "artifact_fingerprint", _artifact_fingerprint(model_path))
 
     @classmethod
@@ -266,7 +279,7 @@ class VllmProviderConfig:
         values = document["vllm"]
         if type(values) is not dict:
             raise ValueError("[vllm] must be a TOML table")
-        missing = sorted(_CONFIG_FIELDS - set(values))
+        missing = sorted(_REQUIRED_CONFIG_FIELDS - set(values))
         unknown = sorted(set(values) - _CONFIG_FIELDS)
         if missing:
             raise ValueError(f"[vllm] is missing required fields: {', '.join(missing)}")
@@ -289,6 +302,7 @@ class VllmProviderConfig:
             "max_num_seqs": self.max_num_seqs,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "tool_parser": self.tool_parser,
+            "reasoning_parser": self.reasoning_parser,
         }
 
 

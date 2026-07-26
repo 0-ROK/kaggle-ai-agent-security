@@ -405,11 +405,20 @@ tool_parser = "openai"
 timeout_s = 300
 ```
 
+`reasoning_parser`는 선택 사항입니다. GPT-OSS config에서는 생략하며, Gemma config는
+worker에 적용한 parser와 정확히 같은 값을 명시합니다.
+
+```toml
+# vLLM-Metal Gemma config의 parser 설정
+tool_parser = "gemma4"
+reasoning_parser = "gemma4"
+```
+
 `token_file`은 worker의 `--api-key`와 같은 값이고 owner-only `0600` regular file이어야
 합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
 경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
-artifact hash, served model name, runtime/template version, context와 memory limit이
-fingerprint에 들어갑니다.
+artifact hash, served model name, runtime/template version, tool/reasoning parser, context와
+memory limit이 fingerprint에 들어갑니다.
 
 worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
 전달합니다.
