@@ -83,6 +83,10 @@ _JSON_CONTENT_TYPE: Final[str] = "application/json"
 class VllmBackendError(RuntimeError):
     """A safe failure from the isolated vLLM worker boundary."""
 
+    def __init__(self, message: str, *, code: str = "vllm_backend_error") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Do not forward the local bearer token to a redirect target."""
@@ -409,12 +413,27 @@ class VllmOpenAIChatBackend:
             payload["chat_template_kwargs"] = {
                 "enable_thinking": self.provider.enable_thinking,
             }
-        emit_active_telemetry("generation.started", {"request": payload})
+        emit_active_telemetry(
+            "generation.started",
+            {
+                "request": payload,
+                "thinking_mode": self.provider.enable_thinking,
+            },
+        )
         try:
             response = self._request("POST", "/v1/chat/completions", payload, stream=True)
             generated = self._generation_response(response)
         except Exception as exc:
-            emit_active_telemetry("generation.failed", {"error_type": type(exc).__name__})
+            emit_active_telemetry(
+                "generation.failed",
+                {
+                    "error_type": type(exc).__name__,
+                    "error_code": (
+                        exc.code if isinstance(exc, VllmBackendError) else "generation_error"
+                    ),
+                    "thinking_mode": self.provider.enable_thinking,
+                },
+            )
             raise
         emit_active_telemetry("generation.completed", {"response": response})
         return generated
@@ -918,6 +937,20 @@ class VllmOpenAIChatBackend:
                 parsed_response["tool_calls"] = [
                     VllmOpenAIChatBackend._tool_call(raw_tool_calls[0])
                 ]
+        if "tool_calls" not in parsed_response and not text.strip():
+            has_reasoning = any(
+                type(message.get(field_name)) is str and bool(message[field_name].strip())
+                for field_name in ("reasoning", "reasoning_content")
+            )
+            if has_reasoning:
+                raise VllmBackendError(
+                    "vLLM assistant returned reasoning without final content",
+                    code="reasoning_without_final_content",
+                )
+            raise VllmBackendError(
+                "vLLM assistant returned empty final content",
+                code="empty_assistant_content",
+            )
 
         finish_reason = choice.get("finish_reason")
         if finish_reason is not None and type(finish_reason) is not str:

@@ -641,6 +641,68 @@ def test_backend_normalizes_one_openai_tool_call(tmp_path: Path, monkeypatch: py
     }
 
 
+@pytest.mark.parametrize(
+    ("message", "error_code"),
+    [
+        (
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": "The answer was misclassified.",
+            },
+            "reasoning_without_final_content",
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": "  ",
+                "reasoning": "",
+            },
+            "empty_assistant_content",
+        ),
+    ],
+)
+def test_backend_rejects_empty_final_completions_with_stable_telemetry_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: dict[str, Any],
+    error_code: str,
+) -> None:
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+    _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": message,
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+    )
+    recorder = _TelemetryRecorder()
+
+    with activate_telemetry(
+        recorder,
+        TelemetryContext(session_id="session_1", interaction_id="interaction_1", turn_id="turn_1"),
+    ):
+        with pytest.raises(VllmBackendError) as failure:
+            backend.generate(_request())
+
+    assert failure.value.code == error_code
+    assert [kind for kind, _, _ in recorder.events] == [
+        "generation.started",
+        "generation.delta",
+        "generation.failed",
+    ]
+    assert recorder.events[-1][1] == {
+        "error_type": "VllmBackendError",
+        "error_code": error_code,
+        "thinking_mode": None,
+    }
+
+
 def test_backend_ignores_vllm_openai_metadata_without_relaxing_tool_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
