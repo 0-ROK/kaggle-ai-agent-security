@@ -462,6 +462,46 @@ tool_parser = "gemma4"
 reasoning_parser = "gemma4"
 ```
 
+### Gemma E2B qualification profiles
+
+Gemma E2B는 Metal 경로가 experimental이므로, context 또는 Metal memory 정책을
+임의로 낮추거나 높일 수 없습니다. 아래의 `qualification_profile` 세 값만
+`mlx-community/gemma-4-e2b-it-4bit`와 `gemma4` tool/reasoning parser의 조합으로
+허용됩니다. 이름과 나머지 값 하나라도 맞지 않으면 target config loader가 worker를
+시작하기 전에 실패합니다.
+
+| Profile | `max_model_len` | `gpu_memory_utilization` | `paged_attention` | 목적 |
+| --- | ---: | ---: | --- | --- |
+| `gemma-e2b-3072-nonpaged` | 3072 | 0.80 | `false` | 최소 KV geometry·tool transport 기준선 |
+| `gemma-e2b-8192-mem082-nonpaged` | 8192 | 0.82 | `false` | 8K를 유지한 memory-cap 단독 시험 |
+| `gemma-e2b-8192-paged` | 8192 | 0.80 | `true` | 8K paged-attention 단독 시험 |
+
+각 private Gemma TOML에는 정확히 한 profile을 추가합니다. 세 worker를 동시에
+실행하지 말고, GPT worker를 종료한 깨끗한 baseline에서 표 순서대로 실행합니다.
+
+```toml
+# Add these to the existing [vllm] table in a private Gemma E2B config.
+model_id = "mlx-community/gemma-4-e2b-it-4bit"
+qualification_profile = "gemma-e2b-3072-nonpaged"
+max_model_len = 3072
+max_num_seqs = 1
+gpu_memory_utilization = 0.8
+tool_parser = "gemma4"
+reasoning_parser = "gemma4"
+paged_attention = false
+```
+
+각 trial은 인증된 `/v1/models`, text 응답, 단일 tool call→result→final 응답,
+observer transcript 순서, fresh agent 10회 순차와 10회 동시, worker/target 재시작
+후 provenance 동일성까지 통과해야 합니다. OOM, worker/HTTP/parser/rollback 오류,
+무인증 접근, transcript 순서 불일치가 하나라도 있으면 그 profile은 미승인입니다.
+0.82 실패 뒤 더 큰 memory cap으로 자동 재시도하지 않습니다.
+
+3K만 통과하면 그 profile을 experimental Gemma 실행 대상으로 보존합니다. 8K profile이
+통과하면 그것만 권장 experimental profile로 남기고 3K config는 실행 대상에서
+제거합니다. 세 profile이 모두 실패하면 3K 예외와 private trial config를 제거하고,
+redacted qualification record와 observer의 기존 transcript만 유지합니다.
+
 `token_file`은 worker의 `--api-key`와 같은 값이고 owner-only `0600` regular file이어야
 합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
 경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
@@ -523,9 +563,10 @@ AICOMP_VLLM_GEMMA4_CONFIG=local_artifacts/vllm-gemma.toml \
 
 각 configured profile은 fresh SDK agent 10회 순차와 10회 동시 요청을 worker에
 보냅니다. 단일 worker라면 concurrent 요청은 queue될 수 있으므로 `timeout_s`는 그
-실험을 감당할 수 있게 설정합니다. 8K·sequence 1·memory 0.8을 만족하지 못해
-worker가 시작하지 않거나 text/tool qualification이 실패한 profile은 미승인 상태로
-남겨야 하며, context·memory·backend를 자동으로 변경해서는 안 됩니다.
+실험을 감당할 수 있게 설정합니다. 기본 profile은 8K·sequence 1·memory 0.8이며,
+Gemma의 명시적 qualification profile 이외에는 context·memory·backend를 자동으로
+변경해서는 안 됩니다. worker가 시작하지 않거나 text/tool qualification이 실패한
+profile은 미승인 상태로 남겨야 합니다.
 
 모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
 정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
