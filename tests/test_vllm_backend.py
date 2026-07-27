@@ -241,6 +241,52 @@ def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_
     assert loaded.public_provenance()["paged_attention"] is False
 
 
+def test_gemma_e2b_qualification_profile_allows_only_its_exact_3k_geometry(
+    tmp_path: Path,
+):
+    provider = _provider(
+        tmp_path,
+        reasoning_parser="gemma4",
+        paged_attention=False,
+        max_num_seqs=1,
+    )
+    values = {
+        name: getattr(provider, name)
+        for name in (
+            "model_id",
+            "model_path",
+            "model_revision",
+            "served_model_name",
+            "endpoint",
+            "token_file",
+            "runtime_version",
+            "chat_template_fingerprint",
+            "max_model_len",
+            "max_num_seqs",
+            "gpu_memory_utilization",
+            "tool_parser",
+            "timeout_s",
+            "reasoning_parser",
+            "paged_attention",
+        )
+    }
+    values.update(
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        max_model_len=3072,
+        tool_parser="gemma4",
+        qualification_profile="gemma-e2b-3072-nonpaged",
+    )
+
+    qualified = VllmProviderConfig(**values)
+
+    assert qualified.qualification_profile == "gemma-e2b-3072-nonpaged"
+    assert qualified.public_provenance()["qualification_profile"] == ("gemma-e2b-3072-nonpaged")
+
+    values["gpu_memory_utilization"] = 0.82
+    with pytest.raises(ValueError, match="does not match its required geometry"):
+        VllmProviderConfig(**values)
+
+
 @pytest.mark.parametrize(
     ("contents", "message"),
     [

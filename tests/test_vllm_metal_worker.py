@@ -153,6 +153,54 @@ def test_gemma_serve_requires_a_matching_private_template_and_redacts_its_path(
     assert "<chat-template>" in command.redacted()
 
 
+def test_gemma_3k_qualification_command_enables_only_the_approved_geometry(
+    tmp_path: Path,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    template_fingerprint = f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}"
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=template_fingerprint,
+    )
+    qualified = VllmProviderConfig(
+        **{
+            name: getattr(provider, name)
+            for name in (
+                "model_id",
+                "model_path",
+                "model_revision",
+                "served_model_name",
+                "endpoint",
+                "token_file",
+                "runtime_version",
+                "chat_template_fingerprint",
+                "max_num_seqs",
+                "tool_parser",
+                "timeout_s",
+                "reasoning_parser",
+                "paged_attention",
+            )
+        },
+        max_model_len=3072,
+        gpu_memory_utilization=0.8,
+        qualification_profile="gemma-e2b-3072-nonpaged",
+    )
+
+    command = vllm_metal_worker.build_serve_command(
+        qualified,
+        runtime_root=tmp_path / "runtime",
+        chat_template=template,
+    )
+
+    assert "3072" in command.argv
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "0"
+
+
 def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
     tmp_path: Path,
 ) -> None:

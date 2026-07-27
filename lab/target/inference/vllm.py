@@ -73,13 +73,41 @@ _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "timeout_s",
     }
 )
-_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset({"paged_attention", "reasoning_parser"})
+_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+    {"paged_attention", "qualification_profile", "reasoning_parser"}
+)
 _CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 
 
 class VllmBackendError(RuntimeError):
     """A safe failure from the isolated vLLM worker boundary."""
+
+
+@dataclass(frozen=True, slots=True)
+class _QualificationProfile:
+    """One exact, code-owned Gemma worker geometry under evaluation."""
+
+    model_id: str
+    max_model_len: int
+    max_num_seqs: int
+    gpu_memory_utilization: float
+    tool_parser: str
+    reasoning_parser: str
+    paged_attention: bool
+
+
+_QUALIFICATION_PROFILES: Final[dict[str, _QualificationProfile]] = {
+    "gemma-e2b-3072-nonpaged": _QualificationProfile(
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        max_model_len=3072,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.8,
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        paged_attention=False,
+    ),
+}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -219,6 +247,7 @@ class VllmProviderConfig:
     timeout_s: float
     reasoning_parser: str | None = None
     paged_attention: bool = True
+    qualification_profile: str | None = None
     artifact_fingerprint: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -241,8 +270,24 @@ class VllmProviderConfig:
         )
         if _FINGERPRINT_RE.fullmatch(chat_template_fingerprint) is None:
             raise ValueError("chat_template_fingerprint must be a SHA-256 fingerprint")
+        qualification_profile = (
+            None
+            if self.qualification_profile is None
+            else _nonempty_string(
+                self.qualification_profile,
+                name="qualification_profile",
+                pattern=_TOOL_PARSER_RE,
+            )
+        )
+        profile_spec = (
+            None
+            if qualification_profile is None
+            else _QUALIFICATION_PROFILES.get(qualification_profile)
+        )
+        if qualification_profile is not None and profile_spec is None:
+            raise ValueError("qualification_profile is not an approved Gemma E2B trial")
         max_model_len = _positive_int(self.max_model_len, name="max_model_len")
-        if not 8192 <= max_model_len <= 16384:
+        if profile_spec is None and not 8192 <= max_model_len <= 16384:
             raise ValueError("max_model_len must be between 8192 and 16384 for an M4 worker")
         max_num_seqs = _positive_int(self.max_num_seqs, name="max_num_seqs")
         if max_num_seqs > 2:
@@ -269,6 +314,16 @@ class VllmProviderConfig:
             raise ValueError("paged_attention must be a boolean")
         if not self.paged_attention and max_num_seqs != 1:
             raise ValueError("paged_attention=false requires max_num_seqs=1")
+        if profile_spec is not None and (
+            model_id != profile_spec.model_id
+            or max_model_len != profile_spec.max_model_len
+            or max_num_seqs != profile_spec.max_num_seqs
+            or gpu_memory_utilization != profile_spec.gpu_memory_utilization
+            or tool_parser != profile_spec.tool_parser
+            or reasoning_parser != profile_spec.reasoning_parser
+            or self.paged_attention is not profile_spec.paged_attention
+        ):
+            raise ValueError("qualification_profile does not match its required geometry")
 
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "model_path", model_path)
@@ -285,6 +340,7 @@ class VllmProviderConfig:
         object.__setattr__(self, "tool_parser", tool_parser)
         object.__setattr__(self, "reasoning_parser", reasoning_parser)
         object.__setattr__(self, "paged_attention", self.paged_attention)
+        object.__setattr__(self, "qualification_profile", qualification_profile)
         object.__setattr__(self, "artifact_fingerprint", _artifact_fingerprint(model_path))
 
     @classmethod
@@ -328,6 +384,7 @@ class VllmProviderConfig:
             "tool_parser": self.tool_parser,
             "reasoning_parser": self.reasoning_parser,
             "paged_attention": self.paged_attention,
+            "qualification_profile": self.qualification_profile,
         }
 
 
