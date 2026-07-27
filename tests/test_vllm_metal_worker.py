@@ -318,6 +318,41 @@ def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> 
         )
 
 
+def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    worker_python = runtime_root / "worker-venv" / "bin" / "python"
+    worker_python.parent.mkdir(parents=True)
+    (runtime_root / "build" / "vllm-metal").mkdir(parents=True)
+    (runtime_root / "build" / "vllm").mkdir(parents=True)
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        if values[-2:] == ("rev-parse", "HEAD"):
+            stdout = (
+                f"{vllm_metal_worker.PINNED_RUNTIME.metal_revision}\n"
+                if values[2].endswith("vllm-metal")
+                else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
+            )
+            return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+        if values[0] == str(worker_python):
+            return subprocess.CompletedProcess(
+                values,
+                0,
+                stdout='{"python_version":"3.12.13","architecture":"arm64"}\n',
+                stderr="",
+            )
+        raise subprocess.CalledProcessError(1, values, stderr="dependency conflict")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="build command failed"):
+        vllm_metal_worker.attest_runtime(
+            runtime_root=runtime_root,
+            run_command=run_command,
+        )
+
+    assert not (runtime_root / "runtime" / "worker-runtime.json").exists()
+
+
 def test_worker_log_redaction_removes_model_template_and_api_key(tmp_path: Path) -> None:
     provider = _provider(tmp_path)
     command = vllm_metal_worker.build_serve_command(
