@@ -406,11 +406,11 @@ def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
 ):
     backend = VllmOpenAIChatBackend(_provider(tmp_path))
     frames = [
-        'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Read "},"finish_reason":null}]}\n',
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Read "},"finish_reason":null,"logprobs":null}]}\n',
         "\n",
-        'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null}]}\n',
+        'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null,"logprobs":null}]}\n',
         "\n",
-        'data: {"choices":[{"index":0,"delta":{"content":"."},"finish_reason":"stop"}]}\n',
+        'data: {"choices":[{"index":0,"delta":{"content":"."},"finish_reason":"stop","logprobs":null}]}\n',
         "\n",
         "data: [DONE]\n",
         "\n",

@@ -719,8 +719,19 @@ class VllmOpenAIChatBackend:
         if type(choices) is not list or len(choices) != 1:
             raise VllmBackendError("vLLM streaming frame must contain exactly one choice")
         choice = choices[0]
-        if type(choice) is not dict or set(choice) - {"index", "delta", "finish_reason"}:
+        if type(choice) is not dict or set(choice) - {
+            "index",
+            "delta",
+            "finish_reason",
+            "logprobs",
+        }:
             raise VllmBackendError("vLLM streaming choice has unsupported fields")
+        # vLLM 0.25 emits the standard OpenAI placeholder on every stream
+        # frame, even when log probabilities were not requested.  Accept only
+        # that inert value; non-null log probabilities remain outside this
+        # backend's deliberately narrow response contract.
+        if choice.get("logprobs") is not None:
+            raise VllmBackendError("vLLM streaming logprobs must be null")
         if choice.get("index", 0) != 0:
             raise VllmBackendError("vLLM streaming choice index must be zero")
         delta = choice.get("delta")
