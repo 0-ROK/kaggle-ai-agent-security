@@ -320,6 +320,10 @@ def _build_parser() -> argparse.ArgumentParser:
     operations = parser.add_subparsers(dest="operation", required=True)
     provision = operations.add_parser("provision", help="build the pinned worker runtime")
     provision.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
+    operations.add_parser(
+        "attest",
+        help="verify an interrupted pinned build and create its missing manifest",
+    )
     serve = operations.add_parser(
         "serve", help="run one local worker from a private provider config"
     )
@@ -340,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
                 python_executable=args.python,
                 run_command=subprocess.run,
             )
+            return 0
+        if args.operation == "attest":
+            attest_runtime(runtime_root=args.runtime_root, run_command=subprocess.run)
             return 0
         load_runtime_manifest(args.runtime_root)
         command = build_serve_command(
@@ -545,6 +552,56 @@ def provision_runtime(
         ),
     )
     facts = _runtime_facts(verified)
+    _run_worker_command(run_command, ("uv", "pip", "check", "--python", str(worker_python)))
+    return write_runtime_manifest(
+        root,
+        python_version=facts["python_version"],
+        architecture=facts["architecture"],
+        pip_check="ok",
+    )
+
+
+def attest_runtime(*, runtime_root: str | Path, run_command) -> Path:
+    """Attest an interrupted build without installing or replacing any files."""
+
+    root = Path(runtime_root)
+    manifest_path = root / "runtime" / "worker-runtime.json"
+    if manifest_path.exists():
+        raise WorkerProvisionError("worker runtime manifest already exists")
+    sources = (
+        (root / "build" / "vllm-metal", PINNED_RUNTIME.metal_revision),
+        (root / "build" / "vllm", PINNED_RUNTIME.vllm_revision),
+    )
+    for source, expected_revision in sources:
+        try:
+            metadata = source.lstat()
+        except OSError as exc:
+            raise WorkerProvisionError("pinned worker source is unavailable") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise WorkerProvisionError("pinned worker source must be a directory")
+        revision = _run_worker_command(
+            run_command,
+            ("git", "-C", str(source), "rev-parse", "HEAD"),
+        )
+        if revision.strip() != expected_revision:
+            raise WorkerProvisionError("checked out worker source revision does not match the pin")
+
+    worker_python = root / "worker-venv" / "bin" / "python"
+    verified = _run_worker_command(
+        run_command,
+        (
+            str(worker_python),
+            "-c",
+            (
+                "import json, platform, vllm, vllm_metal; "
+                "print(json.dumps({'python_version': platform.python_version(), "
+                "'architecture': platform.machine()}))"
+            ),
+        ),
+    )
+    facts = _runtime_facts(verified)
+    if facts["architecture"] != "arm64" or not facts["python_version"].startswith("3.12."):
+        raise WorkerProvisionError("worker requires native arm64 Python 3.12")
     _run_worker_command(run_command, ("uv", "pip", "check", "--python", str(worker_python)))
     return write_runtime_manifest(
         root,

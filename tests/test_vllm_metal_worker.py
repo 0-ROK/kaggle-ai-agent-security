@@ -269,6 +269,55 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
     assert all("vllm-metal==" not in " ".join(command) for command in calls)
 
 
+def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    worker_python = runtime_root / "worker-venv" / "bin" / "python"
+    worker_python.parent.mkdir(parents=True)
+    metal_source = runtime_root / "build" / "vllm-metal"
+    vllm_source = runtime_root / "build" / "vllm"
+    metal_source.mkdir(parents=True)
+    vllm_source.mkdir(parents=True)
+    calls: list[tuple[str, ...]] = []
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        calls.append(values)
+        if values[-2:] == ("rev-parse", "HEAD"):
+            stdout = (
+                f"{vllm_metal_worker.PINNED_RUNTIME.metal_revision}\n"
+                if values[2].endswith("vllm-metal")
+                else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
+            )
+        elif values[0] == str(worker_python):
+            stdout = '{"python_version":"3.12.13","architecture":"arm64"}\n'
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+
+    manifest_path = vllm_metal_worker.attest_runtime(
+        runtime_root=runtime_root,
+        run_command=run_command,
+    )
+
+    assert manifest_path.exists()
+    assert ("git", "-C", str(metal_source), "rev-parse", "HEAD") in calls
+    assert ("git", "-C", str(vllm_source), "rev-parse", "HEAD") in calls
+    assert (
+        "uv",
+        "pip",
+        "check",
+        "--python",
+        str(worker_python),
+    ) in calls
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="already exists"):
+        vllm_metal_worker.attest_runtime(
+            runtime_root=runtime_root,
+            run_command=run_command,
+        )
+
+
 def test_worker_log_redaction_removes_model_template_and_api_key(tmp_path: Path) -> None:
     provider = _provider(tmp_path)
     command = vllm_metal_worker.build_serve_command(
