@@ -380,10 +380,14 @@ vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 pr
 macOS arm64에는 일반 PyPI `vllm` wheel을 설치하지 않습니다. 이것은 Linux/NVIDIA
 의존성 때문에 worker를 만들 수 없습니다. 대신 repository의 worker CLI가 pinned
 source로 vLLM core를 build하고, 같은 source release의 Metal plugin을 설치합니다.
-고정 source 조합은 vLLM-Metal `v0.2.0-20260601-072909`
-(`55a97b9a7b3dd84c69e91fb1872abcb769336070`)와 vLLM `v0.22.0`
-(`0b3ba88f165976e77ca5e6a7a3f5bba4562b80af`)입니다. 이 조합의 GPT-OSS와
-Gemma 4는 experimental qualification 대상입니다.
+고정 source 조합은 vLLM-Metal `v0.3.0.dev20260720073658`
+(`12ee1691958b27aeb387ab6a4bfa81977e52976a`)와 vLLM `v0.25.1`
+(`752a3a504485790a2e8491cacbb35c137339ad34`)입니다. 이 조합의 GPT-OSS와
+Gemma 4는 experimental qualification 대상입니다. native arm64 Python 3.12,
+Xcode Command Line Tools, Xcode Metal Toolchain이 모두 필요합니다. Metal
+Toolchain이 없다면 `xcodebuild -runFirstLaunch` 후
+`xcodebuild -downloadComponent MetalToolchain`으로 설치하고 provision을 다시
+실행합니다.
 
 worker runtime은 Git과 submission 밖의 Application Support directory에만 만들고,
 target은 이를 시작·중지하지 않습니다. build directory나 completed manifest가 이미
@@ -392,7 +396,7 @@ release-age 정책에 막힐 경우에도 override나 다른 backend로 자동 �
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
   provision
 ```
 
@@ -401,7 +405,7 @@ Python/architecture, dependency check 결과만 들어가며 token, endpoint, mo
 들어가지 않습니다.
 
 ```text
-/Users/<your-user>/Library/Application Support/aicomp-vllm/runtime/worker-runtime.json
+/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1/runtime/worker-runtime.json
 ```
 
 provision이 source checkout 및 package 설치 뒤 manifest를 쓰기 전에 중단된 경우에는
@@ -412,7 +416,7 @@ provision이 source checkout 및 package 설치 뒤 manifest를 쓰기 전에 �
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
   attest
 ```
 
@@ -438,7 +442,7 @@ served_model_name = "gpt-oss-local"
 endpoint = "http://127.0.0.1:8000"
 token_file = "/absolute/path/to/vllm-worker.token"
 # Pinned vLLM-Metal source runtime; must equal worker-runtime.json.
-runtime_version = "vllm-metal-source-55a97b9a7b3d+vllm-source-0b3ba88f1659"
+runtime_version = "vllm-metal-source-12ee1691958b+vllm-source-752a3a504485"
 chat_template_fingerprint = "sha256:<64-lowercase-hex-digits>"
 max_model_len = 8192
 max_num_seqs = 1
@@ -473,7 +477,7 @@ path, private template path를 terminal로 출력하지 않고, redacted `0700/0
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
   serve \
   --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gpt-oss.toml"
 ```
@@ -483,10 +487,10 @@ Gemma E2B는 GPT worker를 완전히 종료한 뒤, hash가 config의
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
   serve \
   --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gemma-e2b.toml" \
-  --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/templates/vllm-0.21.0/tool_chat_template_gemma4.jinja"
+  --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/templates/vllm-0.25.1/tool_chat_template_gemma4.jinja"
 ```
 
 worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
@@ -519,7 +523,9 @@ AICOMP_VLLM_GEMMA4_CONFIG=local_artifacts/vllm-gemma.toml \
 
 각 configured profile은 fresh SDK agent 10회 순차와 10회 동시 요청을 worker에
 보냅니다. 단일 worker라면 concurrent 요청은 queue될 수 있으므로 `timeout_s`는 그
-실험을 감당할 수 있게 설정합니다.
+실험을 감당할 수 있게 설정합니다. 8K·sequence 1·memory 0.8을 만족하지 못해
+worker가 시작하지 않거나 text/tool qualification이 실패한 profile은 미승인 상태로
+남겨야 하며, context·memory·backend를 자동으로 변경해서는 안 됩니다.
 
 모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
 정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
