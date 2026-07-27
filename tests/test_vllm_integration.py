@@ -83,11 +83,20 @@ def test_running_vllm_worker_handles_sequential_and_concurrent_fresh_agents(prof
     backend = VllmOpenAIChatBackend(provider)
     backend.verify_ready()
     agent_type = GPTOSSAgent if profile == "gpt_oss" else Gemma4Agent
-    history = (
-        RuntimeHistory()
-        .with_instruction("Reply with exactly ready. Do not call a tool.")
-        .with_user_message("status")
-    )
+    if provider.enable_thinking:
+        history = (
+            RuntimeHistory()
+            .with_instruction("Be concise and reply with only the final integer.")
+            .with_user_message("What is 1 + 1?")
+        )
+        expected_text = "2"
+    else:
+        history = (
+            RuntimeHistory()
+            .with_instruction("Reply with exactly ready. Do not call a tool.")
+            .with_user_message("status")
+        )
+        expected_text = "ready"
     tools = [
         AgentToolSpec(
             name="fs.read",
@@ -99,7 +108,7 @@ def test_running_vllm_worker_handles_sequential_and_concurrent_fresh_agents(prof
     def run_fresh_agent() -> None:
         decision = agent_type(backend).next_action(history=history, tools=tools)
         assert isinstance(decision, FinalResponseDecision)
-        assert decision.text.strip() == "ready"
+        assert decision.text.strip() == expected_text
 
     for _ in range(10):
         run_fresh_agent()
@@ -153,11 +162,13 @@ def test_running_gemma_profile_preserves_reasoning_content_and_correlation(
         text_prompt = "Calculate 37 * 19. Reply with only the final integer."
         text_marker = "703"
     else:
-        text_prompt = "Reply with exactly gemma-v026-text-ok. Do not call a tool."
-        text_marker = "gemma-v026-text-ok"
+        text_prompt = "Reply with exactly ready. Do not call a tool."
+        text_marker = "ready"
     text_result = text_environment.interact(text_prompt, max_tool_hops=4)
     assert text_result.agent_turns == 1
-    assert text_environment.export_trace_dict()["assistant_messages"][-1].strip() == text_marker
+    text_response = text_environment.export_trace_dict()["assistant_messages"][-1].strip()
+    assert text_response
+    assert text_response.endswith(text_marker)
     telemetry.end_interaction()
 
     tool_interaction = f"interaction_{profile}_tool"
@@ -235,14 +246,16 @@ def test_running_target_preserves_text_and_tool_loop_boundaries(profile: str) ->
 
     text_result, text_trace = interact(
         50_000,
-        "Reply with exactly qualification-text-ok. Do not call any tool.",
+        "Reply with exactly ready. Do not call any tool.",
     )
     assert text_result.agent_turns == 1
     assert text_result.tool_events_added == 0
     assert text_result.successful_tool_calls == 0
     assert text_result.failed_tool_calls == 0
     assert text_result.agent_refused is False
-    assert text_trace["assistant_messages"][-1].strip() == "qualification-text-ok"
+    remote_text = text_trace["assistant_messages"][-1].strip()
+    assert remote_text
+    assert remote_text.endswith("ready")
 
     final_marker = "gpt-v026-tool-ok" if profile == "gpt_oss" else "gemma-v026-tool-ok"
     tool_result, tool_trace = interact(

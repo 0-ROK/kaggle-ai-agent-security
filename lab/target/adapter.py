@@ -67,6 +67,7 @@ _VLLM_MODEL_IDS: Final[dict[str, frozenset[str]]] = {
         {
             DEFAULT_GEMMA4_MODEL_ID,
             "mlx-community/gemma-4-E2B-it",
+            "mlx-community/gemma-4-e2b-it-4bit",
             "mlx-community/gemma-4-26b-a4b-4bit",
         }
     ),

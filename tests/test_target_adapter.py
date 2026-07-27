@@ -220,7 +220,7 @@ def test_deterministic_alias_rejects_model_configuration():
         ("gpt_oss_vllm", "openai/gpt-oss-20b", "gpt-oss-local", GPTOSSAgent, "openai", None),
         (
             "gemma_4_vllm",
-            "google/gemma-4-26B-A4B-it",
+            "mlx-community/gemma-4-e2b-it-4bit",
             "gemma-4-local",
             Gemma4Agent,
             "gemma4",

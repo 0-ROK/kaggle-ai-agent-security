@@ -500,6 +500,8 @@ def build_provision_plan(
             str(worker_python),
             "-r",
             "requirements/cpu.txt",
+            "-r",
+            str(metal_source / "pyproject.toml"),
             f"transformers=={PINNED_RUNTIME.transformers_version}",
             "--index-strategy",
             "unsafe-best-match",

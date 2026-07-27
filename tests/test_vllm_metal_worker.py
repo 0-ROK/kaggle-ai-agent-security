@@ -244,6 +244,7 @@ def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
         in rendered
     )
     assert "uv pip install --python <worker-python> -r requirements/cpu.txt" in rendered
+    assert "-r <build-dir>/vllm-metal/pyproject.toml" in rendered
     assert "transformers==5.12.1" in rendered
     assert "uv pip install --python <worker-python> ." in rendered
     metal_install = next(
