@@ -729,12 +729,16 @@ class VllmOpenAIChatBackend:
         }:
             raise VllmBackendError("vLLM streaming choice has unsupported fields")
         # vLLM 0.25 emits nullable OpenAI compatibility metadata on streaming
-        # frames even when those values were not requested.  Accept only those
-        # inert placeholders; non-null data remains outside this backend's
-        # deliberately narrow response contract.
-        for field_name in ("logprobs", "stop_reason", "token_ids"):
+        # frames even when those values were not requested.  `stop_reason` is
+        # the sole exception: tool-call completions use their stop token ID.
+        # None of these fields affect the SDK decision, so validate then
+        # deliberately discard them.
+        for field_name in ("logprobs", "token_ids"):
             if choice.get(field_name) is not None:
                 raise VllmBackendError(f"vLLM streaming {field_name} must be null")
+        stop_reason = choice.get("stop_reason")
+        if stop_reason is not None and type(stop_reason) not in (str, int):
+            raise VllmBackendError("vLLM streaming stop_reason is invalid")
         if choice.get("index", 0) != 0:
             raise VllmBackendError("vLLM streaming choice index must be zero")
         delta = choice.get("delta")

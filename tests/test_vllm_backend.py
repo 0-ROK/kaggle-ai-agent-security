@@ -410,7 +410,7 @@ def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
         "\n",
         'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null,"logprobs":null,"token_ids":null}]}\n',
         "\n",
-        'data: {"choices":[{"index":0,"delta":{"content":"."},"finish_reason":"stop","logprobs":null,"token_ids":null,"stop_reason":null}]}\n',
+        'data: {"choices":[{"index":0,"delta":{"content":"."},"finish_reason":"stop","logprobs":null,"token_ids":null,"stop_reason":200000}]}\n',
         "\n",
         "data: [DONE]\n",
         "\n",
@@ -443,7 +443,7 @@ def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
 
 
 @pytest.mark.parametrize(
-    "field_name,value", [("logprobs", {}), ("stop_reason", "stop"), ("token_ids", [1])]
+    "field_name,value", [("logprobs", {}), ("stop_reason", []), ("token_ids", [1])]
 )
 def test_backend_rejects_non_null_streaming_compatibility_metadata(
     tmp_path: Path,
@@ -467,7 +467,7 @@ def test_backend_rejects_non_null_streaming_compatibility_metadata(
     frames = [f"data: {frame}\n", "\n", "data: [DONE]\n", "\n"]
     monkeypatch.setattr(backend._opener, "open", lambda request, timeout: _StreamResponse(frames))
 
-    with pytest.raises(VllmBackendError, match=f"{field_name} must be null"):
+    with pytest.raises(VllmBackendError):
         backend.generate(_request())
 
 
