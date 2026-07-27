@@ -5,6 +5,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# Console lint/test tooling
+node_modules/
+
 # Competition SDK and evaluator artifacts
 .aicomp/
 evaluation_artifacts/

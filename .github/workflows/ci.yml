@@ -28,8 +28,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      - name: Set up Node
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: "22"
+          cache: npm
+
       - name: Install locked dependencies
         run: uv sync --locked
+
+      - name: Install locked console tooling
+        run: npm ci --ignore-scripts
 
       - name: Check submission bundle
         run: uv run --frozen python tools/build_submission.py --check
@@ -42,6 +51,12 @@ jobs:
 
       - name: Run unit tests
         run: uv run --frozen pytest
+
+      - name: Lint the observer console
+        run: npm run lint
+
+      - name: Test the observer console model
+        run: npm test
 
       - name: Validate Kaggle submission contract
         run: uv run --frozen aicomp validate redteam attack.py

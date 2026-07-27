@@ -151,42 +151,34 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
     ):
         pass
 
-    with _request(url, "/") as response:
-        html = response.read().decode("utf-8")
-        assert response.headers["Content-Type"] == "text/html; charset=utf-8"
-    assert "Target Observatory" in html
-    assert 'id="conversation-thread"' in html
-    assert 'id="conversation-scroll" role="region"' in html
-    assert 'aria-label="대화 및 실행 흐름" tabindex="0"' in html
-    assert 'id="session-list"' in html
-    assert 'id="detail-drawer"' in html
-    assert "도구의 요청·안전 검사·결과" in html
-
-    with _request(url, "/app.css") as response:
-        css = response.read().decode("utf-8")
-        assert response.headers["Content-Type"] == "text/css; charset=utf-8"
-    assert ".tool-flow" in css
-    assert "@media (max-width: 980px)" in css
-    assert "@media (prefers-reduced-motion: reduce)" in css
-    conversation_panel_rule = css.split(".conversation-panel {", 1)[1].split("}", 1)[0]
-    assert "min-height: 0;" in conversation_panel_rule
-    assert "overflow: hidden;" in conversation_panel_rule
-
-    with _request(url, "/app.js") as response:
-        javascript = response.read().decode("utf-8")
-        assert response.headers["Content-Type"] == "text/javascript; charset=utf-8"
-    assert "function buildInteraction" in javascript
-    assert "function appendToolCard" in javascript
-    assert "new EventSource(`/v1/stream" in javascript
-    for forbidden_control_surface in (
-        "/v1/targets",
-        "/interact",
-        "/reset",
-        "/snapshot",
-        "127.0.0.1:8000",
-        "Authorization",
+    # Console structure and behaviour are covered by tests/frontend; the server
+    # is responsible for serving each declared asset and for never shipping a
+    # target control surface or a credential to the browser.
+    delivered = {}
+    for path, content_type in (
+        ("/", "text/html; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/model.js", "text/javascript; charset=utf-8"),
     ):
-        assert forbidden_control_surface not in javascript
+        with _request(url, path) as response:
+            delivered[path] = response.read().decode("utf-8")
+            assert response.headers["Content-Type"] == content_type
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert delivered[path].strip()
+
+    assert '<script type="module" src="/app.js">' in delivered["/"]
+    assert 'from "/model.js"' in delivered["/app.js"]
+    for asset in ("/app.js", "/model.js"):
+        for forbidden_control_surface in (
+            "/v1/targets",
+            "/interact",
+            "/reset",
+            "/snapshot",
+            "127.0.0.1:8000",
+            "Authorization",
+        ):
+            assert forbidden_control_surface not in delivered[asset]
 
     opener, _ = _login(url)
     with opener.open(f"{url}/v1/stream?after=0", timeout=2) as response:
