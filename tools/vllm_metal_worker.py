@@ -721,8 +721,11 @@ def _verify_worker_dependencies(run_command, worker_python: Path) -> None:
 
 
 def _runtime_facts(stdout: str) -> dict[str, str]:
+    records = [line for line in stdout.splitlines() if line.strip()]
+    if not records:
+        raise WorkerProvisionError("worker runtime probe returned invalid output")
     try:
-        facts = json.loads(stdout)
+        facts = json.loads(records[-1])
     except json.JSONDecodeError as exc:
         raise WorkerProvisionError("worker runtime probe returned invalid output") from exc
     if type(facts) is not dict or set(facts) != {"python_version", "architecture"}:

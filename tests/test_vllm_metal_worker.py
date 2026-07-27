@@ -74,6 +74,15 @@ def test_pinned_source_lock_has_immutable_revisions_and_a_truthful_runtime_label
     )
 
 
+def test_runtime_probe_uses_the_final_json_record_after_vllm_import_logs() -> None:
+    facts = vllm_metal_worker._runtime_facts(
+        "INFO platform plugin metal is activated\n"
+        '{"python_version":"3.12.13","architecture":"arm64"}\n'
+    )
+
+    assert facts == {"python_version": "3.12.13", "architecture": "arm64"}
+
+
 def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_path: Path) -> None:
     provider = _provider(tmp_path)
     command = vllm_metal_worker.build_serve_command(
