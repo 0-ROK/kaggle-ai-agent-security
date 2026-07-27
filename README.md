@@ -835,7 +835,11 @@ git status --short
 
 console의 순수 재구성 로직(`lab/observer/static/model.js`)은 Node 22 내장
 test runner로 검증하며, line·branch·function 커버리지 100%를 넘지 못하면
-실패합니다. lint는 oxlint 한 개의 devDependency만 사용합니다. 두 검사 모두
+실패합니다. V8은 test process가 실제로 load한 file만 리포트에 넣으므로,
+`tests/frontend/modules.test.js`가 `static/`의 모든 순수 module을 import해
+새 module이 측정 대상에서 조용히 빠지는 것을 막습니다. DOM에 의존하는
+module은 그 file의 `DOM_MODULES`와 `--test-coverage-exclude`에 함께
+등록해야 하며, 한쪽만 바꾸면 테스트가 실패합니다. lint는 oxlint 한 개의 devDependency만 사용합니다. 두 검사 모두
 pre-commit hook과 CI에서 강제되므로 `npm ci --ignore-scripts`로 잠긴 버전을
 설치해 두어야 합니다. `unicorn/no-array-sort`·`oxc/no-map-spread`·
 `eslint/no-await-in-loop`는 각각 새 배열 정렬, 소규모 파생 객체 생성, cursor
