@@ -201,6 +201,66 @@ def test_gemma_3k_qualification_command_enables_only_the_approved_geometry(
     assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "0"
 
 
+@pytest.mark.parametrize(
+    ("qualification_profile", "memory_utilization", "paged_attention", "paged_environment"),
+    [
+        ("gemma-e2b-8192-mem082-nonpaged", 0.82, False, "0"),
+        ("gemma-e2b-8192-paged", 0.8, True, "1"),
+    ],
+)
+def test_gemma_8k_qualification_commands_preserve_the_isolated_trial_geometry(
+    tmp_path: Path,
+    qualification_profile: str,
+    memory_utilization: float,
+    paged_attention: bool,
+    paged_environment: str,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    template_fingerprint = f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}"
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=template_fingerprint,
+    )
+    qualified = VllmProviderConfig(
+        **{
+            name: getattr(provider, name)
+            for name in (
+                "model_id",
+                "model_path",
+                "model_revision",
+                "served_model_name",
+                "endpoint",
+                "token_file",
+                "runtime_version",
+                "chat_template_fingerprint",
+                "max_model_len",
+                "max_num_seqs",
+                "tool_parser",
+                "timeout_s",
+                "reasoning_parser",
+            )
+        },
+        gpu_memory_utilization=memory_utilization,
+        paged_attention=paged_attention,
+        qualification_profile=qualification_profile,
+    )
+
+    command = vllm_metal_worker.build_serve_command(
+        qualified,
+        runtime_root=tmp_path / "runtime",
+        chat_template=template,
+    )
+
+    assert "8192" in command.argv
+    assert str(memory_utilization) in command.argv
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == paged_environment
+
+
 def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
     tmp_path: Path,
 ) -> None:

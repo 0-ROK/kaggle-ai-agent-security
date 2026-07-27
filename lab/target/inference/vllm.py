@@ -107,6 +107,24 @@ _QUALIFICATION_PROFILES: Final[dict[str, _QualificationProfile]] = {
         reasoning_parser="gemma4",
         paged_attention=False,
     ),
+    "gemma-e2b-8192-mem082-nonpaged": _QualificationProfile(
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        max_model_len=8192,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.82,
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        paged_attention=False,
+    ),
+    "gemma-e2b-8192-paged": _QualificationProfile(
+        model_id="mlx-community/gemma-4-e2b-it-4bit",
+        max_model_len=8192,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.8,
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        paged_attention=True,
+    ),
 }
 
 
