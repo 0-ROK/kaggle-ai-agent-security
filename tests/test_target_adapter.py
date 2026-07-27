@@ -329,6 +329,31 @@ def test_vllm_agent_alias_rejects_the_other_model_familys_parser(
         TargetEnvironmentFactory("gpt_oss_vllm", provider_config=config_path)
 
 
+@pytest.mark.parametrize(
+    ("alias", "model_id", "tool_parser", "reasoning_parser"),
+    [
+        ("gpt_oss_vllm", "example/arbitrary-gpt", "openai", None),
+        ("gemma_4_vllm", "example/arbitrary-gemma", "gemma4", "gemma4"),
+    ],
+)
+def test_vllm_agent_alias_rejects_unapproved_model_ids(
+    tmp_path: Path,
+    alias: str,
+    model_id: str,
+    tool_parser: str,
+    reasoning_parser: str | None,
+) -> None:
+    config_path = _write_vllm_config(
+        tmp_path,
+        model_id=model_id,
+        tool_parser=tool_parser,
+        reasoning_parser=reasoning_parser,
+    )
+
+    with pytest.raises(ValueError, match="does not accept this vLLM model ID"):
+        TargetEnvironmentFactory(alias, provider_config=config_path)
+
+
 def test_env_selection_is_forwarded_and_part_of_the_fingerprint(monkeypatch):
     calls = []
 

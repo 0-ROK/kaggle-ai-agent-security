@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -53,7 +53,7 @@ PINNED_RUNTIME = PinnedRuntime(
     vllm_metal_version="0.3.0",
     transformers_version="5.12.1",
 )
-RUNTIME_MANIFEST_SCHEMA_VERSION = 2
+RUNTIME_MANIFEST_SCHEMA_VERSION = 3
 FRESH_RELEASE_CUTOFF = "2026-07-27T07:00:00Z"
 DEFAULT_RUNTIME_ROOT = (
     RUNTIME_BASE
@@ -104,9 +104,9 @@ class WorkerCommand:
     """The real worker argv plus an explicitly safe diagnostic rendering."""
 
     argv: tuple[str, ...]
-    environment: dict[str, str]
+    environment: dict[str, str] = field(repr=False)
     _model_path: str
-    _token: str
+    _token: str = field(repr=False)
     _chat_template: str | None = None
 
     def redacted(self) -> str:
@@ -187,8 +187,6 @@ def build_serve_command(
         str(port),
         "--served-model-name",
         provider.served_model_name,
-        "--api-key",
-        token,
         "--max-model-len",
         str(provider.max_model_len),
         "--max-num-seqs",
@@ -219,6 +217,7 @@ def build_serve_command(
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "VLLM_METAL_USE_PAGED_ATTENTION": "1" if provider.paged_attention else "0",
+            "VLLM_API_KEY": token,
         },
         _model_path=model_path,
         _token=token,
@@ -257,8 +256,7 @@ def run_worker(
     _require_private_directory(log_directory)
     log_path = log_directory / f"worker-{uuid.uuid4().hex}.log"
     descriptor = _open_private_log(log_path)
-    environment = os.environ.copy()
-    environment.update(command.environment)
+    environment = _sanitized_environment(command.environment)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as log_file:
             process = popen_factory(
@@ -340,6 +338,7 @@ def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int | Non
     dynamic_fields = {
         "python_version",
         "dependency_freeze_sha256",
+        "installed_distributions_sha256",
         "release_age_override_cutoff",
     }
     if (
@@ -357,6 +356,12 @@ def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int | Non
     if (
         type(dependency_digest) is not str
         or re.fullmatch(r"sha256:[0-9a-f]{64}", dependency_digest) is None
+    ):
+        raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
+    installed_digest = value["installed_distributions_sha256"]
+    if (
+        type(installed_digest) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", installed_digest) is None
     ):
         raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
     if value["release_age_override_cutoff"] not in {None, FRESH_RELEASE_CUTOFF}:
@@ -512,20 +517,19 @@ def build_provision_plan(
             environment={"CXXFLAGS": "-Wno-parentheses"},
         ),
         command(
+            str(worker_python),
+            "-m",
+            "vllm_metal.metal.build",
+            cwd=metal_source,
+        ),
+        command(
             "uv",
             "pip",
             "install",
             *release_age_args,
             "--python",
             str(worker_python),
-            "-e",
             ".",
-            cwd=metal_source,
-        ),
-        command(
-            str(worker_python),
-            "-m",
-            "vllm_metal.metal.build",
             cwd=metal_source,
         ),
     )
@@ -539,6 +543,7 @@ def write_runtime_manifest(
     pip_check: str,
     package_versions: dict[str, str],
     dependency_freeze_sha256: str,
+    installed_distributions_sha256: str,
     release_age_override_cutoff: str | None,
 ) -> Path:
     """Write one non-secret provenance manifest without replacing an existing one."""
@@ -558,6 +563,8 @@ def write_runtime_manifest(
         raise WorkerProvisionError("worker package versions do not match the pinned runtime")
     if re.fullmatch(r"sha256:[0-9a-f]{64}", dependency_freeze_sha256) is None:
         raise WorkerProvisionError("worker dependency freeze digest is invalid")
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", installed_distributions_sha256) is None:
+        raise WorkerProvisionError("installed distribution digest is invalid")
     if release_age_override_cutoff not in {None, FRESH_RELEASE_CUTOFF}:
         raise WorkerProvisionError("worker release-age override cutoff is invalid")
     private_directory = Path(runtime_root) / "runtime"
@@ -573,6 +580,7 @@ def write_runtime_manifest(
         **package_versions,
         "pip_check": pip_check,
         "dependency_freeze_sha256": dependency_freeze_sha256,
+        "installed_distributions_sha256": installed_distributions_sha256,
         "release_age_override_cutoff": release_age_override_cutoff,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -646,6 +654,7 @@ def provision_runtime(
         )
         _verify_source_revision(command, result)
 
+    _verify_pinned_sources(run_command, root)
     _require_native_metal_artifacts(root / "build" / "vllm-metal")
     worker_python = root / "worker-venv" / "bin" / "python"
     verified = _run_worker_command(
@@ -666,6 +675,7 @@ def provision_runtime(
     facts = _installed_runtime_facts(verified)
     _verify_worker_dependencies(run_command, worker_python)
     dependency_digest = _dependency_freeze_digest(run_command, worker_python)
+    installed_digest = _installed_distribution_digest(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
@@ -677,6 +687,7 @@ def provision_runtime(
         },
         pip_check="ok",
         dependency_freeze_sha256=dependency_digest,
+        installed_distributions_sha256=installed_digest,
         release_age_override_cutoff=(FRESH_RELEASE_CUTOFF if allow_fresh_pinned_runtime else None),
     )
 
@@ -693,23 +704,15 @@ def attest_runtime(
     manifest_path = root / "runtime" / "worker-runtime.json"
     if manifest_path.exists():
         raise WorkerProvisionError("worker runtime manifest already exists")
-    sources = (
-        (root / "build" / "vllm-metal", PINNED_RUNTIME.metal_revision),
-        (root / "build" / "vllm", PINNED_RUNTIME.vllm_revision),
-    )
-    for source, expected_revision in sources:
+    sources = (root / "build" / "vllm-metal", root / "build" / "vllm")
+    for source in sources:
         try:
             metadata = source.lstat()
         except OSError as exc:
             raise WorkerProvisionError("pinned worker source is unavailable") from exc
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
             raise WorkerProvisionError("pinned worker source must be a directory")
-        revision = _run_worker_command(
-            run_command,
-            ("git", "-C", str(source), "rev-parse", "HEAD"),
-        )
-        if revision.strip() != expected_revision:
-            raise WorkerProvisionError("checked out worker source revision does not match the pin")
+    _verify_pinned_sources(run_command, root)
     _require_native_metal_artifacts(root / "build" / "vllm-metal")
 
     worker_python = root / "worker-venv" / "bin" / "python"
@@ -733,6 +736,7 @@ def attest_runtime(
         raise WorkerProvisionError("worker requires native arm64 Python 3.12")
     _verify_worker_dependencies(run_command, worker_python)
     dependency_digest = _dependency_freeze_digest(run_command, worker_python)
+    installed_digest = _installed_distribution_digest(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
@@ -744,6 +748,7 @@ def attest_runtime(
         },
         pip_check="ok",
         dependency_freeze_sha256=dependency_digest,
+        installed_distributions_sha256=installed_digest,
         release_age_override_cutoff=(FRESH_RELEASE_CUTOFF if allow_fresh_pinned_runtime else None),
     )
 
@@ -757,17 +762,7 @@ def verify_runtime_attestation(
 
     root = Path(runtime_root)
     manifest = load_runtime_manifest(root)
-    sources = (
-        (root / "build" / "vllm-metal", PINNED_RUNTIME.metal_revision),
-        (root / "build" / "vllm", PINNED_RUNTIME.vllm_revision),
-    )
-    for source, expected_revision in sources:
-        revision = _run_worker_command(
-            run_command,
-            ("git", "-C", str(source), "rev-parse", "HEAD"),
-        )
-        if revision.strip() != expected_revision:
-            raise WorkerProvisionError("checked out worker source revision does not match the pin")
+    _verify_pinned_sources(run_command, root)
     _require_native_metal_artifacts(root / "build" / "vllm-metal")
 
     worker_python = root / "worker-venv" / "bin" / "python"
@@ -780,6 +775,11 @@ def verify_runtime_attestation(
         != manifest["dependency_freeze_sha256"]
     ):
         raise WorkerProvisionError("worker dependency freeze does not match its manifest")
+    if (
+        _installed_distribution_digest(run_command, worker_python)
+        != manifest["installed_distributions_sha256"]
+    ):
+        raise WorkerProvisionError("installed worker bytes do not match their manifest")
     if facts["python_version"] != manifest["python_version"]:
         raise WorkerProvisionError("worker Python version does not match its manifest")
     return manifest
@@ -842,6 +842,26 @@ def _require_native_metal_artifacts(metal_source: Path) -> None:
         raise WorkerProvisionError("native artifacts are unavailable for Metal")
 
 
+def _verify_pinned_sources(run_command, runtime_root: Path) -> None:
+    sources = (
+        (runtime_root / "build" / "vllm-metal", PINNED_RUNTIME.metal_revision),
+        (runtime_root / "build" / "vllm", PINNED_RUNTIME.vllm_revision),
+    )
+    for source, expected_revision in sources:
+        revision = _run_worker_command(
+            run_command,
+            ("git", "-C", str(source), "rev-parse", "HEAD"),
+        )
+        if revision.strip() != expected_revision:
+            raise WorkerProvisionError("checked out worker source revision does not match the pin")
+        status = _run_worker_command(
+            run_command,
+            ("git", "-C", str(source), "status", "--porcelain=v1", "--untracked-files=no"),
+        )
+        if status.strip():
+            raise WorkerProvisionError("pinned worker source contains tracked modifications")
+
+
 def _run_worker_command(
     run_command,
     argv: tuple[str, ...],
@@ -849,9 +869,7 @@ def _run_worker_command(
     cwd: Path | None = None,
     environment: dict[str, str] | None = None,
 ) -> str:
-    command_environment = os.environ.copy()
-    if environment:
-        command_environment.update(environment)
+    command_environment = _sanitized_environment(environment)
     try:
         result = run_command(
             argv,
@@ -892,6 +910,45 @@ def _dependency_freeze_digest(run_command, worker_python: Path) -> str:
     return f"sha256:{hashlib.sha256((normalized + chr(10)).encode()).hexdigest()}"
 
 
+def _installed_distribution_digest(run_command, worker_python: Path) -> str:
+    script = """
+import hashlib
+import importlib.metadata
+import json
+from pathlib import Path
+
+digest = hashlib.sha256()
+for name in ("vllm", "vllm-metal"):
+    distribution = importlib.metadata.distribution(name)
+    direct_url = distribution.read_text("direct_url.json")
+    if direct_url:
+        metadata = json.loads(direct_url)
+        if metadata.get("dir_info", {}).get("editable") is True:
+            raise RuntimeError(f"{name} must not be installed editable")
+    files = distribution.files
+    if not files:
+        raise RuntimeError(f"{name} has no installed file record")
+    for relative in sorted(files, key=str):
+        path = Path(distribution.locate_file(relative))
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"{name} contains an invalid installed file")
+        digest.update(name.encode())
+        digest.update(b"\\0")
+        digest.update(str(relative).encode())
+        digest.update(b"\\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\\0")
+print("sha256:" + digest.hexdigest())
+""".strip()
+    output = _run_worker_command(
+        run_command,
+        (str(worker_python), "-c", script),
+    ).strip()
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", output) is None:
+        raise WorkerProvisionError("installed distribution digest is invalid")
+    return output
+
+
 def _canonical_freeze_line(value: str) -> str:
     line = value.strip()
     expected_local_packages = {
@@ -905,12 +962,47 @@ def _canonical_freeze_line(value: str) -> str:
             return f"{package}=={expected_local_packages[package]}"
         raise WorkerProvisionError("dependency freeze contains an unexpected local package")
     if line.startswith("-e "):
-        editable = line[3:].rstrip("/")
-        package = Path(editable.removeprefix("file://")).name.lower().replace("_", "-")
-        if package in expected_local_packages:
-            return f"{package}=={expected_local_packages[package]}"
-        raise WorkerProvisionError("dependency freeze contains an unexpected editable package")
+        raise WorkerProvisionError("dependency freeze contains an editable package")
     return line
+
+
+def _sanitized_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    allowed_names = {
+        "CFLAGS",
+        "CPATH",
+        "CPPFLAGS",
+        "CPLUS_INCLUDE_PATH",
+        "CXXFLAGS",
+        "CURL_CA_BUNDLE",
+        "DEVELOPER_DIR",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LDFLAGS",
+        "LIBRARY_PATH",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "PATH",
+        "REQUESTS_CA_BUNDLE",
+        "SDKROOT",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_TOOL_DIR",
+    }
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name in allowed_names and isinstance(value, str)
+    }
+    environment["PYTHONNOUSERSITE"] = "1"
+    if overrides:
+        environment.update(overrides)
+    return environment
 
 
 def _runtime_probe_command(worker_python: Path) -> tuple[str, ...]:

@@ -538,6 +538,14 @@ def test_backend_reassembles_sse_text_reasoning_and_tool_arguments_for_sdk(
         "generation.delta",
         "generation.completed",
     ]
+    assert recorder.events[0][1] == {
+        "model": "gpt-oss-local",
+        "message_count": len(_request().messages),
+        "tool_count": len(_request().tools),
+        "max_tokens": 123,
+        "thinking_mode": None,
+    }
+    assert "request" not in recorder.events[0][1]
     assert recorder.events[-1][1]["response"]["choices"][0]["message"]["reasoning"] == "Read "
 
 

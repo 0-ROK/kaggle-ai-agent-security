@@ -416,7 +416,10 @@ class VllmOpenAIChatBackend:
         emit_active_telemetry(
             "generation.started",
             {
-                "request": payload,
+                "model": self.provider.served_model_name,
+                "message_count": len(request.messages),
+                "tool_count": len(request.tools),
+                "max_tokens": request.max_new_tokens,
                 "thinking_mode": self.provider.enable_thinking,
             },
         )

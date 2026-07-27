@@ -19,6 +19,7 @@ TOKEN = "Abcdefghijklmnopqrstuvwxyz0123456789-_Token"
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
 DEPENDENCY_DIGEST = "sha256:" + "b" * 64
+INSTALLED_DIGEST = "sha256:" + "c" * 64
 
 
 def _package_versions() -> dict[str, str]:
@@ -126,8 +127,6 @@ def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_
         "8000",
         "--served-model-name",
         "gpt-oss-m4",
-        "--api-key",
-        TOKEN,
         "--max-model-len",
         "8192",
         "--max-num-seqs",
@@ -142,11 +141,13 @@ def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "VLLM_METAL_USE_PAGED_ATTENTION": "0",
+        "VLLM_API_KEY": TOKEN,
     }
+    assert TOKEN not in command.argv
+    assert TOKEN not in repr(command)
     rendered = command.redacted()
     assert TOKEN not in rendered
     assert str(provider.model_path) not in rendered
-    assert "<api-key>" in rendered
     assert "<model-artifact>" in rendered
 
 
@@ -246,14 +247,20 @@ def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
     assert "transformers==5.12.1" in rendered
     assert "uv pip install --python <worker-python> ." in rendered
     metal_install = next(
-        command for command in plan if command.cwd == tmp_path / "runtime" / "build" / "vllm-metal"
+        command
+        for command in plan
+        if command.cwd == tmp_path / "runtime" / "build" / "vllm-metal"
+        and command.argv[:3] == ("uv", "pip", "install")
     )
-    assert metal_install.argv[-2:] == ("-e", ".")
-    assert (
+    assert metal_install.argv[-1:] == (".",)
+    assert "-e" not in metal_install.argv
+    build_command = (
         str(tmp_path / "runtime" / "worker-venv" / "bin" / "python"),
         "-m",
         "vllm_metal.metal.build",
-    ) in [command.argv for command in plan]
+    )
+    assert build_command in [command.argv for command in plan]
+    assert [command.argv for command in plan].index(build_command) < plan.index(metal_install)
     assert "--exclude-newer" not in rendered
 
 
@@ -292,6 +299,7 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
         pip_check="ok",
         package_versions=_package_versions(),
         dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        installed_distributions_sha256=INSTALLED_DIGEST,
         release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     )
 
@@ -309,6 +317,7 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
         **_package_versions(),
         "pip_check": "ok",
         "dependency_freeze_sha256": DEPENDENCY_DIGEST,
+        "installed_distributions_sha256": INSTALLED_DIGEST,
         "release_age_override_cutoff": vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     }
     assert str(runtime_root) not in manifest_path.read_text(encoding="utf-8")
@@ -321,6 +330,7 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
             pip_check="ok",
             package_versions=_package_versions(),
             dependency_freeze_sha256=DEPENDENCY_DIGEST,
+            installed_distributions_sha256=INSTALLED_DIGEST,
             release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
         )
 
@@ -331,6 +341,7 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
         ("schema_version", 1),
         ("vllm_version", "0.25.1"),
         ("dependency_freeze_sha256", "sha256:not-a-digest"),
+        ("installed_distributions_sha256", "sha256:not-a-digest"),
         ("release_age_override_cutoff", "2026-07-28T00:00:00Z"),
     ],
 )
@@ -347,6 +358,7 @@ def test_runtime_manifest_rejects_stale_or_malformed_provenance(
         pip_check="ok",
         package_versions=_package_versions(),
         dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        installed_distributions_sha256=INSTALLED_DIGEST,
         release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     )
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -364,11 +376,11 @@ def test_dependency_freeze_digest_is_order_and_local_path_independent(tmp_path: 
         [
             "transformers==5.12.1\n"
             "vllm @ file:///private/first/vllm\n"
-            "-e file:///private/first/vllm-metal\n",
-            "-e file:///different/root/vllm-metal\n"
+            "vllm-metal @ file:///private/first/vllm-metal\n",
+            "vllm-metal @ file:///different/root/vllm-metal\n"
             "vllm @ file:///different/root/vllm\n"
             "transformers==5.12.1\n",
-            "-e file:///different/root/vllm-metal\n"
+            "vllm-metal @ file:///different/root/vllm-metal\n"
             "vllm @ file:///different/root/vllm\n"
             "transformers==5.12.0\n",
         ]
@@ -444,11 +456,12 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
             str(bootstrap_python),
             str(runtime_root / "worker-venv" / "bin" / "python"),
         }:
-            stdout = (
-                '{"python_version":"3.12.13","architecture":"arm64"}\n'
-                if values[0] == str(bootstrap_python)
-                else f"{_installed_facts_json()}\n"
-            )
+            if values[0] == str(bootstrap_python):
+                stdout = '{"python_version":"3.12.13","architecture":"arm64"}\n'
+            elif "files = distribution.files" in values[-1]:
+                stdout = f"{INSTALLED_DIGEST}\n"
+            else:
+                stdout = f"{_installed_facts_json()}\n"
         elif values[:3] == ("uv", "pip", "freeze"):
             stdout = "vllm==0.26.0\nvllm-metal==0.3.0\ntransformers==5.12.1\n"
         return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
@@ -481,6 +494,7 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert payload["release_age_override_cutoff"] == vllm_metal_worker.FRESH_RELEASE_CUTOFF
     assert payload["dependency_freeze_sha256"].startswith("sha256:")
+    assert payload["installed_distributions_sha256"] == INSTALLED_DIGEST
 
 
 def test_native_metal_artifacts_must_exist_before_runtime_is_attested(tmp_path: Path) -> None:
@@ -494,6 +508,26 @@ def test_native_metal_artifacts_must_exist_before_runtime_is_attested(tmp_path: 
     _write_native_metal_artifacts(metal_source)
 
     vllm_metal_worker._require_native_metal_artifacts(metal_source)
+
+
+def test_pinned_source_verification_rejects_tracked_modifications(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        if values[-2:] == ("rev-parse", "HEAD"):
+            revision = (
+                vllm_metal_worker.PINNED_RUNTIME.metal_revision
+                if values[2].endswith("vllm-metal")
+                else vllm_metal_worker.PINNED_RUNTIME.vllm_revision
+            )
+            return subprocess.CompletedProcess(values, 0, stdout=f"{revision}\n", stderr="")
+        dirty = " M vllm_metal/platform.py\n" if values[2].endswith("vllm-metal") else ""
+        return subprocess.CompletedProcess(values, 0, stdout=dirty, stderr="")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="tracked modifications"):
+        vllm_metal_worker._verify_pinned_sources(run_command, runtime_root)
 
 
 def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> None:
@@ -518,7 +552,11 @@ def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> 
                 else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
             )
         elif values[0] == str(worker_python):
-            stdout = f"{_installed_facts_json()}\n"
+            stdout = (
+                f"{INSTALLED_DIGEST}\n"
+                if "files = distribution.files" in values[-1]
+                else f"{_installed_facts_json()}\n"
+            )
         elif values[:3] == ("uv", "pip", "freeze"):
             stdout = "transformers==5.12.1\nvllm-metal==0.3.0\nvllm==0.26.0\n"
         else:
@@ -567,6 +605,8 @@ def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path
                 else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
             )
             return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+        if values[-3:] == ("status", "--porcelain=v1", "--untracked-files=no"):
+            return subprocess.CompletedProcess(values, 0, stdout="", stderr="")
         if values[0] == str(worker_python):
             return subprocess.CompletedProcess(
                 values,
@@ -613,6 +653,7 @@ def test_serve_attestation_rejects_dependency_drift(tmp_path: Path) -> None:
         pip_check="ok",
         package_versions=_package_versions(),
         dependency_freeze_sha256=freeze_digest(original_freeze),
+        installed_distributions_sha256=INSTALLED_DIGEST,
         release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     )
 
@@ -638,6 +679,82 @@ def test_serve_attestation_rejects_dependency_drift(tmp_path: Path) -> None:
             runtime_root=runtime_root,
             run_command=run_command,
         )
+
+
+def test_serve_attestation_rejects_installed_distribution_drift(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    worker_python = runtime_root / "worker-venv" / "bin" / "python"
+    worker_python.parent.mkdir(parents=True)
+    metal_source = runtime_root / "build" / "vllm-metal"
+    vllm_source = runtime_root / "build" / "vllm"
+    metal_source.mkdir(parents=True)
+    vllm_source.mkdir(parents=True)
+    _write_native_metal_artifacts(metal_source)
+    freeze = "vllm==0.26.0\nvllm-metal==0.3.0\ntransformers==5.12.1\n"
+
+    def digest_freeze() -> str:
+        def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+            del kwargs
+            return subprocess.CompletedProcess(argv, 0, stdout=freeze, stderr="")
+
+        return vllm_metal_worker._dependency_freeze_digest(run_command, worker_python)
+
+    vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=digest_freeze(),
+        installed_distributions_sha256=INSTALLED_DIGEST,
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+    )
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        if values[-2:] == ("rev-parse", "HEAD"):
+            revision = (
+                vllm_metal_worker.PINNED_RUNTIME.metal_revision
+                if values[2].endswith("vllm-metal")
+                else vllm_metal_worker.PINNED_RUNTIME.vllm_revision
+            )
+            stdout = f"{revision}\n"
+        elif values[-3:] == ("status", "--porcelain=v1", "--untracked-files=no"):
+            stdout = ""
+        elif values[:3] == ("uv", "pip", "freeze"):
+            stdout = freeze
+        elif values[0] == str(worker_python) and "files = distribution.files" in values[-1]:
+            stdout = f"sha256:{'d' * 64}\n"
+        elif values[0] == str(worker_python):
+            stdout = f"{_installed_facts_json()}\n"
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="installed worker bytes"):
+        vllm_metal_worker.verify_runtime_attestation(
+            runtime_root=runtime_root,
+            run_command=run_command,
+        )
+
+
+def test_subprocess_environment_drops_ambient_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "secret-github-token")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-aws-key")
+    monkeypatch.setenv("PYTHONPATH", "/private/untrusted-python")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    environment = vllm_metal_worker._sanitized_environment({"VLLM_API_KEY": TOKEN})
+
+    assert environment["PATH"] == "/usr/bin:/bin"
+    assert environment["PYTHONNOUSERSITE"] == "1"
+    assert environment["VLLM_API_KEY"] == TOKEN
+    assert "GH_TOKEN" not in environment
+    assert "AWS_SECRET_ACCESS_KEY" not in environment
+    assert "PYTHONPATH" not in environment
 
 
 def test_worker_log_redaction_removes_model_template_and_api_key(tmp_path: Path) -> None:

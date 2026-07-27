@@ -61,6 +61,16 @@ _ALIAS_METADATA: Final[dict[str, tuple[str, str]]] = {
 }
 _HF_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_hf", "gemma_4_hf"})
 _VLLM_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_vllm", "gemma_4_vllm"})
+_VLLM_MODEL_IDS: Final[dict[str, frozenset[str]]] = {
+    "gpt_oss_vllm": frozenset({DEFAULT_GPT_OSS_MODEL_ID}),
+    "gemma_4_vllm": frozenset(
+        {
+            DEFAULT_GEMMA4_MODEL_ID,
+            "mlx-community/gemma-4-E2B-it",
+            "mlx-community/gemma-4-26b-a4b-4bit",
+        }
+    ),
+}
 
 
 def _runtime_metadata(
@@ -283,6 +293,8 @@ class TargetEnvironmentFactory:
                 raise ValueError(
                     f"{agent_alias} requires the {expected_tool_parser} vLLM tool parser"
                 )
+            if self._vllm_provider.model_id not in _VLLM_MODEL_IDS[agent_alias]:
+                raise ValueError(f"{agent_alias} does not accept this vLLM model ID")
         self._agent_factory = agent_factory
         self._backend: Any | None = None
         self._load_lock = threading.Lock()
