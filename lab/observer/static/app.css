@@ -231,6 +231,19 @@ p {
   padding: 0.2rem 0;
 }
 
+.logout-button {
+  background: transparent;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.72rem;
+  padding: 0.38rem 0.6rem;
+}
+
+.logout-button:hover {
+  border-color: var(--cobalt);
+  color: var(--cobalt);
+}
+
 .mobile-only {
   display: none;
 }

@@ -38,6 +38,7 @@ const elements = {
   followLive: $("#follow-live"),
   loginError: $("#login-error"),
   loginPanel: $("#login-panel"),
+  logout: $("#logout"),
   newEvents: $("#new-events"),
   runEmpty: $("#run-empty"),
   runList: $("#run-list"),
@@ -184,14 +185,47 @@ async function request(path, options = {}) {
 function showConsole() {
   elements.loginPanel.hidden = true;
   elements.workspace.hidden = false;
+  elements.logout.hidden = false;
 }
 
 function showLogin(message = "") {
   elements.workspace.hidden = true;
   elements.loginPanel.hidden = false;
+  elements.logout.hidden = true;
   elements.loginError.textContent = message;
   setConnection("offline", "인증 필요");
   window.requestAnimationFrame(() => $("#console-token")?.focus());
+}
+
+function endSession(message = "") {
+  state.stream?.close();
+  state.stream = null;
+  state.activeRun = null;
+  state.activeSession = null;
+  state.selectedRecord = null;
+  replaceRecords([]);
+  state.cursor = 0;
+  closeDetail();
+  closeArchive();
+  showLogin(message);
+}
+
+function reportError(error, fallback) {
+  if (error instanceof RequestError && error.status === 401) {
+    endSession("세션이 만료되었습니다. 다시 로그인하세요.");
+    return;
+  }
+  showToast(error.message || fallback);
+}
+
+async function probeSession() {
+  try {
+    await request("/v1/runs");
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 401) {
+      endSession("세션이 만료되었습니다. 다시 로그인하세요.");
+    }
+  }
 }
 
 function familyForKind(kind) {
@@ -461,7 +495,7 @@ async function openRun(runId, { manual = true } = {}) {
     renderAll();
     scrollToBottom({ immediate: true });
   } catch (error) {
-    showToast(error.message || "실행 기록을 불러오지 못했습니다.");
+    reportError(error, "실행 기록을 불러오지 못했습니다.");
   }
 }
 
@@ -1092,7 +1126,12 @@ function openStream() {
   setConnection("connecting", "실시간 연결 중");
   state.stream = new EventSource(`/v1/stream?after=${state.cursor}`);
   state.stream.addEventListener("open", () => setConnection("online", "실시간 연결됨"));
-  state.stream.addEventListener("error", () => setConnection("error", "재연결 중"));
+  state.stream.addEventListener("error", () => {
+    setConnection("error", "재연결 중");
+    // EventSource hides the status code, so ask once whether the console
+    // session is still valid instead of reconnecting against a 401 forever.
+    probeSession();
+  });
   state.stream.addEventListener("telemetry", (message) => {
     try {
       acceptStreamRecord(JSON.parse(message.data));
@@ -1105,16 +1144,26 @@ function openStream() {
 async function bootstrap() {
   setConnection("connecting", "세션 확인 중");
   try {
-    showConsole();
-    await loadRuns();
-    openStream();
+    // Confirm the stored console session before revealing the workspace, so an
+    // expired cookie never flashes an empty console.
+    await request("/v1/runs");
   } catch (error) {
-    if (error instanceof RequestError && error.status === 401) {
-      showLogin();
-      return;
-    }
-    showLogin("Observer 기록을 불러오지 못했습니다.");
+    showLogin(
+      error instanceof RequestError && error.status === 401
+        ? ""
+        : "Observer 기록을 불러오지 못했습니다.",
+    );
+    return;
   }
+  showConsole();
+  setConnection("connecting", "기록 불러오는 중");
+  try {
+    await loadRuns();
+  } catch (error) {
+    reportError(error, "실행 기록을 불러오지 못했습니다.");
+    return;
+  }
+  openStream();
 }
 
 $("#login-form").addEventListener("submit", async (event) => {
@@ -1144,8 +1193,20 @@ $("#refresh-runs").addEventListener("click", async () => {
     await loadRuns({ selectDefault: false });
     showToast("실행 기록을 새로고침했습니다.");
   } catch (error) {
-    showToast(error.message || "새로고침하지 못했습니다.");
+    reportError(error, "새로고침하지 못했습니다.");
   }
+});
+
+elements.logout.addEventListener("click", async () => {
+  try {
+    await request("/v1/auth/session", { method: "DELETE" });
+  } catch (error) {
+    if (!(error instanceof RequestError && error.status === 401)) {
+      showToast(error.message || "로그아웃하지 못했습니다.");
+      return;
+    }
+  }
+  endSession("로그아웃했습니다.");
 });
 
 elements.runSearch.addEventListener("input", renderRunList);
@@ -1195,7 +1256,7 @@ $("#delete-run").addEventListener("click", async () => {
     renderAll();
     showToast(`${label}을 삭제했습니다.`);
   } catch (error) {
-    showToast(error.message || "Run을 삭제하지 못했습니다.");
+    reportError(error, "Run을 삭제하지 못했습니다.");
   }
 });
 

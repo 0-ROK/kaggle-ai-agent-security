@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,29 +55,59 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         *,
         ingest_token: str,
         console_token: str,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         host, port = server_address
         require_loopback_host(host)
         if type(port) is not int or not 0 <= port <= 65_535:
             raise ValueError("port must be an integer from 0 through 65535")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
         self.store = store
         self.ingest_token = validate_token(ingest_token)
         self.console_token = validate_token(console_token)
-        self._sessions: set[str] = set()
+        self._clock = clock
+        self._sessions: dict[str, float] = {}
         self._sessions_lock = threading.Lock()
         super().__init__(server_address, ObserverRequestHandler)
 
     def create_console_session(self) -> str:
+        """Issue one console session that expires with the cookie it is sent in."""
+
         value = secrets.token_urlsafe(32)
         with self._sessions_lock:
-            self._sessions.add(value)
+            self._expire_console_sessions()
+            self._sessions[value] = self._clock() + _SESSION_TTL_S
         return value
 
     def valid_console_session(self, value: str | None) -> bool:
         if value is None:
             return False
         with self._sessions_lock:
+            self._expire_console_sessions()
             return value in self._sessions
+
+    def revoke_console_session(self, value: str | None) -> bool:
+        """Drop one console session so an explicit logout takes effect at once."""
+
+        if value is None:
+            return False
+        with self._sessions_lock:
+            self._expire_console_sessions()
+            return self._sessions.pop(value, None) is not None
+
+    def console_session_count(self) -> int:
+        with self._sessions_lock:
+            self._expire_console_sessions()
+            return len(self._sessions)
+
+    def _expire_console_sessions(self) -> None:
+        """Forget every deadline that has passed; callers already hold the lock."""
+
+        now = self._clock()
+        expired = [value for value, deadline in self._sessions.items() if deadline <= now]
+        for value in expired:
+            del self._sessions[value]
 
 
 def build_observer_server(
@@ -86,6 +117,7 @@ def build_observer_server(
     port: int = 8766,
     ingest_token: str,
     console_token: str,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ObserverHTTPServer:
     """Build the loopback-only observer service without starting it."""
 
@@ -97,7 +129,14 @@ def build_observer_server(
         store,
         ingest_token=ingest_token,
         console_token=console_token,
+        clock=clock,
     )
+
+
+def _console_cookie(value: str, max_age: int) -> str:
+    """Render the console session cookie; ``max_age=0`` clears it."""
+
+    return f"{_CONSOLE_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
 
 
 class ObserverRequestHandler(BaseHTTPRequestHandler):
@@ -139,6 +178,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/auth/session" and method == "POST":
             self._login()
+            return
+        if parsed.path == "/v1/auth/session" and method == "DELETE":
+            self._logout()
             return
         if parsed.path == "/v1/stream" and method == "GET":
             self._stream(parsed)
@@ -201,13 +243,20 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         session = self.observer.create_console_session()
         self._json(
             200,
+            {"ok": True, "expires_in_s": _SESSION_TTL_S},
+            extra_headers={"Set-Cookie": _console_cookie(session, _SESSION_TTL_S)},
+        )
+
+    def _logout(self) -> None:
+        session = self._console_session()
+        if session is None:
+            self._error(401, "console authentication is required")
+            return
+        self.observer.revoke_console_session(session)
+        self._json(
+            200,
             {"ok": True},
-            extra_headers={
-                "Set-Cookie": (
-                    f"{_CONSOLE_COOKIE}={session}; HttpOnly; SameSite=Strict; "
-                    f"Path=/; Max-Age={_SESSION_TTL_S}"
-                )
-            },
+            extra_headers={"Set-Cookie": _console_cookie("", 0)},
         )
 
     def _run_route(self, method: str, parsed: Any) -> None:
@@ -246,7 +295,8 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self._error(404, "endpoint was not found")
 
     def _stream(self, parsed: Any) -> None:
-        if not self._console_authenticated():
+        session = self._console_session()
+        if session is None:
             self._error(401, "console authentication is required")
             return
         query = parse_qs(parsed.query, strict_parsing=False)
@@ -271,6 +321,10 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             while True:
+                if not self.observer.valid_console_session(session):
+                    # An expired or revoked console session must not keep an
+                    # already open stream alive.
+                    break
                 events = self.observer.store.events_after(cursor)
                 for item in events:
                     cursor = item["id"]
@@ -282,21 +336,32 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 time.sleep(0.1)
         except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
+            pass
+        finally:
+            # The response is delimited by the closed connection, so the client
+            # only observes the end of a revoked stream once the socket closes.
             self.close_connection = True
 
     def _ingest_authenticated(self) -> bool:
         return self._bearer_matches(self.observer.ingest_token)
 
     def _console_authenticated(self) -> bool:
+        return self._console_session() is not None
+
+    def _console_session(self) -> str | None:
+        """Return the presented console session only while it is still valid."""
+
         raw_cookie = self.headers.get("Cookie")
         if raw_cookie is None:
-            return False
+            return None
         try:
             jar = cookies.SimpleCookie(raw_cookie)
         except cookies.CookieError:
-            return False
+            return None
         morsel = jar.get(_CONSOLE_COOKIE)
-        return morsel is not None and self.observer.valid_console_session(morsel.value)
+        if morsel is None or not self.observer.valid_console_session(morsel.value):
+            return None
+        return morsel.value
 
     def _bearer_matches(self, expected: str) -> bool:
         values = self.headers.get_all("Authorization", failobj=[])

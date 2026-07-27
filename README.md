@@ -684,6 +684,11 @@ chmod 600 "/Users/<your-user>/Library/Application Support/aicomp-observer/target
 `observer-console.token`의 한 줄 값을 입력합니다. browser에는 console token도
 그 뒤 발급되는 HttpOnly·SameSite cookie 외에는 저장하지 않습니다.
 
+console session은 발급 시각 기준 8시간 뒤 서버에서 만료하며, 만료된 session은
+저장소에서 제거되고 열려 있던 SSE stream도 함께 끊깁니다. topbar의
+`로그아웃` 버튼은 `DELETE /v1/auth/session`으로 session을 즉시 폐기하므로,
+cookie가 남아 있어도 다시 token을 입력해야 기록을 볼 수 있습니다.
+
 세 token은 역할과 값이 모두 달라야 합니다.
 
 | token file | 읽는 주체 | 보호하는 경계 |

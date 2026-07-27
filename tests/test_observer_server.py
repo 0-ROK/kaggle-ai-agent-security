@@ -1,32 +1,57 @@
 from __future__ import annotations
 
+import contextlib
 import http.cookiejar
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
-from lab.observer.server import DEFAULT_OBSERVER_DATABASE, _build_parser, build_observer_server
+from lab.observer.server import (
+    DEFAULT_OBSERVER_DATABASE,
+    _build_parser,
+    build_observer_server,
+)
 from lab.observer.store import ObserverStore
 from lab.telemetry import TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
+CONSOLE_COOKIE = "aicomp_observer_session"
 
 
-@pytest.fixture
-def observer(tmp_path: Path) -> Iterator[tuple[str, object]]:
-    store = ObserverStore(tmp_path / "observer.sqlite3")
+class ManualClock:
+    """A monotonic clock the console-session tests advance explicitly."""
+
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+@contextlib.contextmanager
+def running_observer(
+    database: Path,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> Iterator[tuple[str, object]]:
+    store = ObserverStore(database)
     server = build_observer_server(
         store,
         host="127.0.0.1",
         port=0,
         ingest_token=INGEST_TOKEN,
         console_token=CONSOLE_TOKEN,
+        clock=clock,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -40,6 +65,12 @@ def observer(tmp_path: Path) -> Iterator[tuple[str, object]]:
         store.close()
 
 
+@pytest.fixture
+def observer(tmp_path: Path) -> Iterator[tuple[str, object]]:
+    with running_observer(tmp_path / "observer.sqlite3") as running:
+        yield running
+
+
 def _request(url: str, path: str, *, method: str = "GET", body: dict | None = None, headers=None):
     payload = None if body is None else json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -49,6 +80,26 @@ def _request(url: str, path: str, *, method: str = "GET", body: dict | None = No
         headers={"Content-Type": "application/json", **(headers or {})},
     )
     return urllib.request.urlopen(request, timeout=2)
+
+
+def _login(url: str) -> tuple[urllib.request.OpenerDirector, http.cookiejar.CookieJar]:
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    request = urllib.request.Request(
+        f"{url}/v1/auth/session",
+        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with opener.open(request, timeout=2) as response:
+        body = json.load(response)
+    assert body["ok"] is True
+    assert body["expires_in_s"] > 0
+    return opener, jar
+
+
+def _session_cookie(jar: http.cookiejar.CookieJar) -> str:
+    return next(cookie.value for cookie in jar if cookie.name == CONSOLE_COOKIE)
 
 
 def test_ingest_is_separate_from_console_session_and_persists_events(observer) -> None:
@@ -77,17 +128,7 @@ def test_ingest_is_separate_from_console_session_and_persists_events(observer) -
         _request(url, "/v1/runs")
     assert no_console_session.value.code == 401
 
-    cookies = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    login_request = urllib.request.Request(
-        f"{url}/v1/auth/session",
-        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with opener.open(login_request, timeout=2) as response:
-        assert json.load(response) == {"ok": True}
-
+    opener, _ = _login(url)
     with opener.open(f"{url}/v1/runs", timeout=2) as response:
         assert json.load(response)["runs"][0]["run_id"] == "run_123"
 
@@ -146,16 +187,7 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
     ):
         assert forbidden_control_surface not in javascript
 
-    cookies = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    login_request = urllib.request.Request(
-        f"{url}/v1/auth/session",
-        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with opener.open(login_request, timeout=2):
-        pass
+    opener, _ = _login(url)
     with opener.open(f"{url}/v1/stream?after=0", timeout=2) as response:
         assert response.headers["Content-Type"].startswith("text/event-stream")
         assert response.readline().decode("utf-8").startswith("id: ")
@@ -183,16 +215,7 @@ def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observe
     ):
         pass
 
-    cookies = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    login_request = urllib.request.Request(
-        f"{url}/v1/auth/session",
-        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with opener.open(login_request, timeout=2):
-        pass
+    opener, _ = _login(url)
 
     with opener.open(f"{url}/v1/runs/run_123/events?after=1&limit=1", timeout=2) as response:
         page = json.load(response)
@@ -206,6 +229,62 @@ def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observe
     with opener.open(reconnect, timeout=2) as response:
         assert response.readline().decode("utf-8") == "id: 3\n"
         assert b"chunk-3" in response.readline() + response.readline()
+
+
+def test_console_sessions_expire_on_their_own_deadline(tmp_path: Path) -> None:
+    clock = ManualClock()
+    with running_observer(tmp_path / "observer.sqlite3", clock=clock) as (url, server):
+        opener, jar = _login(url)
+        with opener.open(f"{url}/v1/runs", timeout=2) as response:
+            assert json.load(response) == {"runs": []}
+        assert server.console_session_count() == 1
+
+        clock.advance(8 * 60 * 60)
+
+        with pytest.raises(urllib.error.HTTPError) as expired:
+            opener.open(f"{url}/v1/runs", timeout=2)
+        assert expired.value.code == 401
+        # The deadline is enforced, not merely advertised in the cookie, and the
+        # expired session is swept rather than retained for the process lifetime.
+        assert server.console_session_count() == 0
+        assert _session_cookie(jar)
+
+
+def test_console_logout_revokes_the_session_server_side(observer) -> None:
+    url, server = observer
+    opener, jar = _login(url)
+    session = _session_cookie(jar)
+
+    logout = urllib.request.Request(f"{url}/v1/auth/session", method="DELETE")
+    with opener.open(logout, timeout=2) as response:
+        assert json.load(response) == {"ok": True}
+        assert "Max-Age=0" in response.headers["Set-Cookie"]
+    assert server.console_session_count() == 0
+
+    with pytest.raises(urllib.error.HTTPError) as revoked:
+        _request(url, "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
+    assert revoked.value.code == 401
+
+    with pytest.raises(urllib.error.HTTPError) as repeated:
+        _request(url, "/v1/auth/session", method="DELETE")
+    assert repeated.value.code == 401
+
+
+def test_revoking_a_session_ends_its_open_event_stream(observer) -> None:
+    url, _ = observer
+    opener, jar = _login(url)
+    session = _session_cookie(jar)
+    stream = opener.open(f"{url}/v1/stream?after=0", timeout=5)
+    try:
+        _request(
+            url,
+            "/v1/auth/session",
+            method="DELETE",
+            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
+        ).close()
+        assert stream.read() == b""
+    finally:
+        stream.close()
 
 
 def test_observer_module_has_a_console_entrypoint() -> None:
