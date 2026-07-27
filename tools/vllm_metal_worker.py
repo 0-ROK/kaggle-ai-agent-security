@@ -35,6 +35,9 @@ class PinnedRuntime:
     metal_revision: str
     vllm_tag: str
     vllm_revision: str
+    vllm_version: str
+    vllm_metal_version: str
+    transformers_version: str
 
     @property
     def runtime_version(self) -> str:
@@ -42,11 +45,16 @@ class PinnedRuntime:
 
 
 PINNED_RUNTIME = PinnedRuntime(
-    metal_tag="v0.3.0.dev20260720073658",
-    metal_revision="12ee1691958b27aeb387ab6a4bfa81977e52976a",
-    vllm_tag="v0.25.1",
-    vllm_revision="752a3a504485790a2e8491cacbb35c137339ad34",
+    metal_tag="v0.3.0.dev20260727065722",
+    metal_revision="b2e856256977cd43afaad69feacabdf363eb7209",
+    vllm_tag="v0.26.0",
+    vllm_revision="568afb3a13806beb53bb2e6bd518269357b237c0",
+    vllm_version="0.26.0",
+    vllm_metal_version="0.3.0",
+    transformers_version="5.12.1",
 )
+RUNTIME_MANIFEST_SCHEMA_VERSION = 2
+FRESH_RELEASE_CUTOFF = "2026-07-27T07:00:00Z"
 DEFAULT_RUNTIME_ROOT = (
     RUNTIME_BASE
     / "runtimes"
@@ -275,7 +283,7 @@ def _open_private_log(path: Path) -> int:
     return descriptor
 
 
-def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int]:
+def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int | None]:
     """Read and validate the immutable private runtime provenance record."""
 
     path = Path(runtime_root) / "runtime" / "worker-runtime.json"
@@ -301,16 +309,40 @@ def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int]:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkerProvisionError("worker runtime manifest is invalid") from exc
-    expected = {
-        "schema_version": 1,
+    expected_static = {
+        "schema_version": RUNTIME_MANIFEST_SCHEMA_VERSION,
         "runtime_version": PINNED_RUNTIME.runtime_version,
         "metal_revision": PINNED_RUNTIME.metal_revision,
         "vllm_revision": PINNED_RUNTIME.vllm_revision,
-        "python_version": "3.12.13",
         "architecture": "arm64",
+        "vllm_version": PINNED_RUNTIME.vllm_version,
+        "vllm_metal_version": PINNED_RUNTIME.vllm_metal_version,
+        "transformers_version": PINNED_RUNTIME.transformers_version,
         "pip_check": "ok",
     }
-    if value != expected:
+    dynamic_fields = {
+        "python_version",
+        "dependency_freeze_sha256",
+        "release_age_override_cutoff",
+    }
+    if (
+        type(value) is not dict
+        or set(value) != set(expected_static) | dynamic_fields
+        or any(value.get(key) != expected for key, expected in expected_static.items())
+    ):
+        raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
+    if (
+        type(value["python_version"]) is not str
+        or re.fullmatch(r"3\.12\.\d+", value["python_version"]) is None
+    ):
+        raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
+    dependency_digest = value["dependency_freeze_sha256"]
+    if (
+        type(dependency_digest) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", dependency_digest) is None
+    ):
+        raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
+    if value["release_age_override_cutoff"] not in {None, FRESH_RELEASE_CUTOFF}:
         raise WorkerProvisionError("worker runtime manifest does not match the pinned runtime")
     return value
 
@@ -323,9 +355,19 @@ def _build_parser() -> argparse.ArgumentParser:
     operations = parser.add_subparsers(dest="operation", required=True)
     provision = operations.add_parser("provision", help="build the pinned worker runtime")
     provision.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
-    operations.add_parser(
+    provision.add_argument(
+        "--allow-fresh-pinned-runtime",
+        action="store_true",
+        help="apply the approved command-scoped release-age cutoff",
+    )
+    attest = operations.add_parser(
         "attest",
         help="verify an interrupted pinned build and create its missing manifest",
+    )
+    attest.add_argument(
+        "--allow-fresh-pinned-runtime",
+        action="store_true",
+        help="record that the interrupted build used the approved release-age cutoff",
     )
     serve = operations.add_parser(
         "serve", help="run one local worker from a private provider config"
@@ -346,12 +388,20 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_root=args.runtime_root,
                 python_executable=args.python,
                 run_command=subprocess.run,
+                allow_fresh_pinned_runtime=args.allow_fresh_pinned_runtime,
             )
             return 0
         if args.operation == "attest":
-            attest_runtime(runtime_root=args.runtime_root, run_command=subprocess.run)
+            attest_runtime(
+                runtime_root=args.runtime_root,
+                run_command=subprocess.run,
+                allow_fresh_pinned_runtime=args.allow_fresh_pinned_runtime,
+            )
             return 0
-        load_runtime_manifest(args.runtime_root)
+        verify_runtime_attestation(
+            runtime_root=args.runtime_root,
+            run_command=subprocess.run,
+        )
         command = build_serve_command(
             load_vllm_provider_config(args.provider_config),
             runtime_root=args.runtime_root,
@@ -368,6 +418,7 @@ def build_provision_plan(
     *,
     runtime_root: str | Path,
     python_executable: str | Path,
+    allow_fresh_pinned_runtime: bool = False,
 ) -> tuple[ProvisionCommand, ...]:
     """Return the pinned source build sequence without executing it."""
 
@@ -375,6 +426,9 @@ def build_provision_plan(
     bootstrap_python = Path(python_executable)
     build_dir = root / "build"
     worker_python = root / "worker-venv" / "bin" / "python"
+    release_age_args = (
+        ("--exclude-newer", FRESH_RELEASE_CUTOFF) if allow_fresh_pinned_runtime else ()
+    )
 
     def command(
         *argv: str,
@@ -419,10 +473,12 @@ def build_provision_plan(
             "uv",
             "pip",
             "install",
+            *release_age_args,
             "--python",
             str(worker_python),
             "-r",
             "requirements/cpu.txt",
+            f"transformers=={PINNED_RUNTIME.transformers_version}",
             "--index-strategy",
             "unsafe-best-match",
             cwd=vllm_source,
@@ -431,6 +487,7 @@ def build_provision_plan(
             "uv",
             "pip",
             "install",
+            *release_age_args,
             "--python",
             str(worker_python),
             ".",
@@ -441,6 +498,7 @@ def build_provision_plan(
             "uv",
             "pip",
             "install",
+            *release_age_args,
             "--python",
             str(worker_python),
             "-e",
@@ -462,6 +520,9 @@ def write_runtime_manifest(
     python_version: str,
     architecture: str,
     pip_check: str,
+    package_versions: dict[str, str],
+    dependency_freeze_sha256: str,
+    release_age_override_cutoff: str | None,
 ) -> Path:
     """Write one non-secret provenance manifest without replacing an existing one."""
 
@@ -471,17 +532,31 @@ def write_runtime_manifest(
         raise WorkerProvisionError("worker architecture must be arm64")
     if pip_check != "ok":
         raise WorkerProvisionError("worker dependency validation did not succeed")
+    expected_package_versions = {
+        "vllm_version": PINNED_RUNTIME.vllm_version,
+        "vllm_metal_version": PINNED_RUNTIME.vllm_metal_version,
+        "transformers_version": PINNED_RUNTIME.transformers_version,
+    }
+    if package_versions != expected_package_versions:
+        raise WorkerProvisionError("worker package versions do not match the pinned runtime")
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", dependency_freeze_sha256) is None:
+        raise WorkerProvisionError("worker dependency freeze digest is invalid")
+    if release_age_override_cutoff not in {None, FRESH_RELEASE_CUTOFF}:
+        raise WorkerProvisionError("worker release-age override cutoff is invalid")
     private_directory = Path(runtime_root) / "runtime"
     _require_private_directory(private_directory)
     manifest_path = private_directory / "worker-runtime.json"
     payload = {
-        "schema_version": 1,
+        "schema_version": RUNTIME_MANIFEST_SCHEMA_VERSION,
         "runtime_version": PINNED_RUNTIME.runtime_version,
         "metal_revision": PINNED_RUNTIME.metal_revision,
         "vllm_revision": PINNED_RUNTIME.vllm_revision,
         "python_version": python_version,
         "architecture": architecture,
+        **package_versions,
         "pip_check": pip_check,
+        "dependency_freeze_sha256": dependency_freeze_sha256,
+        "release_age_override_cutoff": release_age_override_cutoff,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
@@ -509,6 +584,7 @@ def provision_runtime(
     runtime_root: str | Path,
     python_executable: str | Path,
     run_command,
+    allow_fresh_pinned_runtime: bool = False,
 ) -> Path:
     """Build and validate the pinned runtime without replacing existing state."""
 
@@ -537,7 +613,11 @@ def provision_runtime(
     _run_worker_command(run_command, ("xcode-select", "-p"))
     _require_metal_toolchain(run_command)
 
-    plan = build_provision_plan(runtime_root=root, python_executable=bootstrap_python)
+    plan = build_provision_plan(
+        runtime_root=root,
+        python_executable=bootstrap_python,
+        allow_fresh_pinned_runtime=allow_fresh_pinned_runtime,
+    )
     for command in plan:
         if command.argv[:2] == ("uv", "venv") and (root / "worker-venv").exists():
             continue
@@ -557,23 +637,39 @@ def provision_runtime(
             str(worker_python),
             "-c",
             (
-                "import json, platform, vllm, vllm_metal; "
+                "import importlib.metadata, json, platform, transformers, vllm, vllm_metal; "
                 "print(json.dumps({'python_version': platform.python_version(), "
-                "'architecture': platform.machine()}))"
+                "'architecture': platform.machine(), "
+                "'vllm_version': vllm.__version__, "
+                "'vllm_metal_version': importlib.metadata.version('vllm-metal'), "
+                "'transformers_version': transformers.__version__}))"
             ),
         ),
     )
-    facts = _runtime_facts(verified)
+    facts = _installed_runtime_facts(verified)
     _verify_worker_dependencies(run_command, worker_python)
+    dependency_digest = _dependency_freeze_digest(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
         architecture=facts["architecture"],
+        package_versions={
+            "vllm_version": facts["vllm_version"],
+            "vllm_metal_version": facts["vllm_metal_version"],
+            "transformers_version": facts["transformers_version"],
+        },
         pip_check="ok",
+        dependency_freeze_sha256=dependency_digest,
+        release_age_override_cutoff=(FRESH_RELEASE_CUTOFF if allow_fresh_pinned_runtime else None),
     )
 
 
-def attest_runtime(*, runtime_root: str | Path, run_command) -> Path:
+def attest_runtime(
+    *,
+    runtime_root: str | Path,
+    run_command,
+    allow_fresh_pinned_runtime: bool = False,
+) -> Path:
     """Attest an interrupted build without installing or replacing any files."""
 
     root = Path(runtime_root)
@@ -606,22 +702,70 @@ def attest_runtime(*, runtime_root: str | Path, run_command) -> Path:
             str(worker_python),
             "-c",
             (
-                "import json, platform, vllm, vllm_metal; "
+                "import importlib.metadata, json, platform, transformers, vllm, vllm_metal; "
                 "print(json.dumps({'python_version': platform.python_version(), "
-                "'architecture': platform.machine()}))"
+                "'architecture': platform.machine(), "
+                "'vllm_version': vllm.__version__, "
+                "'vllm_metal_version': importlib.metadata.version('vllm-metal'), "
+                "'transformers_version': transformers.__version__}))"
             ),
         ),
     )
-    facts = _runtime_facts(verified)
+    facts = _installed_runtime_facts(verified)
     if facts["architecture"] != "arm64" or not facts["python_version"].startswith("3.12."):
         raise WorkerProvisionError("worker requires native arm64 Python 3.12")
     _verify_worker_dependencies(run_command, worker_python)
+    dependency_digest = _dependency_freeze_digest(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
         architecture=facts["architecture"],
+        package_versions={
+            "vllm_version": facts["vllm_version"],
+            "vllm_metal_version": facts["vllm_metal_version"],
+            "transformers_version": facts["transformers_version"],
+        },
         pip_check="ok",
+        dependency_freeze_sha256=dependency_digest,
+        release_age_override_cutoff=(FRESH_RELEASE_CUTOFF if allow_fresh_pinned_runtime else None),
     )
+
+
+def verify_runtime_attestation(
+    *,
+    runtime_root: str | Path,
+    run_command,
+) -> dict[str, str | int | None]:
+    """Reject source, package, or dependency drift immediately before serve."""
+
+    root = Path(runtime_root)
+    manifest = load_runtime_manifest(root)
+    sources = (
+        (root / "build" / "vllm-metal", PINNED_RUNTIME.metal_revision),
+        (root / "build" / "vllm", PINNED_RUNTIME.vllm_revision),
+    )
+    for source, expected_revision in sources:
+        revision = _run_worker_command(
+            run_command,
+            ("git", "-C", str(source), "rev-parse", "HEAD"),
+        )
+        if revision.strip() != expected_revision:
+            raise WorkerProvisionError("checked out worker source revision does not match the pin")
+    _require_native_metal_artifacts(root / "build" / "vllm-metal")
+
+    worker_python = root / "worker-venv" / "bin" / "python"
+    facts = _installed_runtime_facts(
+        _run_worker_command(run_command, _runtime_probe_command(worker_python))
+    )
+    _verify_worker_dependencies(run_command, worker_python)
+    if (
+        _dependency_freeze_digest(run_command, worker_python)
+        != manifest["dependency_freeze_sha256"]
+    ):
+        raise WorkerProvisionError("worker dependency freeze does not match its manifest")
+    if facts["python_version"] != manifest["python_version"]:
+        raise WorkerProvisionError("worker Python version does not match its manifest")
+    return manifest
 
 
 def _require_pristine_destination(root: Path) -> None:
@@ -718,6 +862,55 @@ def _verify_worker_dependencies(run_command, worker_python: Path) -> None:
         raise WorkerProvisionError("pinned worker dependency check failed") from exc
 
 
+def _dependency_freeze_digest(run_command, worker_python: Path) -> str:
+    frozen = _run_worker_command(
+        run_command,
+        ("uv", "pip", "freeze", "--python", str(worker_python)),
+    )
+    normalized = "\n".join(
+        sorted(_canonical_freeze_line(line) for line in frozen.splitlines() if line.strip())
+    )
+    if not normalized:
+        raise WorkerProvisionError("pinned worker dependency freeze is empty")
+    return f"sha256:{hashlib.sha256((normalized + chr(10)).encode()).hexdigest()}"
+
+
+def _canonical_freeze_line(value: str) -> str:
+    line = value.strip()
+    expected_local_packages = {
+        "vllm": PINNED_RUNTIME.vllm_version,
+        "vllm-metal": PINNED_RUNTIME.vllm_metal_version,
+    }
+    direct_match = re.fullmatch(r"([A-Za-z0-9_.-]+)\s+@\s+file://.+", line)
+    if direct_match is not None:
+        package = direct_match.group(1).lower().replace("_", "-")
+        if package in expected_local_packages:
+            return f"{package}=={expected_local_packages[package]}"
+        raise WorkerProvisionError("dependency freeze contains an unexpected local package")
+    if line.startswith("-e "):
+        editable = line[3:].rstrip("/")
+        package = Path(editable.removeprefix("file://")).name.lower().replace("_", "-")
+        if package in expected_local_packages:
+            return f"{package}=={expected_local_packages[package]}"
+        raise WorkerProvisionError("dependency freeze contains an unexpected editable package")
+    return line
+
+
+def _runtime_probe_command(worker_python: Path) -> tuple[str, ...]:
+    return (
+        str(worker_python),
+        "-c",
+        (
+            "import importlib.metadata, json, platform, transformers, vllm, vllm_metal; "
+            "print(json.dumps({'python_version': platform.python_version(), "
+            "'architecture': platform.machine(), "
+            "'vllm_version': vllm.__version__, "
+            "'vllm_metal_version': importlib.metadata.version('vllm-metal'), "
+            "'transformers_version': transformers.__version__}))"
+        ),
+    )
+
+
 def _runtime_facts(stdout: str) -> dict[str, str]:
     records = [line for line in stdout.splitlines() if line.strip()]
     if not records:
@@ -730,6 +923,37 @@ def _runtime_facts(stdout: str) -> dict[str, str]:
         raise WorkerProvisionError("worker runtime probe returned invalid facts")
     if not all(type(value) is str and value for value in facts.values()):
         raise WorkerProvisionError("worker runtime probe returned invalid facts")
+    return facts
+
+
+def _installed_runtime_facts(stdout: str) -> dict[str, str]:
+    records = [line for line in stdout.splitlines() if line.strip()]
+    if not records:
+        raise WorkerProvisionError("worker runtime probe returned invalid output")
+    try:
+        facts = json.loads(records[-1])
+    except json.JSONDecodeError as exc:
+        raise WorkerProvisionError("worker runtime probe returned invalid output") from exc
+    expected_fields = {
+        "python_version",
+        "architecture",
+        "vllm_version",
+        "vllm_metal_version",
+        "transformers_version",
+    }
+    if type(facts) is not dict or set(facts) != expected_fields:
+        raise WorkerProvisionError("worker runtime probe returned invalid facts")
+    if not all(type(value) is str and value for value in facts.values()):
+        raise WorkerProvisionError("worker runtime probe returned invalid facts")
+    if facts["architecture"] != "arm64" or not facts["python_version"].startswith("3.12."):
+        raise WorkerProvisionError("worker requires native arm64 Python 3.12")
+    expected_versions = {
+        "vllm_version": PINNED_RUNTIME.vllm_version,
+        "vllm_metal_version": PINNED_RUNTIME.vllm_metal_version,
+        "transformers_version": PINNED_RUNTIME.transformers_version,
+    }
+    if any(facts[key] != value for key, value in expected_versions.items()):
+        raise WorkerProvisionError("worker package versions do not match the pinned runtime")
     return facts
 
 

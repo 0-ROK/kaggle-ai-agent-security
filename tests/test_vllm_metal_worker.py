@@ -18,6 +18,26 @@ from tools import vllm_metal_worker
 TOKEN = "Abcdefghijklmnopqrstuvwxyz0123456789-_Token"
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
+DEPENDENCY_DIGEST = "sha256:" + "b" * 64
+
+
+def _package_versions() -> dict[str, str]:
+    return {
+        "vllm_version": vllm_metal_worker.PINNED_RUNTIME.vllm_version,
+        "vllm_metal_version": vllm_metal_worker.PINNED_RUNTIME.vllm_metal_version,
+        "transformers_version": vllm_metal_worker.PINNED_RUNTIME.transformers_version,
+    }
+
+
+def _installed_facts_json() -> str:
+    return json.dumps(
+        {
+            "python_version": "3.12.13",
+            "architecture": "arm64",
+            **_package_versions(),
+        },
+        separators=(",", ":"),
+    )
 
 
 def _provider(
@@ -64,13 +84,16 @@ def _write_native_metal_artifacts(metal_source: Path) -> None:
 def test_pinned_source_lock_has_immutable_revisions_and_a_truthful_runtime_label() -> None:
     runtime = vllm_metal_worker.PINNED_RUNTIME
 
-    assert runtime.metal_tag == "v0.3.0.dev20260720073658"
-    assert runtime.metal_revision == "12ee1691958b27aeb387ab6a4bfa81977e52976a"
-    assert runtime.vllm_tag == "v0.25.1"
-    assert runtime.vllm_revision == "752a3a504485790a2e8491cacbb35c137339ad34"
-    assert runtime.runtime_version == ("vllm-metal-source-12ee1691958b+vllm-source-752a3a504485")
+    assert runtime.metal_tag == "v0.3.0.dev20260727065722"
+    assert runtime.metal_revision == "b2e856256977cd43afaad69feacabdf363eb7209"
+    assert runtime.vllm_tag == "v0.26.0"
+    assert runtime.vllm_revision == "568afb3a13806beb53bb2e6bd518269357b237c0"
+    assert runtime.vllm_version == "0.26.0"
+    assert runtime.vllm_metal_version == "0.3.0"
+    assert runtime.transformers_version == "5.12.1"
+    assert runtime.runtime_version == ("vllm-metal-source-b2e856256977+vllm-source-568afb3a1380")
     assert vllm_metal_worker.DEFAULT_RUNTIME_ROOT.name == (
-        "vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1"
+        "vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0"
     )
 
 
@@ -174,6 +197,7 @@ def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
         in rendered
     )
     assert "uv pip install --python <worker-python> -r requirements/cpu.txt" in rendered
+    assert "transformers==5.12.1" in rendered
     assert "uv pip install --python <worker-python> ." in rendered
     metal_install = next(
         command for command in plan if command.cwd == tmp_path / "runtime" / "build" / "vllm-metal"
@@ -187,6 +211,31 @@ def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
     assert "--exclude-newer" not in rendered
 
 
+def test_fresh_runtime_override_is_scoped_to_the_three_install_commands(
+    tmp_path: Path,
+) -> None:
+    plan = vllm_metal_worker.build_provision_plan(
+        runtime_root=tmp_path / "runtime",
+        python_executable=Path("/opt/homebrew/bin/python3.12"),
+        allow_fresh_pinned_runtime=True,
+    )
+
+    install_commands = [command for command in plan if command.argv[:3] == ("uv", "pip", "install")]
+
+    assert len(install_commands) == 3
+    assert all(
+        (
+            "--exclude-newer",
+            vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+        )
+        == command.argv[3:5]
+        for command in install_commands
+    )
+    assert all(
+        "--exclude-newer" not in command.argv for command in plan if command not in install_commands
+    )
+
+
 def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
 
@@ -195,6 +244,9 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
         python_version="3.12.13",
         architecture="arm64",
         pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     )
 
     assert manifest_path == runtime_root / "runtime" / "worker-runtime.json"
@@ -202,13 +254,16 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
     assert stat.S_IMODE(os.stat(manifest_path).st_mode) == 0o600
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert payload == {
-        "schema_version": 1,
+        "schema_version": vllm_metal_worker.RUNTIME_MANIFEST_SCHEMA_VERSION,
         "runtime_version": vllm_metal_worker.PINNED_RUNTIME.runtime_version,
         "metal_revision": vllm_metal_worker.PINNED_RUNTIME.metal_revision,
         "vllm_revision": vllm_metal_worker.PINNED_RUNTIME.vllm_revision,
         "python_version": "3.12.13",
         "architecture": "arm64",
+        **_package_versions(),
         "pip_check": "ok",
+        "dependency_freeze_sha256": DEPENDENCY_DIGEST,
+        "release_age_override_cutoff": vllm_metal_worker.FRESH_RELEASE_CUTOFF,
     }
     assert str(runtime_root) not in manifest_path.read_text(encoding="utf-8")
 
@@ -218,7 +273,79 @@ def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path
             python_version="3.12.13",
             architecture="arm64",
             pip_check="ok",
+            package_versions=_package_versions(),
+            dependency_freeze_sha256=DEPENDENCY_DIGEST,
+            release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schema_version", 1),
+        ("vllm_version", "0.25.1"),
+        ("dependency_freeze_sha256", "sha256:not-a-digest"),
+        ("release_age_override_cutoff", "2026-07-28T00:00:00Z"),
+    ],
+)
+def test_runtime_manifest_rejects_stale_or_malformed_provenance(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    manifest_path = vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+    )
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload[field] = value
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="pinned runtime"):
+        vllm_metal_worker.load_runtime_manifest(runtime_root)
+
+
+def test_dependency_freeze_digest_is_order_and_local_path_independent(tmp_path: Path) -> None:
+    worker_python = tmp_path / "worker-python"
+    outputs = iter(
+        [
+            "transformers==5.12.1\n"
+            "vllm @ file:///private/first/vllm\n"
+            "-e file:///private/first/vllm-metal\n",
+            "-e file:///different/root/vllm-metal\n"
+            "vllm @ file:///different/root/vllm\n"
+            "transformers==5.12.1\n",
+            "-e file:///different/root/vllm-metal\n"
+            "vllm @ file:///different/root/vllm\n"
+            "transformers==5.12.0\n",
+        ]
+    )
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        return subprocess.CompletedProcess(argv, 0, stdout=next(outputs), stderr="")
+
+    first = vllm_metal_worker._dependency_freeze_digest(run_command, worker_python)
+    second = vllm_metal_worker._dependency_freeze_digest(run_command, worker_python)
+    changed = vllm_metal_worker._dependency_freeze_digest(run_command, worker_python)
+
+    assert first == second
+    assert changed != first
+
+
+def test_installed_runtime_probe_rejects_any_package_version_drift() -> None:
+    payload = json.loads(_installed_facts_json())
+    payload["transformers_version"] = "5.12.0"
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="package versions"):
+        vllm_metal_worker._installed_runtime_facts(json.dumps(payload))
 
 
 def test_provision_refuses_an_existing_runtime_manifest_before_running_commands(
@@ -271,13 +398,20 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
             str(bootstrap_python),
             str(runtime_root / "worker-venv" / "bin" / "python"),
         }:
-            stdout = '{"python_version":"3.12.13","architecture":"arm64"}\n'
+            stdout = (
+                '{"python_version":"3.12.13","architecture":"arm64"}\n'
+                if values[0] == str(bootstrap_python)
+                else f"{_installed_facts_json()}\n"
+            )
+        elif values[:3] == ("uv", "pip", "freeze"):
+            stdout = "vllm==0.26.0\nvllm-metal==0.3.0\ntransformers==5.12.1\n"
         return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
 
     manifest_path = vllm_metal_worker.provision_runtime(
         runtime_root=runtime_root,
         python_executable=bootstrap_python,
         run_command=run_command,
+        allow_fresh_pinned_runtime=True,
     )
 
     assert manifest_path.exists()
@@ -298,6 +432,9 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
         str(runtime_root / "worker-venv" / "bin" / "python"),
     ) in calls
     assert all("vllm-metal==" not in " ".join(command) for command in calls)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload["release_age_override_cutoff"] == vllm_metal_worker.FRESH_RELEASE_CUTOFF
+    assert payload["dependency_freeze_sha256"].startswith("sha256:")
 
 
 def test_native_metal_artifacts_must_exist_before_runtime_is_attested(tmp_path: Path) -> None:
@@ -335,7 +472,9 @@ def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> 
                 else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
             )
         elif values[0] == str(worker_python):
-            stdout = '{"python_version":"3.12.13","architecture":"arm64"}\n'
+            stdout = f"{_installed_facts_json()}\n"
+        elif values[:3] == ("uv", "pip", "freeze"):
+            stdout = "transformers==5.12.1\nvllm-metal==0.3.0\nvllm==0.26.0\n"
         else:
             stdout = ""
         return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
@@ -386,7 +525,7 @@ def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path
             return subprocess.CompletedProcess(
                 values,
                 0,
-                stdout='{"python_version":"3.12.13","architecture":"arm64"}\n',
+                stdout=f"{_installed_facts_json()}\n",
                 stderr="",
             )
         raise subprocess.CalledProcessError(1, values, stderr="dependency conflict")
@@ -401,6 +540,58 @@ def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path
         )
 
     assert not (runtime_root / "runtime" / "worker-runtime.json").exists()
+
+
+def test_serve_attestation_rejects_dependency_drift(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    worker_python = runtime_root / "worker-venv" / "bin" / "python"
+    worker_python.parent.mkdir(parents=True)
+    metal_source = runtime_root / "build" / "vllm-metal"
+    vllm_source = runtime_root / "build" / "vllm"
+    metal_source.mkdir(parents=True)
+    vllm_source.mkdir(parents=True)
+    _write_native_metal_artifacts(metal_source)
+
+    def freeze_digest(value: str) -> str:
+        def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+            del kwargs
+            return subprocess.CompletedProcess(argv, 0, stdout=value, stderr="")
+
+        return vllm_metal_worker._dependency_freeze_digest(run_command, worker_python)
+
+    original_freeze = "vllm==0.26.0\nvllm-metal==0.3.0\ntransformers==5.12.1\n"
+    vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=freeze_digest(original_freeze),
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+    )
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        if values[-2:] == ("rev-parse", "HEAD"):
+            stdout = (
+                f"{vllm_metal_worker.PINNED_RUNTIME.metal_revision}\n"
+                if values[2].endswith("vllm-metal")
+                else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
+            )
+        elif values[0] == str(worker_python):
+            stdout = f"{_installed_facts_json()}\n"
+        elif values[:3] == ("uv", "pip", "freeze"):
+            stdout = original_freeze.replace("transformers==5.12.1", "transformers==5.12.0")
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="freeze"):
+        vllm_metal_worker.verify_runtime_attestation(
+            runtime_root=runtime_root,
+            run_command=run_command,
+        )
 
 
 def test_worker_log_redaction_removes_model_template_and_api_key(tmp_path: Path) -> None:
@@ -460,10 +651,13 @@ def test_cli_exposes_separate_provision_and_serve_operations() -> None:
     parser = vllm_metal_worker._build_parser()
 
     provision = parser.parse_args(["provision"])
+    fresh_provision = parser.parse_args(["provision", "--allow-fresh-pinned-runtime"])
     attest = parser.parse_args(["attest"])
     serve = parser.parse_args(["serve", "--provider-config", "private/gpt.toml"])
 
     assert provision.operation == "provision"
+    assert provision.allow_fresh_pinned_runtime is False
+    assert fresh_provision.allow_fresh_pinned_runtime is True
     assert attest.operation == "attest"
     assert serve.operation == "serve"
     assert serve.provider_config == Path("private/gpt.toml")
