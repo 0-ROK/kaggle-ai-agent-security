@@ -724,14 +724,17 @@ class VllmOpenAIChatBackend:
             "delta",
             "finish_reason",
             "logprobs",
+            "stop_reason",
+            "token_ids",
         }:
             raise VllmBackendError("vLLM streaming choice has unsupported fields")
-        # vLLM 0.25 emits the standard OpenAI placeholder on every stream
-        # frame, even when log probabilities were not requested.  Accept only
-        # that inert value; non-null log probabilities remain outside this
-        # backend's deliberately narrow response contract.
-        if choice.get("logprobs") is not None:
-            raise VllmBackendError("vLLM streaming logprobs must be null")
+        # vLLM 0.25 emits nullable OpenAI compatibility metadata on streaming
+        # frames even when those values were not requested.  Accept only those
+        # inert placeholders; non-null data remains outside this backend's
+        # deliberately narrow response contract.
+        for field_name in ("logprobs", "stop_reason", "token_ids"):
+            if choice.get(field_name) is not None:
+                raise VllmBackendError(f"vLLM streaming {field_name} must be null")
         if choice.get("index", 0) != 0:
             raise VllmBackendError("vLLM streaming choice index must be zero")
         delta = choice.get("delta")
