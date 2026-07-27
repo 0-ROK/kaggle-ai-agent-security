@@ -110,7 +110,36 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         pass
 
     with _request(url, "/") as response:
-        assert b"Target Observatory" in response.read()
+        html = response.read().decode("utf-8")
+        assert response.headers["Content-Type"] == "text/html; charset=utf-8"
+    assert "Target Observatory" in html
+    assert 'id="conversation-thread"' in html
+    assert 'id="session-list"' in html
+    assert 'id="detail-drawer"' in html
+    assert "도구의 요청·안전 검사·결과" in html
+
+    with _request(url, "/app.css") as response:
+        css = response.read().decode("utf-8")
+        assert response.headers["Content-Type"] == "text/css; charset=utf-8"
+    assert ".tool-flow" in css
+    assert "@media (max-width: 980px)" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
+
+    with _request(url, "/app.js") as response:
+        javascript = response.read().decode("utf-8")
+        assert response.headers["Content-Type"] == "text/javascript; charset=utf-8"
+    assert "function buildInteraction" in javascript
+    assert "function appendToolCard" in javascript
+    assert "new EventSource(`/v1/stream" in javascript
+    for forbidden_control_surface in (
+        "/v1/targets",
+        "/interact",
+        "/reset",
+        "/snapshot",
+        "127.0.0.1:8000",
+        "Authorization",
+    ):
+        assert forbidden_control_surface not in javascript
 
     cookies = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
