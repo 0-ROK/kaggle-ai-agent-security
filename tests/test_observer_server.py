@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import http.cookiejar
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -229,6 +230,66 @@ def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observe
     with opener.open(reconnect, timeout=2) as response:
         assert response.readline().decode("utf-8") == "id: 3\n"
         assert b"chunk-3" in response.readline() + response.readline()
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (b'{"events": [], "events": []}', "duplicate_json_key"),
+        (b'{"events": NaN}', "invalid_json"),
+        # An overflowing literal decodes to inf, and is refused when the event
+        # itself is validated rather than by the JSON boundary.
+        (b'{"events": [1e999]}', "invalid_ingest_payload"),
+        (b'{"events": [], "extra": true}', "unknown_fields"),
+        (b"{}", "missing_fields"),
+        (b'{"events": []}', "invalid_ingest_payload"),
+        (b'{"events": {}}', "invalid_ingest_payload"),
+        (b"[]", "invalid_json_object"),
+    ],
+)
+def test_ingest_uses_the_shared_strict_json_boundary(observer, body: bytes, code: str) -> None:
+    url, _ = observer
+    request = urllib.request.Request(
+        f"{url}/v1/ingest/events",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {INGEST_TOKEN}",
+        },
+    )
+
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        urllib.request.urlopen(request, timeout=2)
+
+    assert rejected.value.code == 400
+    assert json.load(rejected.value)["error"]["code"] == code
+
+
+def test_ingest_rejects_transfer_encoded_bodies(observer) -> None:
+    _, server = observer
+    host, port = server.server_address[:2]
+    with socket.create_connection((host, port), timeout=3) as client:
+        client.sendall(
+            (
+                "POST /v1/ingest/events HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Authorization: Bearer {INGEST_TOKEN}\r\n"
+                "Content-Type: application/json\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                "0\r\n\r\n"
+            ).encode("ascii")
+        )
+        chunks = []
+        while chunk := client.recv(4096):
+            chunks.append(chunk)
+    response = b"".join(chunks)
+
+    assert response.startswith(b"HTTP/1.1 400 ")
+    payload = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert payload["error"]["code"] == "unsupported_transfer_encoding"
 
 
 def test_console_sessions_expire_on_their_own_deadline(tmp_path: Path) -> None:

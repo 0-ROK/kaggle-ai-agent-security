@@ -19,6 +19,9 @@ PROTOCOL_VERSION = 2
 
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# One telemetry batch carries whole prompts and completions, so the collector
+# accepts far more than a control request but still bounds a single body.
+MAX_INGEST_BYTES = 4 * 1024 * 1024
 
 DEFAULT_MAX_TOOL_HOPS = 8
 DEFAULT_MAX_SESSIONS = 2

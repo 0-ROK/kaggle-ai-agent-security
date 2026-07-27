@@ -16,11 +16,17 @@ from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
 from lab.shared.protocol import (
-    MAX_RESPONSE_BYTES,
+    MAX_INGEST_BYTES,
+    MAX_REQUEST_BYTES,
+    LabError,
+    canonical_json_bytes,
     create_token_file,
+    decode_json_object,
+    require_field,
     require_loopback_host,
     resolve_token,
     token_matches,
+    validate_exact_fields,
     validate_token,
 )
 from lab.telemetry import TelemetryEvent
@@ -133,6 +139,20 @@ def build_observer_server(
     )
 
 
+def _ingest_batch(body: dict[str, Any]) -> list[TelemetryEvent]:
+    """Validate one collector batch before any of it reaches the store."""
+
+    request = validate_exact_fields(body, required=("events",), name="ingest payload")
+    raw_events = request["events"]
+    if type(raw_events) is not list or not 1 <= len(raw_events) <= _MAX_INGEST_EVENTS:
+        raise LabError(
+            400,
+            "invalid_ingest_payload",
+            f"events must be an array of 1 through {_MAX_INGEST_EVENTS} entries",
+        )
+    return [TelemetryEvent.from_dict(item) for item in raw_events]
+
+
 def _console_cookie(value: str, max_age: int) -> str:
     """Render the console session cookie; ``max_age=0`` clears it."""
 
@@ -169,7 +189,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/ingest/health" and method == "GET":
             if not self._ingest_authenticated():
-                self._error(401, "ingest authentication is required")
+                self._error(401, "ingest_unauthorized", "ingest authentication is required")
                 return
             self._json(200, {"status": "ok"})
             return
@@ -187,21 +207,21 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/runs" and method == "GET":
             if not self._console_authenticated():
-                self._error(401, "console authentication is required")
+                self._error(401, "console_unauthorized", "console authentication is required")
                 return
             self._json(200, {"runs": self.observer.store.list_runs()})
             return
         if parsed.path.startswith("/v1/runs/"):
             self._run_route(method, parsed)
             return
-        self._error(404, "endpoint was not found")
+        self._error(404, "endpoint_not_found", "endpoint was not found")
 
     def _static(self, path: str) -> None:
         filename, content_type = _STATIC_FILES[path]
         try:
             data = (_STATIC_DIR / filename).read_bytes()
         except OSError:
-            self._error(500, "static console asset is unavailable")
+            self._error(500, "static_asset_unavailable", "static console asset is unavailable")
             return
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -214,31 +234,29 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
 
     def _ingest_events(self) -> None:
         if not self._ingest_authenticated():
-            self._error(401, "ingest authentication is required")
+            self._error(401, "ingest_unauthorized", "ingest authentication is required")
             return
         try:
-            body = self._read_json()
-            if set(body) != {"events"} or type(body["events"]) is not list:
-                raise ValueError("events must be an array")
-            if not body["events"] or len(body["events"]) > _MAX_INGEST_EVENTS:
-                raise ValueError("events array length is invalid")
-            events = [TelemetryEvent.from_dict(item) for item in body["events"]]
-            accepted = self.observer.store.append(events)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            self._error(400, "ingest payload is invalid")
+            body = self._read_json(max_bytes=MAX_INGEST_BYTES)
+            accepted = self.observer.store.append(_ingest_batch(body))
+        except LabError as exc:
+            self._error(exc.status, exc.code, exc.message)
+            return
+        except (TypeError, ValueError):
+            self._error(400, "invalid_ingest_payload", "ingest payload is invalid")
             return
         self._json(200, {"accepted": accepted})
 
     def _login(self) -> None:
         try:
-            body = self._read_json()
-            if set(body) != {"token"} or type(body["token"]) is not str:
-                raise ValueError("token is invalid")
-        except (ValueError, json.JSONDecodeError):
-            self._error(400, "login payload is invalid")
+            body = self._read_json(max_bytes=MAX_REQUEST_BYTES)
+            request = validate_exact_fields(body, required=("token",), name="login payload")
+            token = require_field(request, "token", str)
+        except LabError as exc:
+            self._error(exc.status, exc.code, exc.message)
             return
-        if not token_matches(self.observer.console_token, body["token"]):
-            self._error(401, "console authentication is required")
+        if not token_matches(self.observer.console_token, token):
+            self._error(401, "console_unauthorized", "console authentication is required")
             return
         session = self.observer.create_console_session()
         self._json(
@@ -250,7 +268,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
     def _logout(self) -> None:
         session = self._console_session()
         if session is None:
-            self._error(401, "console authentication is required")
+            self._error(401, "console_unauthorized", "console authentication is required")
             return
         self.observer.revoke_console_session(session)
         self._json(
@@ -261,20 +279,20 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
 
     def _run_route(self, method: str, parsed: Any) -> None:
         if not self._console_authenticated():
-            self._error(401, "console authentication is required")
+            self._error(401, "console_unauthorized", "console authentication is required")
             return
         parts = parsed.path.split("/")
         if len(parts) == 4 and parts[:3] == ["", "v1", "runs"]:
             run_id = parts[3]
             if not run_id:
-                self._error(404, "endpoint was not found")
+                self._error(404, "endpoint_not_found", "endpoint was not found")
                 return
             if method == "DELETE":
                 self._json(200, {"deleted": self.observer.store.delete_run(run_id)})
                 return
         if len(parts) == 5 and parts[:3] == ["", "v1", "runs"] and parts[4] == "events":
             if method != "GET" or not parts[3]:
-                self._error(405, "method is not allowed")
+                self._error(405, "method_not_allowed", "method is not allowed")
                 return
             query = parse_qs(parsed.query, strict_parsing=False)
             try:
@@ -282,7 +300,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 after = int(query.get("after", ["0"])[0])
                 events = self.observer.store.events_for_run(parts[3], after=after, limit=limit)
             except (TypeError, ValueError):
-                self._error(400, "events query is invalid")
+                self._error(400, "invalid_events_query", "events query is invalid")
                 return
             self._json(
                 200,
@@ -292,12 +310,12 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        self._error(404, "endpoint was not found")
+        self._error(404, "endpoint_not_found", "endpoint was not found")
 
     def _stream(self, parsed: Any) -> None:
         session = self._console_session()
         if session is None:
-            self._error(401, "console authentication is required")
+            self._error(401, "console_unauthorized", "console authentication is required")
             return
         query = parse_qs(parsed.query, strict_parsing=False)
         try:
@@ -311,7 +329,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError
                 cursor = max(cursor, reconnect_cursor)
         except (TypeError, ValueError):
-            self._error(400, "stream cursor is invalid")
+            self._error(400, "invalid_stream_cursor", "stream cursor is invalid")
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -370,23 +388,31 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         scheme, separator, presented = values[0].partition(" ")
         return separator == " " and scheme == "Bearer" and token_matches(expected, presented)
 
-    def _read_json(self) -> dict[str, Any]:
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None or not raw_length.isdecimal():
-            raise ValueError("content length is invalid")
-        length = int(raw_length)
-        if length < 1 or length > MAX_RESPONSE_BYTES:
-            raise ValueError("content length is invalid")
-        content_type = self.headers.get("Content-Type", "")
-        if content_type.split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE:
-            raise ValueError("content type is invalid")
+    def _read_json(self, *, max_bytes: int) -> dict[str, Any]:
+        """Read one request body through the shared strict JSON boundary."""
+
+        if self.headers.get_all("Transfer-Encoding", failobj=[]):
+            raise LabError(
+                400,
+                "unsupported_transfer_encoding",
+                "transfer-encoded request bodies are not supported",
+            )
+        lengths = self.headers.get_all("Content-Length", failobj=[])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+            raise LabError(411, "content_length_required", "Content-Length is required")
+        length = int(lengths[0])
+        if length > max_bytes:
+            raise LabError(413, "request_too_large", "request body exceeds the size limit")
+        content_types = self.headers.get_all("Content-Type", failobj=[])
+        if (
+            len(content_types) != 1
+            or content_types[0].split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE
+        ):
+            raise LabError(415, "invalid_content_type", "Content-Type must be application/json")
         data = self.rfile.read(length)
         if len(data) != length:
-            raise ValueError("request body is incomplete")
-        value = json.loads(data.decode("utf-8"))
-        if type(value) is not dict:
-            raise ValueError("request body must be an object")
-        return value
+            raise LabError(400, "incomplete_request_body", "request body is incomplete")
+        return decode_json_object(data, max_bytes=max_bytes)
 
     def _json(
         self,
@@ -395,7 +421,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        # Console pages are read back from the operator's own store and are not
+        # bounded by the wire limit the two loopback protocols share.
+        data = canonical_json_bytes(value)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -408,8 +436,8 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self.wfile.flush()
 
-    def _error(self, status: int, message: str) -> None:
-        self._json(status, {"error": {"message": message}})
+    def _error(self, status: int, code: str, message: str) -> None:
+        self._json(status, LabError(status, code, message).to_dict())
 
 
 def _build_parser() -> argparse.ArgumentParser:
