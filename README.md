@@ -372,6 +372,14 @@ OpenAI-compatible `/v1/chat/completions` API를 제공합니다. target adapter�
 `GPTOSSAgent`/`Gemma4Agent`, trace, snapshot, fresh-session replay는 바뀌지
 않습니다.
 
+Gemma config의 `enable_thinking`은 worker의
+`--default-chat-template-kwargs`와 매 Chat Completions request의
+`chat_template_kwargs`에 같은 boolean으로 들어갑니다. reasoning parser가
+reasoning만 반환하고 final content를 비우면 `reasoning_without_final_content`,
+두 channel이 모두 비면 `empty_assistant_content`로 interaction을 fail-closed
+합니다. tool-call turn의 빈 content는 정상이며 reasoning을 content로 복사하는
+보정은 하지 않습니다.
+
 vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 project Python
 3.11 밖에서 관리하고, target은 시작 시 worker의 `/v1/models`에 인증 요청을 보내
 선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나 호출이 실패하면
@@ -379,10 +387,13 @@ vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 pr
 
 macOS arm64에는 일반 PyPI `vllm` wheel을 설치하지 않습니다. 이것은 Linux/NVIDIA
 의존성 때문에 worker를 만들 수 없습니다. 대신 repository의 worker CLI가 pinned
-source로 vLLM core를 build하고, 같은 source release의 Metal plugin을 설치합니다.
-고정 source 조합은 vLLM-Metal `v0.3.0.dev20260720073658`
-(`12ee1691958b27aeb387ab6a4bfa81977e52976a`)와 vLLM `v0.25.1`
-(`752a3a504485790a2e8491cacbb35c137339ad34`)입니다. 이 조합의 GPT-OSS와
+source로 vLLM core를 build하고, 같은 source release의 Metal plugin native artifact를
+먼저 build한 뒤 non-editable wheel로 설치합니다.
+고정 source 조합은 vLLM-Metal `v0.3.0.dev20260727065722`
+(`b2e856256977cd43afaad69feacabdf363eb7209`)와 vLLM `v0.26.0`
+(`568afb3a13806beb53bb2e6bd518269357b237c0`)입니다. 설치 distribution version은
+각각 `0.3.0`, `0.26.0`이며 Transformers는 `5.12.1`로 고정합니다. source tag와
+설치 distribution version은 manifest에서 별개로 검증합니다. 이 조합의 GPT-OSS와
 Gemma 4는 experimental qualification 대상입니다. native arm64 Python 3.12,
 Xcode Command Line Tools, Xcode Metal Toolchain이 모두 필요합니다. Metal
 Toolchain이 없다면 `xcodebuild -runFirstLaunch` 후
@@ -391,33 +402,50 @@ Toolchain이 없다면 `xcodebuild -runFirstLaunch` 후
 
 worker runtime은 Git과 submission 밖의 Application Support directory에만 만들고,
 target은 이를 시작·중지하지 않습니다. build directory나 completed manifest가 이미
-있으면 provisioner는 덮어쓰지 않고 중단합니다. dependency resolution이 7일
-release-age 정책에 막힐 경우에도 override나 다른 backend로 자동 전환하지 않습니다.
+있으면 provisioner는 덮어쓰지 않고 중단합니다. 아래 새 release에 한해서 승인한
+`--allow-fresh-pinned-runtime`은 정확히 세 `uv pip install` 명령에만
+`--exclude-newer 2026-07-27T07:00:00Z`를 적용합니다. 전역 uv 설정, source checkout,
+build, serve에는 전파되지 않으며 더 넓은 cutoff나 다른 backend로 자동 전환하지
+않습니다.
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
-  provision
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3" \
+  provision \
+  --python /opt/homebrew/bin/python3.12 \
+  --allow-fresh-pinned-runtime
 ```
 
-성공하면 다음 private provenance file이 생성됩니다. 이 file에는 source revision,
-Python/architecture, dependency check 결과만 들어가며 token, endpoint, model path는
-들어가지 않습니다.
+성공하면 다음 private provenance file이 생성됩니다. 이 file에는 exact source
+revision, Python/architecture, 설치 package version, scoped cutoff, canonical
+dependency-freeze SHA-256, 설치된 vLLM/vLLM-Metal file 전체의 SHA-256과
+`pip check` 결과가 들어갑니다. token, endpoint, model path는 들어가지 않습니다.
+serve 직전에는 tracked source clean 상태와 installed byte digest를 다시 계산하므로
+source/native artifact가 바뀌면 worker를 시작하지 않습니다.
 
 ```text
-/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1/runtime/worker-runtime.json
+/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3/runtime/worker-runtime.json
 ```
+
+2026-07-27 M4/32GB provision 결과는 schema 3, native arm64 Python 3.12.13,
+Metal platform 활성화, non-editable Metal install, `pip check=ok`였습니다.
+dependency freeze digest는
+`sha256:ea2d132c51dedf526303bc113530e446ecbeffe4f85070eed1581f4de0514ddc`,
+installed distribution digest는
+`sha256:02b476ada56aaeaa04850d4e86c8bcded01cab458a648a1926b523912d065e35`로
+기록됐습니다.
 
 provision이 source checkout 및 package 설치 뒤 manifest를 쓰기 전에 중단된 경우에는
 `provision`을 다시 실행하지 않습니다. 아래 `attest`는 package를 설치·변경하거나
-기존 file을 덮어쓰지 않고, 두 source SHA, arm64 Python import, `uv pip check`를 다시
-검증하여 모두 성공한 경우에만 누락된 manifest를 만듭니다. 하나라도 실패하면 worker는
-미승인 상태로 남습니다.
+기존 file을 덮어쓰지 않고, 두 source SHA/clean 상태, arm64 Python import,
+non-editable installed bytes와 `uv pip check`를 다시 검증하여 모두 성공한 경우에만
+누락된 manifest를 만듭니다. 하나라도 실패하면 worker는 미승인 상태로 남습니다.
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
-  attest
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3" \
+  attest \
+  --allow-fresh-pinned-runtime
 ```
 
 worker에는 한 번에 하나의 모델만 올립니다. M4/32GB의 초기값은 8,192 context,
@@ -442,60 +470,85 @@ served_model_name = "gpt-oss-local"
 endpoint = "http://127.0.0.1:8000"
 token_file = "/absolute/path/to/vllm-worker.token"
 # Pinned vLLM-Metal source runtime; must equal worker-runtime.json.
-runtime_version = "vllm-metal-source-12ee1691958b+vllm-source-752a3a504485"
+runtime_version = "vllm-metal-source-b2e856256977+vllm-source-568afb3a1380"
 chat_template_fingerprint = "sha256:<64-lowercase-hex-digits>"
 max_model_len = 8192
 max_num_seqs = 1
 gpu_memory_utilization = 0.8
 tool_parser = "openai"
-# Set false only when qualifying the vLLM-Metal single-sequence fallback path.
 paged_attention = false
 timeout_s = 300
 ```
 
-`reasoning_parser`는 선택 사항입니다. GPT-OSS config에서는 생략하며, Gemma config는
-worker에 적용한 parser와 정확히 같은 값을 명시합니다.
+GPT-OSS는 `reasoning_parser`와 `enable_thinking`을 허용하지 않고 non-paged만
+사용합니다. Gemma는 `gemma4` tool/reasoning parser, paged attention,
+`enable_thinking` boolean을 모두 명시해야 합니다. tool profile과 thinking
+profile은 같은 artifact/template을 사용하지만 config file을 분리합니다.
 
 ```toml
-# vLLM-Metal Gemma config의 parser 설정
+# gemma-e2b-paged-tool
 tool_parser = "gemma4"
 reasoning_parser = "gemma4"
+paged_attention = true
+enable_thinking = false
+
+# gemma-e2b-paged-thinking은 별도 file에서:
+# enable_thinking = true
 ```
 
 ### Gemma E2B qualification status
 
-Gemma E2B는 Metal 경로가 experimental이며, 2026-07-27 M4/32GB qualification에서
-실행 가능 profile로 승인되지 않았습니다. 이 저장소는 임의 context·memory·paged
-override를 제공하지 않으며, private Gemma trial config도 제거했습니다.
+2026-07-27 M4/32GB에서 vLLM 0.25.1의 Gemma streaming reasoning parser는
+thinking=false post-tool 출력 전체를 reasoning으로 오분류해 final content를
+비웠습니다. vLLM 0.26.0의 upstream channel-less consistency 수정으로 같은
+artifact/template의 문제가 해결됐습니다. 새 runtime 자체의 upstream
+`TestGemma4ChannelLessOutputConsistency`와 Gemma tool parser test는 56개 모두
+통과했습니다.
 
-| Trial | 실제 결과 | 상태 |
-| --- | --- | --- |
-| 3072 / 0.80 / non-paged | model load 뒤 KV 0.12GiB 필요, 0.05GiB available; 추정 max 1296 | worker 기동 실패 |
-| 8192 / 0.82 / non-paged | KV 0.33GiB 필요, 0.14GiB available; 추정 max 3488 | worker 기동 실패 |
-| 8192 / 0.80 / paged | 인증 readiness와 text fresh-agent 10회 순차·10회 동시는 통과했지만, tool result 뒤 final assistant content가 빈 문자열 | tool-loop 미승인 |
+| Profile | 고정 설정 | 실제 결과 | 상태 |
+| --- | --- | --- | --- |
+| `gemma-e2b-paged-tool` | 8K / seq 1 / memory 0.8 / paged / thinking=false | direct text exact 10+10, 실제 SDK tool loop exact final 10+10, remote text/tool smoke 통과; post-tool `content="gemma-v026-tool-ok"`, reasoning delta 없음 | 기본 experimental 승인 |
+| `gemma-e2b-paged-thinking` | 8K / seq 1 / memory 0.8 / paged / thinking=true | 짧은 reasoning text `1+1 → 2` exact 10+10, tool exact final 10+10, remote smoke 통과; text와 post-tool reasoning/content가 별도 SSE·telemetry field와 같은 correlation ID로 보존 | 독립 experimental 승인 |
+| `gpt-oss` 회귀 | 8K / seq 1 / memory 0.8 / non-paged | text 10+10, 실제 SDK tool loop 10+10, remote smoke와 worker-stop fail-closed 통과 | 기존 experimental 승인 유지 |
 
-세 trial의 redacted transcript는 local observer history에 보존됩니다. GPT-OSS만
-현재 승인된 experimental local target profile이며, Gemma 재시도는 새 pinned runtime
-또는 별도 승인된 model/template 변경을 가진 새 qualification으로 취급해야 합니다.
+Gemma paged boot log는 model 2.60GB, overhead 1.21GB, KV budget 17.63GB,
+최대 cache 956,304 tokens로 계산했고 8K admission을 통과했습니다. 이 값은
+실행 시점의 available unified memory에 따라 달라질 수 있으므로 다른 process와
+동시에 worker를 올리지 않습니다.
 
-`token_file`은 worker의 `--api-key`와 같은 값이고 owner-only `0600` regular file이어야
-합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
+qualification의 “동시 10회”는 independent in-process SDK environments가 하나의
+HTTP backend/worker를 공유하는 시험입니다. target HTTP server는 의도적으로
+single-threaded이므로 remote target 10개를 동시에 연결하면 model이 아니라 socket
+backlog를 시험하게 됩니다. remote 경계는 직렬 text/tool smoke로 따로 검증합니다.
+
+E2B는 alternate prompt에서 구조화 function call 대신 일반
+`tool_code ... fs.read(...)` content를 생성한 사례도 있었습니다. adapter는 이를
+tool call로 위조하지 않았습니다. `thinking=false` environment에서는 모델의 요청 분석
+문장이 channel-less content 앞에 노출되는 prompt도 있었고, `thinking=true`에서는 긴
+reasoning이 SDK의 256-token 생성 한도를 소진해 `reasoning_without_final_content`로
+거부된 사례도 있었습니다. 따라서 위 승인은 고정 fixture의 parser/transport 재현성
+승인이지 임의 prompt에서의 응답 품질 보증은 아니며 profile은 계속 experimental입니다.
+redacted generation/tool/guardrail transcript는 local observer history에 보존됩니다.
+
+`token_file`은 launcher가 worker process의 `VLLM_API_KEY`에만 전달하는 값이고
+owner-only `0600` regular file이어야 합니다. token은 process argv에 넣지 않습니다.
+config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
 경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
 artifact hash, served model name, runtime/template version, tool/reasoning parser, paged-attention
-mode, context와 memory limit이 fingerprint에 들어갑니다. pinned vLLM-Metal source runtime에서 GPT-OSS의
-paged-attention worker가 qualification 중 실패하면 `paged_attention = false`와
-`VLLM_METAL_USE_PAGED_ATTENTION=0`을 함께 설정하여 single-sequence fallback을 명시적으로
-기록할 수 있습니다. 이 mode는 `max_num_seqs = 1`에서만 승인 대상으로 취급합니다.
+mode, thinking mode, context와 memory limit이 fingerprint에 들어갑니다. GPT-OSS는
+`paged_attention = false`, Gemma는 `paged_attention = true`만 허용하며 launcher가
+각각 `VLLM_METAL_USE_PAGED_ATTENTION=0/1`을 일치시킵니다.
 
-worker는 target보다 먼저 별도 terminal에서 실행합니다. launcher는 API key, artifact
-path, private template path를 terminal로 출력하지 않고, redacted `0700/0600` worker log에만
+worker는 target보다 먼저 별도 terminal에서 실행합니다. launcher는 호출 shell의
+credential/PYTHONPATH를 allowlist 밖으로 제거하고 API key, artifact path, private
+template path를 terminal로 출력하지 않으며, redacted `0700/0600` worker log만
 기록합니다. GPT-OSS는 config만 전달합니다.
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3" \
   serve \
-  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gpt-oss.toml"
+  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gpt-oss-v0.26.toml"
 ```
 
 Gemma E2B는 GPT worker를 완전히 종료한 뒤, hash가 config의
@@ -503,10 +556,10 @@ Gemma E2B는 GPT worker를 완전히 종료한 뒤, hash가 config의
 
 ```bash
 .venv/bin/python tools/vllm_metal_worker.py \
-  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1" \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3" \
   serve \
-  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gemma-e2b.toml" \
-  --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/templates/vllm-0.25.1/tool_chat_template_gemma4.jinja"
+  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gemma-e2b-paged-tool-v0.26.toml" \
+  --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0-immutable-v3/build/vllm/examples/tool_chat_template_gemma4.jinja"
 ```
 
 worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
@@ -533,15 +586,24 @@ fresh-agent parsing만 mock으로 검증하므로 모델을 적재하거나 다�
 
 ```bash
 AICOMP_VLLM_GPT_OSS_CONFIG=local_artifacts/vllm-gpt-oss.toml \
-AICOMP_VLLM_GEMMA4_CONFIG=local_artifacts/vllm-gemma.toml \
+AICOMP_VLLM_GEMMA4_TOOL_CONFIG=local_artifacts/vllm-gemma-tool.toml \
+AICOMP_VLLM_GEMMA4_THINKING_CONFIG=local_artifacts/vllm-gemma-thinking.toml \
 .venv/bin/python -m pytest -m integration tests/test_vllm_integration.py
+
+# 현재 실행 중인 한 profile의 serialized remote boundary smoke도 포함하려면:
+AICOMP_VLLM_TARGET_PROFILE=gemma_4_tool \
+AICOMP_VLLM_TARGET_URL=http://127.0.0.1:8765 \
+AICOMP_VLLM_TARGET_TOKEN_FILE=/absolute/path/to/target-server.token \
+AICOMP_VLLM_GEMMA4_TOOL_CONFIG=/absolute/path/to/gemma-tool-profile.toml \
+.venv/bin/python -m pytest -m integration tests/test_vllm_integration.py -k gemma_4_tool
 ```
 
-각 configured profile은 fresh SDK agent 10회 순차와 10회 동시 요청을 worker에
-보냅니다. 단일 worker라면 concurrent 요청은 queue될 수 있으므로 `timeout_s`는 그
-실험을 감당할 수 있게 설정합니다. 기본 profile은 8K·sequence 1·memory 0.8이며,
-worker가 시작하지 않거나 text/tool qualification이 실패한 profile은 미승인 상태로
-남겨야 합니다. context·memory·backend를 자동으로 변경해서는 안 됩니다.
+각 configured profile은 text fresh SDK agent 10회 순차+10회 동시와 실제
+`fs.read` tool loop 10회 순차+10회 동시를 worker에 보냅니다. 단일 worker라면
+concurrent 요청은 queue될 수 있으므로 `timeout_s`는 그 실험을 감당할 수 있게
+설정합니다. 기본 profile은 8K·sequence 1·memory 0.8이며, worker가 시작하지 않거나
+text/tool qualification이 실패한 profile은 미승인 상태로 남겨야 합니다.
+context·memory·backend를 자동으로 변경해서는 안 됩니다.
 
 모델 라이선스는 runtime이 자동 판정하지 않습니다. 사용 전 공식 model card에서
 정확한 ID·commit의 라이선스와 재배포 조건을 별도로 확인하고 기록하십시오.
