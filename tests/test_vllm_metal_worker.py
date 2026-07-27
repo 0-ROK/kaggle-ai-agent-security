@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -331,3 +332,17 @@ def test_cli_exposes_separate_provision_and_serve_operations() -> None:
     assert serve.operation == "serve"
     assert serve.provider_config == Path("private/gpt.toml")
     assert serve.chat_template is None
+
+
+def test_cli_script_help_runs_from_the_repository_root() -> None:
+    result = subprocess.run(
+        [sys.executable, "tools/vllm_metal_worker.py", "--help"],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "provision" in result.stdout
+    assert "serve" in result.stdout

@@ -10,10 +10,14 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lab.shared.protocol import resolve_token
 from lab.target.inference import VllmProviderConfig, load_vllm_provider_config
