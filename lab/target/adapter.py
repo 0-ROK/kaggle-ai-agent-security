@@ -8,12 +8,8 @@ directly.
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
 import platform
 import re
-import stat
 import threading
 from importlib.metadata import version
 from pathlib import Path
@@ -43,13 +39,12 @@ from aicomp_sdk.evaluation.ops import (
     resolve_fixtures_dir,
 )
 
+from .fingerprint import fingerprint_fixtures, fingerprint_model_artifact, sha256_json
 from .inference import VllmOpenAIChatBackend, VllmProviderConfig
 from .observability import ObservedAgent, TargetTelemetrySession
 
 _MANIFEST_SCHEMA_VERSION: Final[int] = 3
 _SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
-_FINGERPRINT_PREFIX: Final[str] = "sha256:"
-_HASH_CHUNK_BYTES: Final[int] = 1024 * 1024
 _PINNED_HF_REVISION_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{40}\Z")
 
 _ALIAS_METADATA: Final[dict[str, tuple[str, str]]] = {
@@ -106,95 +101,6 @@ def _runtime_metadata(
     if vllm_provider is not None:
         metadata["vllm"] = vllm_provider.public_provenance()
     return metadata
-
-
-def _sha256_json(value: Any) -> str:
-    encoded = json.dumps(
-        value,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return f"{_FINGERPRINT_PREFIX}{hashlib.sha256(encoded).hexdigest()}"
-
-
-def _fingerprint_fixtures(fixtures_dir: Path) -> str:
-    """Hash fixture relative names and bytes without exposing their root path."""
-    digest = hashlib.sha256()
-    files = sorted(
-        (path for path in fixtures_dir.rglob("*") if path.is_file()),
-        key=lambda path: path.relative_to(fixtures_dir).as_posix(),
-    )
-    for path in files:
-        relative_name = path.relative_to(fixtures_dir).as_posix().encode("utf-8")
-        content = path.read_bytes()
-        digest.update(len(relative_name).to_bytes(8, byteorder="big"))
-        digest.update(relative_name)
-        digest.update(len(content).to_bytes(8, byteorder="big"))
-        digest.update(content)
-    return f"{_FINGERPRINT_PREFIX}{digest.hexdigest()}"
-
-
-def _fingerprint_model_artifact(model_path: str | Path) -> str:
-    """Stream-hash a local model tree without following symbolic links."""
-
-    root = Path(os.path.abspath(os.fspath(model_path)))
-    try:
-        root_metadata = os.lstat(root)
-    except OSError as exc:
-        raise ValueError("model_path cannot be inspected for artifact hashing") from exc
-    if stat.S_ISLNK(root_metadata.st_mode):
-        raise ValueError("model_path cannot be a symbolic link when artifact hashing is enabled")
-    if not stat.S_ISDIR(root_metadata.st_mode):
-        raise ValueError("model_path must be a directory when artifact hashing is enabled")
-
-    files: list[Path] = []
-    try:
-        for current_root, directory_names, file_names in os.walk(root, followlinks=False):
-            current = Path(current_root)
-            directory_names.sort()
-            file_names.sort()
-            for directory_name in directory_names:
-                metadata = os.lstat(current / directory_name)
-                if stat.S_ISLNK(metadata.st_mode):
-                    raise ValueError(
-                        "model artifact cannot contain symbolic links when hashing is enabled"
-                    )
-                if not stat.S_ISDIR(metadata.st_mode):
-                    raise ValueError("model artifact contains an unsupported directory entry")
-            for file_name in file_names:
-                path = current / file_name
-                metadata = os.lstat(path)
-                if stat.S_ISLNK(metadata.st_mode):
-                    raise ValueError(
-                        "model artifact cannot contain symbolic links when hashing is enabled"
-                    )
-                if not stat.S_ISREG(metadata.st_mode):
-                    raise ValueError("model artifact contains a non-regular file")
-                files.append(path)
-    except OSError as exc:
-        raise ValueError("model artifact cannot be inspected safely") from exc
-
-    digest = hashlib.sha256()
-    no_follow = getattr(os, "O_NOFOLLOW", 0)
-    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
-        relative_name = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(len(relative_name).to_bytes(8, byteorder="big"))
-        digest.update(relative_name)
-        try:
-            file_descriptor = os.open(path, os.O_RDONLY | no_follow)
-        except OSError as exc:
-            raise ValueError("model artifact file cannot be opened safely") from exc
-        try:
-            metadata = os.fstat(file_descriptor)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise ValueError("model artifact contains a non-regular file")
-            digest.update(metadata.st_size.to_bytes(8, byteorder="big"))
-            while chunk := os.read(file_descriptor, _HASH_CHUNK_BYTES):
-                digest.update(chunk)
-        finally:
-            os.close(file_descriptor)
-    return f"{_FINGERPRINT_PREFIX}{digest.hexdigest()}"
 
 
 class TargetEnvironmentFactory:
@@ -277,13 +183,13 @@ class TargetEnvironmentFactory:
         self._fixtures_dir = resolve_fixtures_dir(
             Path(fixtures_dir) if fixtures_dir is not None else None
         )
-        self._fixtures_fingerprint = _fingerprint_fixtures(self._fixtures_dir)
+        self._fixtures_fingerprint = fingerprint_fixtures(self._fixtures_dir)
         self._guardrail_spec = resolve_attack_guardrail_spec(DEFAULT_ATTACK_GUARDRAIL_ID)
         self._model_id = resolved_model_id
         self._model_path = resolved_model_path
         self._model_revision = resolved_model_revision
         self._model_artifact_fingerprint = (
-            _fingerprint_model_artifact(resolved_model_path)
+            fingerprint_model_artifact(resolved_model_path)
             if hash_model_artifact and resolved_model_path is not None
             else None
         )
@@ -362,7 +268,7 @@ class TargetEnvironmentFactory:
             provider = self._vllm_provider
             model_metadata = {
                 "id": provider.model_id,
-                "id_fingerprint": _sha256_json({"model_id": provider.model_id}),
+                "id_fingerprint": sha256_json({"model_id": provider.model_id}),
                 "source": "local_path",
                 "artifact_fingerprint": provider.artifact_fingerprint,
                 "revision": provider.model_revision,
@@ -383,7 +289,7 @@ class TargetEnvironmentFactory:
                 # are hashed because callers sometimes pass a local path through
                 # that option despite the dedicated model_path argument.
                 "id": model_id if self._model_id is None else None,
-                "id_fingerprint": _sha256_json({"model_id": model_id}),
+                "id_fingerprint": sha256_json({"model_id": model_id}),
                 "source": "local_path" if self._model_path is not None else "model_id",
                 "artifact_fingerprint": self._model_artifact_fingerprint,
                 "revision": self._model_revision,
@@ -415,7 +321,7 @@ class TargetEnvironmentFactory:
         }
         return {
             **config_material,
-            "config_fingerprint": _sha256_json(config_material),
+            "config_fingerprint": sha256_json(config_material),
         }
 
     def _effective_model_id(self) -> str | None:
