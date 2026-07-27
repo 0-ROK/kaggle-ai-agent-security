@@ -54,6 +54,13 @@ def _provider(
     )
 
 
+def _write_native_metal_artifacts(metal_source: Path) -> None:
+    artifact_directory = metal_source / "vllm_metal" / "metal"
+    artifact_directory.mkdir(parents=True, exist_ok=True)
+    (artifact_directory / "_paged_ops.cpython-312-darwin.so").write_bytes(b"native")
+    (artifact_directory / "paged_ops.metallib").write_bytes(b"shader")
+
+
 def test_pinned_source_lock_has_immutable_revisions_and_a_truthful_runtime_label() -> None:
     runtime = vllm_metal_worker.PINNED_RUNTIME
 
@@ -161,6 +168,15 @@ def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
     )
     assert "uv pip install --python <worker-python> -r requirements/cpu.txt" in rendered
     assert "uv pip install --python <worker-python> ." in rendered
+    metal_install = next(
+        command for command in plan if command.cwd == tmp_path / "runtime" / "build" / "vllm-metal"
+    )
+    assert metal_install.argv[-2:] == ("-e", ".")
+    assert (
+        str(tmp_path / "runtime" / "worker-venv" / "bin" / "python"),
+        "-m",
+        "vllm_metal.metal.build",
+    ) in [command.argv for command in plan]
     assert "--exclude-newer" not in rendered
 
 
@@ -234,7 +250,11 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
         values = tuple(argv)
         calls.append(values)
         stdout = ""
-        if values[-2:] == ("rev-parse", "HEAD"):
+        if values[:2] == ("git", "clone"):
+            Path(values[-1]).mkdir(parents=True)
+        elif values[-2:] == ("-m", "vllm_metal.metal.build"):
+            _write_native_metal_artifacts(runtime_root / "build" / "vllm-metal")
+        elif values[-2:] == ("rev-parse", "HEAD"):
             stdout = (
                 f"{vllm_metal_worker.PINNED_RUNTIME.metal_revision}\n"
                 if values[2].endswith("vllm-metal")
@@ -272,6 +292,19 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
     assert all("vllm-metal==" not in " ".join(command) for command in calls)
 
 
+def test_native_metal_artifacts_must_exist_before_runtime_is_attested(tmp_path: Path) -> None:
+    metal_source = tmp_path / "vllm-metal"
+    artifact_directory = metal_source / "vllm_metal" / "metal"
+    artifact_directory.mkdir(parents=True)
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="native artifacts"):
+        vllm_metal_worker._require_native_metal_artifacts(metal_source)
+
+    _write_native_metal_artifacts(metal_source)
+
+    vllm_metal_worker._require_native_metal_artifacts(metal_source)
+
+
 def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     worker_python = runtime_root / "worker-venv" / "bin" / "python"
@@ -280,6 +313,7 @@ def test_attest_recovers_only_an_unmanifested_pinned_runtime(tmp_path: Path) -> 
     vllm_source = runtime_root / "build" / "vllm"
     metal_source.mkdir(parents=True)
     vllm_source.mkdir(parents=True)
+    _write_native_metal_artifacts(metal_source)
     calls: list[tuple[str, ...]] = []
 
     def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
@@ -325,8 +359,10 @@ def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path
     runtime_root = tmp_path / "runtime"
     worker_python = runtime_root / "worker-venv" / "bin" / "python"
     worker_python.parent.mkdir(parents=True)
-    (runtime_root / "build" / "vllm-metal").mkdir(parents=True)
+    metal_source = runtime_root / "build" / "vllm-metal"
+    metal_source.mkdir(parents=True)
     (runtime_root / "build" / "vllm").mkdir(parents=True)
+    _write_native_metal_artifacts(metal_source)
 
     def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
         del kwargs

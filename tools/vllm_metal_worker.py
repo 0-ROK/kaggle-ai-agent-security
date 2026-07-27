@@ -445,7 +445,14 @@ def build_provision_plan(
             "install",
             "--python",
             str(worker_python),
+            "-e",
             ".",
+            cwd=metal_source,
+        ),
+        command(
+            str(worker_python),
+            "-m",
+            "vllm_metal.metal.build",
             cwd=metal_source,
         ),
     )
@@ -543,6 +550,7 @@ def provision_runtime(
         )
         _verify_source_revision(command, result)
 
+    _require_native_metal_artifacts(root / "build" / "vllm-metal")
     worker_python = root / "worker-venv" / "bin" / "python"
     verified = _run_worker_command(
         run_command,
@@ -590,6 +598,7 @@ def attest_runtime(*, runtime_root: str | Path, run_command) -> Path:
         )
         if revision.strip() != expected_revision:
             raise WorkerProvisionError("checked out worker source revision does not match the pin")
+    _require_native_metal_artifacts(root / "build" / "vllm-metal")
 
     worker_python = root / "worker-venv" / "bin" / "python"
     verified = _run_worker_command(
@@ -633,6 +642,31 @@ def _is_pristine_venv(venv: Path) -> bool:
         return False
     permitted = {"__pycache__", "_virtualenv.py", "_virtualenv.pth"}
     return configuration and all(entry.name in permitted for entry in package_entries)
+
+
+def _require_native_metal_artifacts(metal_source: Path) -> None:
+    artifact_directory = metal_source / "vllm_metal" / "metal"
+    try:
+        artifacts = tuple(artifact_directory.iterdir())
+    except OSError as exc:
+        raise WorkerProvisionError("native artifacts are unavailable for Metal") from exc
+    has_native_extension = any(
+        artifact.name.startswith("_paged_ops")
+        and artifact.suffix == ".so"
+        and artifact.is_file()
+        and not artifact.is_symlink()
+        and artifact.stat().st_size > 0
+        for artifact in artifacts
+    )
+    has_shader_library = any(
+        artifact.suffix == ".metallib"
+        and artifact.is_file()
+        and not artifact.is_symlink()
+        and artifact.stat().st_size > 0
+        for artifact in artifacts
+    )
+    if not has_native_extension or not has_shader_library:
+        raise WorkerProvisionError("native artifacts are unavailable for Metal")
 
 
 def _run_worker_command(
