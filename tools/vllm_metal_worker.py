@@ -552,7 +552,7 @@ def provision_runtime(
         ),
     )
     facts = _runtime_facts(verified)
-    _run_worker_command(run_command, ("uv", "pip", "check", "--python", str(worker_python)))
+    _verify_worker_dependencies(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
@@ -602,7 +602,7 @@ def attest_runtime(*, runtime_root: str | Path, run_command) -> Path:
     facts = _runtime_facts(verified)
     if facts["architecture"] != "arm64" or not facts["python_version"].startswith("3.12."):
         raise WorkerProvisionError("worker requires native arm64 Python 3.12")
-    _run_worker_command(run_command, ("uv", "pip", "check", "--python", str(worker_python)))
+    _verify_worker_dependencies(run_command, worker_python)
     return write_runtime_manifest(
         root,
         python_version=facts["python_version"],
@@ -655,6 +655,16 @@ def _run_worker_command(
     if not isinstance(stdout, str):
         raise WorkerProvisionError("pinned worker build command returned invalid output")
     return stdout
+
+
+def _verify_worker_dependencies(run_command, worker_python: Path) -> None:
+    try:
+        _run_worker_command(
+            run_command,
+            ("uv", "pip", "check", "--python", str(worker_python)),
+        )
+    except WorkerProvisionError as exc:
+        raise WorkerProvisionError("pinned worker dependency check failed") from exc
 
 
 def _runtime_facts(stdout: str) -> dict[str, str]:

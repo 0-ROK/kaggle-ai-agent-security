@@ -344,7 +344,10 @@ def test_attest_refuses_to_create_a_manifest_when_pip_check_fails(tmp_path: Path
             )
         raise subprocess.CalledProcessError(1, values, stderr="dependency conflict")
 
-    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="build command failed"):
+    with pytest.raises(
+        vllm_metal_worker.WorkerProvisionError,
+        match="dependency check failed",
+    ):
         vllm_metal_worker.attest_runtime(
             runtime_root=runtime_root,
             run_command=run_command,
