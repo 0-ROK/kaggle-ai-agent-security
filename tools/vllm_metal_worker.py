@@ -183,8 +183,6 @@ def build_serve_command(
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         provider.tool_parser,
-        "--disable-log-requests",
-        "--disable-uvicorn-access-log",
     ]
     if provider.reasoning_parser is not None:
         arguments.extend(("--reasoning-parser", provider.reasoning_parser))

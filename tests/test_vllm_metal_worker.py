@@ -111,8 +111,6 @@ def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "openai",
-        "--disable-log-requests",
-        "--disable-uvicorn-access-log",
     )
     assert command.environment == {
         "HF_HUB_OFFLINE": "1",
