@@ -537,6 +537,7 @@ def provision_runtime(
     if facts["architecture"] != "arm64" or not facts["python_version"].startswith("3.12."):
         raise WorkerProvisionError("worker requires native arm64 Python 3.12")
     _run_worker_command(run_command, ("xcode-select", "-p"))
+    _require_metal_toolchain(run_command)
 
     plan = build_provision_plan(runtime_root=root, python_executable=bootstrap_python)
     for command in plan:
@@ -642,6 +643,19 @@ def _is_pristine_venv(venv: Path) -> bool:
         return False
     permitted = {"__pycache__", "_virtualenv.py", "_virtualenv.pth"}
     return configuration and all(entry.name in permitted for entry in package_entries)
+
+
+def _require_metal_toolchain(run_command) -> None:
+    try:
+        _run_worker_command(
+            run_command,
+            ("xcrun", "-sdk", "macosx", "metal", "-version"),
+        )
+    except WorkerProvisionError as exc:
+        raise WorkerProvisionError(
+            "Xcode Metal Toolchain is unavailable; install it with "
+            "xcodebuild -downloadComponent MetalToolchain"
+        ) from exc
 
 
 def _require_native_metal_artifacts(metal_source: Path) -> None:
