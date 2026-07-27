@@ -48,6 +48,8 @@ def _provider(
     tool_parser: str = "openai",
     reasoning_parser: str | None = None,
     template_fingerprint: str = TEMPLATE_FINGERPRINT,
+    paged_attention: bool = False,
+    enable_thinking: bool | None = None,
 ) -> VllmProviderConfig:
     model_path = tmp_path / "artifact"
     model_path.mkdir()
@@ -70,7 +72,8 @@ def _provider(
         tool_parser=tool_parser,
         timeout_s=300,
         reasoning_parser=reasoning_parser,
-        paged_attention=False,
+        paged_attention=paged_attention,
+        enable_thinking=enable_thinking,
     )
 
 
@@ -160,6 +163,8 @@ def test_gemma_serve_requires_a_matching_private_template_and_redacts_its_path(
         tool_parser="gemma4",
         reasoning_parser="gemma4",
         template_fingerprint=template_fingerprint,
+        paged_attention=True,
+        enable_thinking=False,
     )
 
     with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match="chat template"):
@@ -171,9 +176,50 @@ def test_gemma_serve_requires_a_matching_private_template_and_redacts_its_path(
         chat_template=template,
     )
 
-    assert command.argv[-4:] == ("--reasoning-parser", "gemma4", "--chat-template", str(template))
+    assert command.argv[-6:] == (
+        "--reasoning-parser",
+        "gemma4",
+        "--chat-template",
+        str(template),
+        "--default-chat-template-kwargs",
+        '{"enable_thinking":false}',
+    )
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "1"
     assert str(template) not in command.redacted()
     assert "<chat-template>" in command.redacted()
+
+
+@pytest.mark.parametrize(
+    ("enable_thinking", "rendered"),
+    [(False, '{"enable_thinking":false}'), (True, '{"enable_thinking":true}')],
+)
+def test_gemma_worker_matches_paged_attention_and_thinking_defaults(
+    tmp_path: Path,
+    enable_thinking: bool,
+    rendered: str,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}",
+        paged_attention=True,
+        enable_thinking=enable_thinking,
+    )
+
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+        chat_template=template,
+    )
+
+    index = command.argv.index("--default-chat-template-kwargs")
+    assert command.argv[index + 1] == rendered
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "1"
 
 
 def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(

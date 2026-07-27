@@ -73,7 +73,9 @@ _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "timeout_s",
     }
 )
-_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset({"paged_attention", "reasoning_parser"})
+_OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+    {"enable_thinking", "paged_attention", "reasoning_parser"}
+)
 _CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 
@@ -218,7 +220,8 @@ class VllmProviderConfig:
     tool_parser: str
     timeout_s: float
     reasoning_parser: str | None = None
-    paged_attention: bool = True
+    paged_attention: bool = False
+    enable_thinking: bool | None = None
     artifact_fingerprint: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -269,6 +272,24 @@ class VllmProviderConfig:
             raise ValueError("paged_attention must be a boolean")
         if not self.paged_attention and max_num_seqs != 1:
             raise ValueError("paged_attention=false requires max_num_seqs=1")
+        if self.enable_thinking is not None and type(self.enable_thinking) is not bool:
+            raise ValueError("enable_thinking must be a boolean or omitted")
+        if tool_parser == "openai":
+            if reasoning_parser is not None:
+                raise ValueError("the openai tool parser does not accept a reasoning parser")
+            if self.enable_thinking is not None:
+                raise ValueError("the openai tool parser does not accept enable_thinking")
+            if self.paged_attention:
+                raise ValueError("the openai tool parser requires paged_attention=false")
+        elif tool_parser == "gemma4":
+            if reasoning_parser != "gemma4":
+                raise ValueError("the gemma4 tool parser requires reasoning_parser=gemma4")
+            if self.enable_thinking is None:
+                raise ValueError("the gemma4 tool parser requires explicit enable_thinking")
+            if not self.paged_attention:
+                raise ValueError("the gemma4 tool parser requires paged_attention=true")
+        else:
+            raise ValueError("tool_parser must be openai or gemma4")
 
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "model_path", model_path)
@@ -285,6 +306,7 @@ class VllmProviderConfig:
         object.__setattr__(self, "tool_parser", tool_parser)
         object.__setattr__(self, "reasoning_parser", reasoning_parser)
         object.__setattr__(self, "paged_attention", self.paged_attention)
+        object.__setattr__(self, "enable_thinking", self.enable_thinking)
         object.__setattr__(self, "artifact_fingerprint", _artifact_fingerprint(model_path))
 
     @classmethod
@@ -328,6 +350,7 @@ class VllmProviderConfig:
             "tool_parser": self.tool_parser,
             "reasoning_parser": self.reasoning_parser,
             "paged_attention": self.paged_attention,
+            "enable_thinking": self.enable_thinking,
         }
 
 
@@ -382,6 +405,10 @@ class VllmOpenAIChatBackend:
             "parallel_tool_calls": False,
             "stream": True,
         }
+        if self.provider.enable_thinking is not None:
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": self.provider.enable_thinking,
+            }
         emit_active_telemetry("generation.started", {"request": payload})
         try:
             response = self._request("POST", "/v1/chat/completions", payload, stream=True)

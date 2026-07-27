@@ -139,19 +139,26 @@ def build_serve_command(
         raise WorkerConfigurationError(
             "the pinned M4 worker requires context 8192 and max_num_seqs 1"
         )
-    if provider.gpu_memory_utilization != 0.8 or provider.paged_attention:
-        raise WorkerConfigurationError(
-            "the pinned M4 worker requires memory 0.8 and paged attention off"
-        )
+    if provider.gpu_memory_utilization != 0.8:
+        raise WorkerConfigurationError("the pinned M4 worker requires memory 0.8")
     template_path: Path | None = None
     if provider.tool_parser == "openai":
-        if provider.reasoning_parser is not None or chat_template is not None:
+        if (
+            provider.reasoning_parser is not None
+            or provider.enable_thinking is not None
+            or provider.paged_attention
+            or chat_template is not None
+        ):
             raise WorkerConfigurationError(
-                "the GPT worker requires the openai tool parser without a chat template"
+                "the GPT worker requires non-paged attention without thinking or a chat template"
             )
     elif provider.tool_parser == "gemma4":
         if provider.reasoning_parser != "gemma4":
             raise WorkerConfigurationError("the Gemma worker requires the gemma4 reasoning parser")
+        if provider.enable_thinking is None:
+            raise WorkerConfigurationError("the Gemma worker requires explicit thinking mode")
+        if not provider.paged_attention:
+            raise WorkerConfigurationError("the Gemma worker requires paged attention")
         if chat_template is None:
             raise WorkerConfigurationError("the Gemma worker requires a matching chat template")
         template_path = _matching_chat_template(chat_template, provider.chat_template_fingerprint)
@@ -195,13 +202,23 @@ def build_serve_command(
     if provider.reasoning_parser is not None:
         arguments.extend(("--reasoning-parser", provider.reasoning_parser))
     if template_path is not None:
-        arguments.extend(("--chat-template", str(template_path)))
+        arguments.extend(
+            (
+                "--chat-template",
+                str(template_path),
+                "--default-chat-template-kwargs",
+                json.dumps(
+                    {"enable_thinking": provider.enable_thinking},
+                    separators=(",", ":"),
+                ),
+            )
+        )
     return WorkerCommand(
         argv=tuple(arguments),
         environment={
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
-            "VLLM_METAL_USE_PAGED_ATTENTION": "0",
+            "VLLM_METAL_USE_PAGED_ATTENTION": "1" if provider.paged_attention else "0",
         },
         _model_path=model_path,
         _token=token,

@@ -104,9 +104,13 @@ class _TelemetryRecorder:
 def _provider(
     tmp_path: Path,
     *,
+    model_id: str = "openai/gpt-oss-20b",
+    served_model_name: str = "gpt-oss-local",
+    tool_parser: str = "openai",
     reasoning_parser: str | None = None,
-    paged_attention: bool = True,
-    max_num_seqs: int = 2,
+    paged_attention: bool = False,
+    max_num_seqs: int = 1,
+    enable_thinking: bool | None = None,
 ) -> VllmProviderConfig:
     model_path = tmp_path / "artifact"
     model_path.mkdir()
@@ -115,10 +119,10 @@ def _provider(
     token_file.write_text(f"{TOKEN}\n", encoding="utf-8")
     token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
     return VllmProviderConfig(
-        model_id="openai/gpt-oss-20b",
+        model_id=model_id,
         model_path=model_path,
         model_revision=REVISION,
-        served_model_name="gpt-oss-local",
+        served_model_name=served_model_name,
         endpoint="http://127.0.0.1:8000",
         token_file=token_file,
         runtime_version="vllm-metal-0.1",
@@ -126,10 +130,11 @@ def _provider(
         max_model_len=8192,
         max_num_seqs=max_num_seqs,
         gpu_memory_utilization=0.8,
-        tool_parser="openai",
+        tool_parser=tool_parser,
         timeout_s=30,
         reasoning_parser=reasoning_parser,
         paged_attention=paged_attention,
+        enable_thinking=enable_thinking,
     )
 
 
@@ -184,7 +189,7 @@ def test_config_load_is_strict_and_public_provenance_redacts_connection_secrets(
         f"runtime_version = {json.dumps(provider.runtime_version)}\n"
         f"chat_template_fingerprint = {json.dumps(provider.chat_template_fingerprint)}\n"
         "max_model_len = 8192\n"
-        "max_num_seqs = 2\n"
+        "max_num_seqs = 1\n"
         "gpu_memory_utilization = 0.8\n"
         'tool_parser = "openai"\n'
         "timeout_s = 30\n",
@@ -201,17 +206,23 @@ def test_config_load_is_strict_and_public_provenance_redacts_connection_secrets(
     assert TOKEN not in serialized
     assert loaded.public_provenance()["artifact_fingerprint"].startswith("sha256:")
     assert loaded.reasoning_parser is None
-    assert loaded.paged_attention is True
+    assert loaded.paged_attention is False
+    assert loaded.enable_thinking is None
     assert loaded.public_provenance()["reasoning_parser"] is None
-    assert loaded.public_provenance()["paged_attention"] is True
+    assert loaded.public_provenance()["paged_attention"] is False
+    assert loaded.public_provenance()["enable_thinking"] is None
 
 
 def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_path: Path):
     provider = _provider(
         tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
         reasoning_parser="gemma4",
-        paged_attention=False,
+        paged_attention=True,
         max_num_seqs=1,
+        enable_thinking=False,
     )
     config_path = tmp_path / "provider.toml"
     config_path.write_text(
@@ -227,9 +238,10 @@ def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_
         "max_model_len = 8192\n"
         "max_num_seqs = 1\n"
         "gpu_memory_utilization = 0.8\n"
-        'tool_parser = "openai"\n'
+        'tool_parser = "gemma4"\n'
         'reasoning_parser = "gemma4"\n'
-        "paged_attention = false\n"
+        "paged_attention = true\n"
+        "enable_thinking = false\n"
         "timeout_s = 30\n",
         encoding="utf-8",
     )
@@ -238,7 +250,8 @@ def test_config_load_records_optional_reasoning_parser_in_public_provenance(tmp_
 
     assert loaded == provider
     assert loaded.public_provenance()["reasoning_parser"] == "gemma4"
-    assert loaded.public_provenance()["paged_attention"] is False
+    assert loaded.public_provenance()["paged_attention"] is True
+    assert loaded.public_provenance()["enable_thinking"] is False
 
 
 @pytest.mark.parametrize(
@@ -268,6 +281,7 @@ def test_toml_config_rejects_wrong_or_incomplete_shape(tmp_path: Path, contents:
         ("chat_template_fingerprint", "not-a-hash", "SHA-256"),
         ("reasoning_parser", "gemma 4", "unsupported characters"),
         ("paged_attention", "false", "must be a boolean"),
+        ("enable_thinking", "false", "boolean or omitted"),
     ],
 )
 def test_provider_config_rejects_unsafe_or_invalid_values(
@@ -295,6 +309,7 @@ def test_provider_config_rejects_unsafe_or_invalid_values(
             "timeout_s",
             "reasoning_parser",
             "paged_attention",
+            "enable_thinking",
         )
     }
     values[field] = value
@@ -323,12 +338,58 @@ def test_provider_config_restricts_non_paged_attention_to_one_sequence(tmp_path:
             "timeout_s",
             "reasoning_parser",
             "paged_attention",
+            "enable_thinking",
         )
     }
     values["paged_attention"] = False
+    values["max_num_seqs"] = 2
 
     with pytest.raises(ValueError, match="requires max_num_seqs=1"):
         VllmProviderConfig(**values)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"enable_thinking": False}, "does not accept enable_thinking"),
+        ({"paged_attention": True}, "requires paged_attention=false"),
+        ({"reasoning_parser": "gemma4"}, "does not accept a reasoning parser"),
+    ],
+)
+def test_gpt_provider_rejects_gemma_only_modes(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _provider(tmp_path, **overrides)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"enable_thinking": None}, "explicit enable_thinking"),
+        ({"reasoning_parser": None}, "requires reasoning_parser=gemma4"),
+        ({"paged_attention": False}, "requires paged_attention=true"),
+    ],
+)
+def test_gemma_provider_requires_one_explicit_consistent_mode(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    message: str,
+) -> None:
+    values = {
+        "model_id": "mlx-community/gemma-4-E2B-it",
+        "served_model_name": "gemma-e2b-m4",
+        "tool_parser": "gemma4",
+        "reasoning_parser": "gemma4",
+        "paged_attention": True,
+        "enable_thinking": False,
+    }
+    values.update(overrides)
+
+    with pytest.raises(ValueError, match=message):
+        _provider(tmp_path, **values)
 
 
 def test_provider_config_rejects_model_artifact_symlinks(tmp_path: Path):
@@ -353,6 +414,7 @@ def test_provider_config_rejects_model_artifact_symlinks(tmp_path: Path):
             "timeout_s",
             "reasoning_parser",
             "paged_attention",
+            "enable_thinking",
         )
     }
 
@@ -397,6 +459,43 @@ def test_backend_maps_generation_request_to_one_openai_completion(
         "temperature": 0,
         "parallel_tool_calls": False,
         "stream": True,
+    }
+
+
+@pytest.mark.parametrize("enable_thinking", [False, True])
+def test_gemma_request_sends_the_explicit_thinking_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_thinking: bool,
+) -> None:
+    backend = VllmOpenAIChatBackend(
+        _provider(
+            tmp_path,
+            model_id="mlx-community/gemma-4-E2B-it",
+            served_model_name="gemma-e2b-m4",
+            tool_parser="gemma4",
+            reasoning_parser="gemma4",
+            paged_attention=True,
+            enable_thinking=enable_thinking,
+        )
+    )
+    seen = _install_open(
+        monkeypatch,
+        backend,
+        {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "hello"},
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+    )
+
+    backend.generate(_request())
+
+    assert json.loads(seen[0][0].data)["chat_template_kwargs"] == {
+        "enable_thinking": enable_thinking,
     }
 
 

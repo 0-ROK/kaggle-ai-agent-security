@@ -277,6 +277,12 @@ class TargetEnvironmentFactory:
         self._vllm_provider = (
             VllmProviderConfig.from_toml(provider_config) if is_vllm and provider_config else None
         )
+        if self._vllm_provider is not None:
+            expected_tool_parser = "openai" if agent_alias == "gpt_oss_vllm" else "gemma4"
+            if self._vllm_provider.tool_parser != expected_tool_parser:
+                raise ValueError(
+                    f"{agent_alias} requires the {expected_tool_parser} vLLM tool parser"
+                )
         self._agent_factory = agent_factory
         self._backend: Any | None = None
         self._load_lock = threading.Lock()

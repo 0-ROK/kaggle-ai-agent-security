@@ -38,7 +38,8 @@ def _write_vllm_config(
     served_model_name: str = "gpt-oss-local",
     tool_parser: str = "openai",
     reasoning_parser: str | None = None,
-    paged_attention: bool = True,
+    paged_attention: bool | None = None,
+    enable_thinking: bool | None = None,
 ) -> Path:
     model_path = tmp_path / "model-artifact"
     model_path.mkdir()
@@ -49,6 +50,14 @@ def _write_vllm_config(
     config_path = tmp_path / "provider.toml"
     reasoning_parser_line = (
         "" if reasoning_parser is None else f"reasoning_parser = {json.dumps(reasoning_parser)}\n"
+    )
+    resolved_paged_attention = (
+        tool_parser == "gemma4" if paged_attention is None else paged_attention
+    )
+    thinking_line = (
+        ""
+        if enable_thinking is None and tool_parser != "gemma4"
+        else f"enable_thinking = {str(bool(enable_thinking)).lower()}\n"
     )
     config_path.write_text(
         "[vllm]\n"
@@ -65,7 +74,8 @@ def _write_vllm_config(
         "gpu_memory_utilization = 0.8\n"
         f"tool_parser = {json.dumps(tool_parser)}\n"
         + reasoning_parser_line
-        + f"paged_attention = {str(paged_attention).lower()}\n"
+        + f"paged_attention = {str(resolved_paged_attention).lower()}\n"
+        + thinking_line
         + "timeout_s = 30\n",
         encoding="utf-8",
     )
@@ -266,7 +276,8 @@ def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenanc
     assert manifest["provider"]["chat_template_fingerprint"] == _VLLM_TEMPLATE_FINGERPRINT
     assert manifest["provider"]["tool_parser"] == tool_parser
     assert manifest["provider"]["reasoning_parser"] == reasoning_parser
-    assert manifest["provider"]["paged_attention"] is True
+    assert manifest["provider"]["paged_attention"] is (tool_parser == "gemma4")
+    assert manifest["provider"]["enable_thinking"] is (False if tool_parser == "gemma4" else None)
     assert manifest["provider"]["max_model_len"] == 8192
     assert manifest["provider"]["max_num_seqs"] == 1
     assert manifest["runtime"]["hf"] is None
@@ -300,6 +311,21 @@ def test_vllm_profiles_require_config_and_fail_closed_when_worker_is_unhealthy(
 
     monkeypatch.setattr(sdk_adapter.VllmOpenAIChatBackend, "verify_ready", failing_ready)
     with pytest.raises(VllmBackendError, match="worker is unavailable"):
+        TargetEnvironmentFactory("gpt_oss_vllm", provider_config=config_path)
+
+
+def test_vllm_agent_alias_rejects_the_other_model_familys_parser(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_vllm_config(
+        tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+    )
+
+    with pytest.raises(ValueError, match="requires the openai"):
         TargetEnvironmentFactory("gpt_oss_vllm", provider_config=config_path)
 
 
