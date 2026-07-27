@@ -23,7 +23,7 @@ from lab.shared.protocol import resolve_token
 from lab.target.inference import VllmProviderConfig, load_vllm_provider_config
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?<!\S)/[^\s'\"`]+")
-DEFAULT_RUNTIME_ROOT = Path.home() / "Library" / "Application Support" / "aicomp-vllm"
+RUNTIME_BASE = Path.home() / "Library" / "Application Support" / "aicomp-vllm"
 DEFAULT_PYTHON = Path("/opt/homebrew/bin/python3.12")
 
 
@@ -42,10 +42,15 @@ class PinnedRuntime:
 
 
 PINNED_RUNTIME = PinnedRuntime(
-    metal_tag="v0.2.0-20260601-072909",
-    metal_revision="55a97b9a7b3dd84c69e91fb1872abcb769336070",
-    vllm_tag="v0.22.0",
-    vllm_revision="0b3ba88f165976e77ca5e6a7a3f5bba4562b80af",
+    metal_tag="v0.3.0.dev20260720073658",
+    metal_revision="12ee1691958b27aeb387ab6a4bfa81977e52976a",
+    vllm_tag="v0.25.1",
+    vllm_revision="752a3a504485790a2e8491cacbb35c137339ad34",
+)
+DEFAULT_RUNTIME_ROOT = (
+    RUNTIME_BASE
+    / "runtimes"
+    / (f"vllm-metal-{PINNED_RUNTIME.metal_tag}-vllm-{PINNED_RUNTIME.vllm_tag}")
 )
 
 

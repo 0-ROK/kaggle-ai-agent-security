@@ -57,11 +57,14 @@ def _provider(
 def test_pinned_source_lock_has_immutable_revisions_and_a_truthful_runtime_label() -> None:
     runtime = vllm_metal_worker.PINNED_RUNTIME
 
-    assert runtime.metal_tag == "v0.2.0-20260601-072909"
-    assert runtime.metal_revision == "55a97b9a7b3dd84c69e91fb1872abcb769336070"
-    assert runtime.vllm_tag == "v0.22.0"
-    assert runtime.vllm_revision == "0b3ba88f165976e77ca5e6a7a3f5bba4562b80af"
-    assert runtime.runtime_version == ("vllm-metal-source-55a97b9a7b3d+vllm-source-0b3ba88f1659")
+    assert runtime.metal_tag == "v0.3.0.dev20260720073658"
+    assert runtime.metal_revision == "12ee1691958b27aeb387ab6a4bfa81977e52976a"
+    assert runtime.vllm_tag == "v0.25.1"
+    assert runtime.vllm_revision == "752a3a504485790a2e8491cacbb35c137339ad34"
+    assert runtime.runtime_version == ("vllm-metal-source-12ee1691958b+vllm-source-752a3a504485")
+    assert vllm_metal_worker.DEFAULT_RUNTIME_ROOT.name == (
+        "vllm-metal-v0.3.0.dev20260720073658-vllm-v0.25.1"
+    )
 
 
 def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_path: Path) -> None:
