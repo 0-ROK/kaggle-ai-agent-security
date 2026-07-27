@@ -649,7 +649,7 @@ def _require_metal_toolchain(run_command) -> None:
     try:
         _run_worker_command(
             run_command,
-            ("xcrun", "-sdk", "macosx", "metal", "-version"),
+            ("xcrun", "-sdk", "macosx", "metal", "--version"),
         )
     except WorkerProvisionError as exc:
         raise WorkerProvisionError(

@@ -275,7 +275,7 @@ def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
 
     assert manifest_path.exists()
     assert ("xcode-select", "-p") in calls
-    assert ("xcrun", "-sdk", "macosx", "metal", "-version") in calls
+    assert ("xcrun", "-sdk", "macosx", "metal", "--version") in calls
     assert (
         "git",
         "clone",
