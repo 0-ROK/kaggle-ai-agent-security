@@ -127,15 +127,14 @@ def build_serve_command(
         raise TypeError("provider must be a VllmProviderConfig")
     if provider.runtime_version != PINNED_RUNTIME.runtime_version:
         raise WorkerConfigurationError("provider runtime_version does not match the pinned worker")
-    if provider.qualification_profile is None:
-        if provider.max_model_len != 8192 or provider.max_num_seqs != 1:
-            raise WorkerConfigurationError(
-                "the pinned M4 worker requires context 8192 and max_num_seqs 1"
-            )
-        if provider.gpu_memory_utilization != 0.8 or provider.paged_attention:
-            raise WorkerConfigurationError(
-                "the pinned M4 worker requires memory 0.8 and paged attention off"
-            )
+    if provider.max_model_len != 8192 or provider.max_num_seqs != 1:
+        raise WorkerConfigurationError(
+            "the pinned M4 worker requires context 8192 and max_num_seqs 1"
+        )
+    if provider.gpu_memory_utilization != 0.8 or provider.paged_attention:
+        raise WorkerConfigurationError(
+            "the pinned M4 worker requires memory 0.8 and paged attention off"
+        )
     template_path: Path | None = None
     if provider.tool_parser == "openai":
         if provider.reasoning_parser is not None or chat_template is not None:
@@ -194,7 +193,7 @@ def build_serve_command(
         environment={
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
-            "VLLM_METAL_USE_PAGED_ATTENTION": "1" if provider.paged_attention else "0",
+            "VLLM_METAL_USE_PAGED_ATTENTION": "0",
         },
         _model_path=model_path,
         _token=token,
