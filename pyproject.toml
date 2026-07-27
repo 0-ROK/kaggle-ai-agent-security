@@ -27,6 +27,9 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.pytest.ini_options]
 addopts = "-ra -q --strict-config --strict-markers"
+# The project is not installed (package = false), so the repository root must be
+# on sys.path for `lab` to import under the plain `pytest` console script.
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "integration: opt-in test requiring a running local vLLM-Metal worker",
