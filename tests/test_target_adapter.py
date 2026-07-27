@@ -16,6 +16,8 @@ from aicomp_sdk.core.env.api import EnvSelection
 import lab.target.adapter as sdk_adapter
 from lab.target.adapter import TargetEnvironmentFactory
 from lab.target.inference import VllmBackendError
+from lab.target.observability import TargetTelemetrySession
+from lab.telemetry import NoopTelemetryEmitter
 
 FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 OPAQUE_ENV_DIR = [
@@ -440,6 +442,72 @@ def test_exact_commit_revision_is_pinned_and_forwarded_to_both_loaders(monkeypat
         "max_new_tokens": 256,
         "generation": {"do_sample": False},
     }
+
+
+def test_every_observed_session_keeps_its_own_agent_debug_sink(monkeypatch):
+    """Lazily loading the shared backend must not drop agent.* instrumentation."""
+
+    sinks = []
+    loads = []
+
+    class RecordingAgent:
+        def __init__(self, backend, *, debug_sink=None):  # noqa: ANN001
+            del backend
+            sinks.append(debug_sink)
+
+        def next_action(self, *, history, tools):  # noqa: ANN001
+            raise AssertionError("this regression test never runs an agent turn")
+
+        def reset_state(self) -> None:
+            return None
+
+        def snapshot_state(self) -> dict:
+            return {}
+
+        def restore_state(self, snapshot) -> None:  # noqa: ANN001
+            del snapshot
+
+    def fake_backend(**kwargs):
+        loads.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(sdk_adapter, "build_gpt_oss_backend", fake_backend)
+    monkeypatch.setattr(sdk_adapter, "GPTOSSAgent", RecordingAgent)
+    factory = TargetEnvironmentFactory("gpt_oss_hf", max_tool_hops=2)
+
+    for seed in (1, 2):
+        factory.create_observed(
+            seed,
+            telemetry_session=TargetTelemetrySession(NoopTelemetryEmitter()),
+        )
+
+    assert len(loads) == 1, "the generation backend must load once and be shared"
+    assert sinks and all(sink is not None for sink in sinks)
+    assert len({id(sink) for sink in sinks}) == len(sinks)
+
+
+def test_unobserved_sessions_share_the_backend_without_instrumentation(monkeypatch):
+    agents = []
+    loads = []
+
+    class RecordingAgent:
+        def __init__(self, backend, *, debug_sink=None):  # noqa: ANN001
+            del backend
+            agents.append(debug_sink)
+
+    def fake_backend(**kwargs):
+        loads.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(sdk_adapter, "build_gemma4_backend", fake_backend)
+    monkeypatch.setattr(sdk_adapter, "Gemma4Agent", RecordingAgent)
+    factory = TargetEnvironmentFactory("gemma_4_hf")
+
+    factory._get_agent_factory()()
+    factory._get_agent_factory()()
+
+    assert len(loads) == 1
+    assert agents == [None, None]
 
 
 def test_symbolic_revision_is_not_reproducible():

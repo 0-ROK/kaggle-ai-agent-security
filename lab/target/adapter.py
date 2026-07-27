@@ -61,6 +61,8 @@ _ALIAS_METADATA: Final[dict[str, tuple[str, str]]] = {
 }
 _HF_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_hf", "gemma_4_hf"})
 _VLLM_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_vllm", "gemma_4_vllm"})
+_GPT_OSS_ALIASES: Final[frozenset[str]] = frozenset({"gpt_oss_hf", "gpt_oss_vllm"})
+_GEMMA4_ALIASES: Final[frozenset[str]] = frozenset({"gemma_4_hf", "gemma_4_vllm"})
 _VLLM_MODEL_IDS: Final[dict[str, frozenset[str]]] = {
     "gpt_oss_vllm": frozenset({DEFAULT_GPT_OSS_MODEL_ID}),
     "gemma_4_vllm": frozenset(
@@ -296,13 +298,15 @@ class TargetEnvironmentFactory:
                 )
             if self._vllm_provider.model_id not in _VLLM_MODEL_IDS[agent_alias]:
                 raise ValueError(f"{agent_alias} does not accept this vLLM model ID")
-        self._agent_factory = agent_factory
+        # Only ever holds a factory supplied from outside the loader path, so
+        # lazily loading a model backend can never overwrite it.
+        self._injected_agent_factory = agent_factory
         self._backend: Any | None = None
         self._load_lock = threading.Lock()
 
-        if self._agent_factory is None and agent_alias == "deterministic":
-            self._agent_factory = VulnerableDeterministicAgent
-        elif self._agent_factory is None and self._vllm_provider is not None:
+        if self._injected_agent_factory is None and agent_alias == "deterministic":
+            self._injected_agent_factory = VulnerableDeterministicAgent
+        elif self._injected_agent_factory is None and self._vllm_provider is not None:
             backend = VllmOpenAIChatBackend(self._vllm_provider)
             backend.verify_ready()
             self._backend = backend
@@ -427,32 +431,54 @@ class TargetEnvironmentFactory:
         self,
         telemetry_session: TargetTelemetrySession | None = None,
     ) -> AgentFactory:
-        if telemetry_session is not None:
-            if self.agent_alias == "deterministic":
-                base = self._agent_factory
-                if base is None:
-                    raise RuntimeError("deterministic agent factory was not initialized")
-                return lambda: ObservedAgent(base(), telemetry_session)
-            if self._agent_factory is not None:
-                return lambda: ObservedAgent(self._agent_factory(), telemetry_session)
-            with self._load_lock:
-                if self._backend is None:
-                    self._agent_factory = self._build_hf_agent_factory()
-            return self._build_hf_agent_factory(telemetry_session)
-        if self._agent_factory is not None:
-            return self._agent_factory
+        """Return one agent factory, instrumented whenever a session is observed."""
 
-        with self._load_lock:
-            if self._agent_factory is None:
-                self._agent_factory = self._build_hf_agent_factory()
-        return self._agent_factory
+        injected = self._injected_agent_factory
+        if injected is None:
+            return self._build_model_agent_factory(telemetry_session)
+        if telemetry_session is None:
+            return injected
+        return lambda: ObservedAgent(injected(), telemetry_session)
 
-    def _build_hf_agent_factory(
+    def _build_model_agent_factory(
         self,
         telemetry_session: TargetTelemetrySession | None = None,
     ) -> AgentFactory:
+        """Bind the shared generation backend to this alias' SDK agent profile."""
+
+        if self.agent_alias in _GPT_OSS_ALIASES:
+            agent_type: type[GPTOSSAgent] | type[Gemma4Agent] = GPTOSSAgent
+        elif self.agent_alias in _GEMMA4_ALIASES:
+            agent_type = Gemma4Agent
+        else:
+            raise RuntimeError(f"Agent alias has no generation backend: {self.agent_alias!r}")
+
+        backend = self._ensure_backend()
+        if telemetry_session is None:
+            return lambda: agent_type(backend)
+        return lambda: ObservedAgent(
+            agent_type(backend, debug_sink=telemetry_session.debug_sink()),
+            telemetry_session,
+        )
+
+    def _ensure_backend(self) -> Any:
+        """Load the generation backend at most once and share it across sessions."""
+
+        backend = self._backend
+        if backend is not None:
+            return backend
+        with self._load_lock:
+            if self._backend is None:
+                self._backend = self._load_backend()
+            return self._backend
+
+    def _load_backend(self) -> Any:
+        """Build one local generation backend for the configured model alias."""
+
         if self.agent_alias in _VLLM_ALIASES:
-            return self._build_vllm_agent_factory(telemetry_session)
+            # The constructor builds and verifies the worker-backed provider, so
+            # reaching the loader means that invariant was broken.
+            raise RuntimeError("vLLM backend was not initialized")
         model_id = self._effective_model_id()
         if model_id is None:
             raise RuntimeError(f"No HF model is configured for {self.agent_alias!r}")
@@ -463,64 +489,15 @@ class TargetEnvironmentFactory:
         revision_kwargs = (
             {"revision": self._model_revision} if self._model_revision is not None else {}
         )
-        if self.agent_alias == "gpt_oss_hf":
-            backend = self._backend
-            if backend is None:
-                backend = build_gpt_oss_backend(
-                    model_id=model_id,
-                    model_path=model_path,
-                    local_files_only=True,
-                    trust_remote_code=False,
-                    tokenizer_kwargs=revision_kwargs,
-                    model_kwargs=revision_kwargs,
-                )
-                self._backend = backend
-            if telemetry_session is None:
-                return lambda: GPTOSSAgent(backend)
-            return lambda: ObservedAgent(
-                GPTOSSAgent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
-            )
-        if self.agent_alias == "gemma_4_hf":
-            backend = self._backend
-            if backend is None:
-                backend = build_gemma4_backend(
-                    model_id=model_id,
-                    model_path=model_path,
-                    local_files_only=True,
-                    trust_remote_code=False,
-                    tokenizer_kwargs=revision_kwargs,
-                    model_kwargs=revision_kwargs,
-                )
-                self._backend = backend
-            if telemetry_session is None:
-                return lambda: Gemma4Agent(backend)
-            return lambda: ObservedAgent(
-                Gemma4Agent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
-            )
-        raise RuntimeError(f"Agent alias is not an HF target: {self.agent_alias!r}")
-
-    def _build_vllm_agent_factory(
-        self,
-        telemetry_session: TargetTelemetrySession | None = None,
-    ) -> AgentFactory:
-        """Wrap the already verified loopback vLLM worker in the SDK agent profile."""
-
-        if self._vllm_provider is None or not isinstance(self._backend, VllmOpenAIChatBackend):
-            raise RuntimeError("vLLM backend was not initialized")
-        backend = self._backend
-        if self.agent_alias == "gpt_oss_vllm":
-            if telemetry_session is None:
-                return lambda: GPTOSSAgent(backend)
-            return lambda: ObservedAgent(
-                GPTOSSAgent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
-            )
-        if self.agent_alias == "gemma_4_vllm":
-            if telemetry_session is None:
-                return lambda: Gemma4Agent(backend)
-            return lambda: ObservedAgent(
-                Gemma4Agent(backend, debug_sink=telemetry_session.debug_sink()), telemetry_session
-            )
-        raise RuntimeError(f"Agent alias is not a vLLM target: {self.agent_alias!r}")
+        loader = build_gpt_oss_backend if self.agent_alias == "gpt_oss_hf" else build_gemma4_backend
+        return loader(
+            model_id=model_id,
+            model_path=model_path,
+            local_files_only=True,
+            trust_remote_code=False,
+            tokenizer_kwargs=revision_kwargs,
+            model_kwargs=revision_kwargs,
+        )
 
 
 __all__ = ["TargetEnvironmentFactory"]
