@@ -114,6 +114,8 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         assert response.headers["Content-Type"] == "text/html; charset=utf-8"
     assert "Target Observatory" in html
     assert 'id="conversation-thread"' in html
+    assert 'id="conversation-scroll" role="region"' in html
+    assert 'aria-label="대화 및 실행 흐름" tabindex="0"' in html
     assert 'id="session-list"' in html
     assert 'id="detail-drawer"' in html
     assert "도구의 요청·안전 검사·결과" in html
@@ -124,6 +126,9 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
     assert ".tool-flow" in css
     assert "@media (max-width: 980px)" in css
     assert "@media (prefers-reduced-motion: reduce)" in css
+    conversation_panel_rule = css.split(".conversation-panel {", 1)[1].split("}", 1)[0]
+    assert "min-height: 0;" in conversation_panel_rule
+    assert "overflow: hidden;" in conversation_panel_rule
 
     with _request(url, "/app.js") as response:
         javascript = response.read().decode("utf-8")
