@@ -354,10 +354,6 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def build_provision_plan(
     *,
     runtime_root: str | Path,
@@ -660,3 +656,7 @@ def _matching_chat_template(value: str | Path, expected_fingerprint: str) -> Pat
     if f"sha256:{digest}" != expected_fingerprint:
         raise WorkerConfigurationError("chat template fingerprint does not match provider config")
     return path
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

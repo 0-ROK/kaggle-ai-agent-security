@@ -346,3 +346,25 @@ def test_cli_script_help_runs_from_the_repository_root() -> None:
     assert result.returncode == 0
     assert "provision" in result.stdout
     assert "serve" in result.stdout
+
+
+def test_cli_script_resolves_provision_helper_before_dispatch(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "tools/vllm_metal_worker.py",
+            "--runtime-root",
+            str(tmp_path / "runtime"),
+            "provision",
+            "--python",
+            sys.executable,
+        ],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "worker requires native arm64 Python 3.12" in result.stderr
+    assert "NameError" not in result.stderr
