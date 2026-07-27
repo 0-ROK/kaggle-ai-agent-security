@@ -1,0 +1,333 @@
+"""Contracts for the separately managed pinned vLLM-Metal worker."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from lab.target.inference import VllmProviderConfig
+from tools import vllm_metal_worker
+
+TOKEN = "Abcdefghijklmnopqrstuvwxyz0123456789-_Token"
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+TEMPLATE_FINGERPRINT = "sha256:" + "a" * 64
+
+
+def _provider(
+    tmp_path: Path,
+    *,
+    model_id: str = "openai/gpt-oss-20b",
+    served_model_name: str = "gpt-oss-m4",
+    tool_parser: str = "openai",
+    reasoning_parser: str | None = None,
+    template_fingerprint: str = TEMPLATE_FINGERPRINT,
+) -> VllmProviderConfig:
+    model_path = tmp_path / "artifact"
+    model_path.mkdir()
+    (model_path / "config.json").write_text("{}", encoding="utf-8")
+    token_file = tmp_path / "worker.token"
+    token_file.write_text(f"{TOKEN}\n", encoding="utf-8")
+    token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    return VllmProviderConfig(
+        model_id=model_id,
+        model_path=model_path,
+        model_revision=REVISION,
+        served_model_name=served_model_name,
+        endpoint="http://127.0.0.1:8000",
+        token_file=token_file,
+        runtime_version=vllm_metal_worker.PINNED_RUNTIME.runtime_version,
+        chat_template_fingerprint=template_fingerprint,
+        max_model_len=8192,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.8,
+        tool_parser=tool_parser,
+        timeout_s=300,
+        reasoning_parser=reasoning_parser,
+        paged_attention=False,
+    )
+
+
+def test_pinned_source_lock_has_immutable_revisions_and_a_truthful_runtime_label() -> None:
+    runtime = vllm_metal_worker.PINNED_RUNTIME
+
+    assert runtime.metal_tag == "v0.2.0-20260601-072909"
+    assert runtime.metal_revision == "55a97b9a7b3dd84c69e91fb1872abcb769336070"
+    assert runtime.vllm_tag == "v0.22.0"
+    assert runtime.vllm_revision == "0b3ba88f165976e77ca5e6a7a3f5bba4562b80af"
+    assert runtime.runtime_version == ("vllm-metal-source-55a97b9a7b3d+vllm-source-0b3ba88f1659")
+
+
+def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_path: Path) -> None:
+    provider = _provider(tmp_path)
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+    )
+
+    assert command.argv == (
+        str(tmp_path / "runtime" / "worker-venv" / "bin" / "vllm"),
+        "serve",
+        str(provider.model_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--served-model-name",
+        "gpt-oss-m4",
+        "--api-key",
+        TOKEN,
+        "--max-model-len",
+        "8192",
+        "--max-num-seqs",
+        "1",
+        "--gpu-memory-utilization",
+        "0.8",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "openai",
+        "--disable-log-requests",
+        "--disable-uvicorn-access-log",
+    )
+    assert command.environment == {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "VLLM_METAL_USE_PAGED_ATTENTION": "0",
+    }
+    rendered = command.redacted()
+    assert TOKEN not in rendered
+    assert str(provider.model_path) not in rendered
+    assert "<api-key>" in rendered
+    assert "<model-artifact>" in rendered
+
+
+def test_gemma_serve_requires_a_matching_private_template_and_redacts_its_path(
+    tmp_path: Path,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    template_fingerprint = f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}"
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=template_fingerprint,
+    )
+
+    with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match="chat template"):
+        vllm_metal_worker.build_serve_command(provider, runtime_root=tmp_path / "runtime")
+
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+        chat_template=template,
+    )
+
+    assert command.argv[-4:] == ("--reasoning-parser", "gemma4", "--chat-template", str(template))
+    assert str(template) not in command.redacted()
+    assert "<chat-template>" in command.redacted()
+
+
+def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
+    tmp_path: Path,
+) -> None:
+    plan = vllm_metal_worker.build_provision_plan(
+        runtime_root=tmp_path / "runtime",
+        python_executable=Path("/opt/homebrew/bin/python3.12"),
+    )
+
+    rendered = "\n".join(command.redacted() for command in plan).replace("'", "")
+    assert "vllm-metal==" not in rendered
+    assert "git clone --no-checkout https://github.com/vllm-project/vllm-metal.git" in rendered
+    assert "git clone --no-checkout https://github.com/vllm-project/vllm.git" in rendered
+    assert (
+        f"git -C <build-dir>/vllm-metal checkout --detach {vllm_metal_worker.PINNED_RUNTIME.metal_revision}"
+        in rendered
+    )
+    assert (
+        f"git -C <build-dir>/vllm checkout --detach {vllm_metal_worker.PINNED_RUNTIME.vllm_revision}"
+        in rendered
+    )
+    assert "uv pip install --python <worker-python> -r requirements/cpu.txt" in rendered
+    assert "uv pip install --python <worker-python> ." in rendered
+    assert "--exclude-newer" not in rendered
+
+
+def test_runtime_manifest_is_private_redacted_and_prevents_an_overwrite(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+
+    manifest_path = vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+    )
+
+    assert manifest_path == runtime_root / "runtime" / "worker-runtime.json"
+    assert stat.S_IMODE(os.stat(manifest_path.parent).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(manifest_path).st_mode) == 0o600
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload == {
+        "schema_version": 1,
+        "runtime_version": vllm_metal_worker.PINNED_RUNTIME.runtime_version,
+        "metal_revision": vllm_metal_worker.PINNED_RUNTIME.metal_revision,
+        "vllm_revision": vllm_metal_worker.PINNED_RUNTIME.vllm_revision,
+        "python_version": "3.12.13",
+        "architecture": "arm64",
+        "pip_check": "ok",
+    }
+    assert str(runtime_root) not in manifest_path.read_text(encoding="utf-8")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="already exists"):
+        vllm_metal_worker.write_runtime_manifest(
+            runtime_root,
+            python_version="3.12.13",
+            architecture="arm64",
+            pip_check="ok",
+        )
+
+
+def test_provision_refuses_an_existing_runtime_manifest_before_running_commands(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    manifest_directory = runtime_root / "runtime"
+    manifest_directory.mkdir(parents=True)
+    (manifest_directory / "worker-runtime.json").write_text("{}", encoding="utf-8")
+    calls: list[tuple[str, ...]] = []
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        calls.append(tuple(argv))
+        raise AssertionError("provision must not execute after the manifest collision")
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="already exists"):
+        vllm_metal_worker.provision_runtime(
+            runtime_root=runtime_root,
+            python_executable=Path("/opt/homebrew/bin/python3.12"),
+            run_command=run_command,
+        )
+
+    assert calls == []
+
+
+def test_provision_runs_pinned_build_and_records_only_verified_runtime_facts(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    bootstrap_python = Path("/opt/homebrew/bin/python3.12")
+    calls: list[tuple[str, ...]] = []
+
+    def run_command(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        values = tuple(argv)
+        calls.append(values)
+        stdout = ""
+        if values[-2:] == ("rev-parse", "HEAD"):
+            stdout = (
+                f"{vllm_metal_worker.PINNED_RUNTIME.metal_revision}\n"
+                if values[2].endswith("vllm-metal")
+                else f"{vllm_metal_worker.PINNED_RUNTIME.vllm_revision}\n"
+            )
+        elif values[0] in {
+            str(bootstrap_python),
+            str(runtime_root / "worker-venv" / "bin" / "python"),
+        }:
+            stdout = '{"python_version":"3.12.13","architecture":"arm64"}\n'
+        return subprocess.CompletedProcess(values, 0, stdout=stdout, stderr="")
+
+    manifest_path = vllm_metal_worker.provision_runtime(
+        runtime_root=runtime_root,
+        python_executable=bootstrap_python,
+        run_command=run_command,
+    )
+
+    assert manifest_path.exists()
+    assert ("xcode-select", "-p") in calls
+    assert (
+        "git",
+        "clone",
+        "--no-checkout",
+        "https://github.com/vllm-project/vllm-metal.git",
+        str(runtime_root / "build" / "vllm-metal"),
+    ) in calls
+    assert (
+        "uv",
+        "pip",
+        "check",
+        "--python",
+        str(runtime_root / "worker-venv" / "bin" / "python"),
+    ) in calls
+    assert all("vllm-metal==" not in " ".join(command) for command in calls)
+
+
+def test_worker_log_redaction_removes_model_template_and_api_key(tmp_path: Path) -> None:
+    provider = _provider(tmp_path)
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+    )
+    raw = f"loading {provider.model_path} with key {TOKEN} from /private/worker.toml"
+
+    redacted = vllm_metal_worker.redact_worker_log_line(raw, command)
+
+    assert str(provider.model_path) not in redacted
+    assert TOKEN not in redacted
+    assert "/private/worker.toml" not in redacted
+    assert "<model-artifact>" in redacted
+    assert "<api-key>" in redacted
+    assert "<absolute-path>" in redacted
+
+
+def test_run_worker_persists_only_a_private_redacted_log(tmp_path: Path) -> None:
+    provider = _provider(tmp_path)
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+    )
+    calls: list[tuple[str, ...]] = []
+
+    class FakeProcess:
+        stdout = iter([f"loading {provider.model_path} with key {TOKEN}\n"])
+
+        def wait(self) -> int:
+            return 0
+
+    def popen_factory(argv, **kwargs):  # noqa: ANN001, ANN202
+        del kwargs
+        calls.append(tuple(argv))
+        return FakeProcess()
+
+    log_path = vllm_metal_worker.run_worker(
+        command,
+        runtime_root=tmp_path / "runtime",
+        popen_factory=popen_factory,
+    )
+
+    assert calls == [command.argv]
+    assert stat.S_IMODE(os.stat(log_path.parent).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(log_path).st_mode) == 0o600
+    contents = log_path.read_text(encoding="utf-8")
+    assert str(provider.model_path) not in contents
+    assert TOKEN not in contents
+    assert "<model-artifact>" in contents
+    assert "<api-key>" in contents
+
+
+def test_cli_exposes_separate_provision_and_serve_operations() -> None:
+    parser = vllm_metal_worker._build_parser()
+
+    provision = parser.parse_args(["provision"])
+    serve = parser.parse_args(["serve", "--provider-config", "private/gpt.toml"])
+
+    assert provision.operation == "provision"
+    assert serve.operation == "serve"
+    assert serve.provider_config == Path("private/gpt.toml")
+    assert serve.chat_template is None
