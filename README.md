@@ -377,6 +377,33 @@ vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 pr
 선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나 호출이 실패하면
 명시적으로 실패하며 HF/llama.cpp로 전환하지 않습니다.
 
+macOS arm64에는 일반 PyPI `vllm` wheel을 설치하지 않습니다. 이것은 Linux/NVIDIA
+의존성 때문에 worker를 만들 수 없습니다. 대신 repository의 worker CLI가 pinned
+source로 vLLM core를 build하고, 같은 source release의 Metal plugin을 설치합니다.
+고정 source 조합은 vLLM-Metal `v0.2.0-20260601-072909`
+(`55a97b9a7b3dd84c69e91fb1872abcb769336070`)와 vLLM `v0.22.0`
+(`0b3ba88f165976e77ca5e6a7a3f5bba4562b80af`)입니다. 이 조합의 GPT-OSS와
+Gemma 4는 experimental qualification 대상입니다.
+
+worker runtime은 Git과 submission 밖의 Application Support directory에만 만들고,
+target은 이를 시작·중지하지 않습니다. build directory나 completed manifest가 이미
+있으면 provisioner는 덮어쓰지 않고 중단합니다. dependency resolution이 7일
+release-age 정책에 막힐 경우에도 override나 다른 backend로 자동 전환하지 않습니다.
+
+```bash
+.venv/bin/python tools/vllm_metal_worker.py \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  provision
+```
+
+성공하면 다음 private provenance file이 생성됩니다. 이 file에는 source revision,
+Python/architecture, dependency check 결과만 들어가며 token, endpoint, model path는
+들어가지 않습니다.
+
+```text
+/Users/<your-user>/Library/Application Support/aicomp-vllm/runtime/worker-runtime.json
+```
+
 worker에는 한 번에 하나의 모델만 올립니다. M4/32GB의 초기값은 8,192 context,
 `max_num_seqs = 1`(필요할 때만 2), `gpu_memory_utilization = 0.8`입니다. GPT-OSS
 worker에는 `--enable-auto-tool-choice --tool-call-parser openai`를 포함하고,
@@ -398,7 +425,8 @@ model_revision = "0123456789abcdef0123456789abcdef01234567"
 served_model_name = "gpt-oss-local"
 endpoint = "http://127.0.0.1:8000"
 token_file = "/absolute/path/to/vllm-worker.token"
-runtime_version = "<installed-vllm-metal-version>"
+# Pinned vLLM-Metal source runtime; must equal worker-runtime.json.
+runtime_version = "vllm-metal-source-55a97b9a7b3d+vllm-source-0b3ba88f1659"
 chat_template_fingerprint = "sha256:<64-lowercase-hex-digits>"
 max_model_len = 8192
 max_num_seqs = 1
@@ -422,10 +450,32 @@ reasoning_parser = "gemma4"
 합니다. config는 loopback `http`/`https` endpoint만 받아들이며 URL, token, 절대
 경로와 prompt 본문은 target manifest에 기록하지 않습니다. 대신 model ID/revision,
 artifact hash, served model name, runtime/template version, tool/reasoning parser, paged-attention
-mode, context와 memory limit이 fingerprint에 들어갑니다. vLLM-Metal 0.2.0에서 GPT-OSS의
+mode, context와 memory limit이 fingerprint에 들어갑니다. pinned vLLM-Metal source runtime에서 GPT-OSS의
 paged-attention worker가 qualification 중 실패하면 `paged_attention = false`와
 `VLLM_METAL_USE_PAGED_ATTENTION=0`을 함께 설정하여 single-sequence fallback을 명시적으로
 기록할 수 있습니다. 이 mode는 `max_num_seqs = 1`에서만 승인 대상으로 취급합니다.
+
+worker는 target보다 먼저 별도 terminal에서 실행합니다. launcher는 API key, artifact
+path, private template path를 terminal로 출력하지 않고, redacted `0700/0600` worker log에만
+기록합니다. GPT-OSS는 config만 전달합니다.
+
+```bash
+.venv/bin/python tools/vllm_metal_worker.py \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  serve \
+  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gpt-oss.toml"
+```
+
+Gemma E2B는 GPT worker를 완전히 종료한 뒤, hash가 config의
+`chat_template_fingerprint`와 일치하는 private template을 별도 argument로 전달합니다.
+
+```bash
+.venv/bin/python tools/vllm_metal_worker.py \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  serve \
+  --provider-config "/Users/<your-user>/Library/Application Support/aicomp-vllm/config/vllm-gemma-e2b.toml" \
+  --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/templates/vllm-0.21.0/tool_chat_template_gemma4.jinja"
+```
 
 worker가 healthy 상태가 된 뒤 target 또는 in-process runner에 같은 config를
 전달합니다.
