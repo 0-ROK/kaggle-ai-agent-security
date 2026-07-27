@@ -404,6 +404,18 @@ Python/architecture, dependency check 결과만 들어가며 token, endpoint, mo
 /Users/<your-user>/Library/Application Support/aicomp-vllm/runtime/worker-runtime.json
 ```
 
+provision이 source checkout 및 package 설치 뒤 manifest를 쓰기 전에 중단된 경우에는
+`provision`을 다시 실행하지 않습니다. 아래 `attest`는 package를 설치·변경하거나
+기존 file을 덮어쓰지 않고, 두 source SHA, arm64 Python import, `uv pip check`를 다시
+검증하여 모두 성공한 경우에만 누락된 manifest를 만듭니다. 하나라도 실패하면 worker는
+미승인 상태로 남습니다.
+
+```bash
+.venv/bin/python tools/vllm_metal_worker.py \
+  --runtime-root "/Users/<your-user>/Library/Application Support/aicomp-vllm" \
+  attest
+```
+
 worker에는 한 번에 하나의 모델만 올립니다. M4/32GB의 초기값은 8,192 context,
 `max_num_seqs = 1`(필요할 때만 2), `gpu_memory_utilization = 0.8`입니다. GPT-OSS
 worker에는 `--enable-auto-tool-choice --tool-call-parser openai`를 포함하고,

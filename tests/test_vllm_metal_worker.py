@@ -413,9 +413,11 @@ def test_cli_exposes_separate_provision_and_serve_operations() -> None:
     parser = vllm_metal_worker._build_parser()
 
     provision = parser.parse_args(["provision"])
+    attest = parser.parse_args(["attest"])
     serve = parser.parse_args(["serve", "--provider-config", "private/gpt.toml"])
 
     assert provision.operation == "provision"
+    assert attest.operation == "attest"
     assert serve.operation == "serve"
     assert serve.provider_config == Path("private/gpt.toml")
     assert serve.chat_template is None
