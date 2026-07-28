@@ -11,14 +11,21 @@ import {
   eventContext,
   eventPayload,
   familyForKind,
+  formatTargetSummary,
+  formatTurnIdentity,
   guardrailSummary,
   interactionModels,
   messageFromCompletion,
+  normalizeTargetManifest,
   previewRecord,
   recordStatus,
   safeObject,
   shortId,
   statusLabel,
+  TARGET_MANIFEST_KIND,
+  targetIdentityFromRecords,
+  targetIdentityFromRun,
+  targetManifestRecord,
   toolStatus,
 } from "../../lab/observer/static/model.js";
 
@@ -43,6 +50,33 @@ function record(kind, payload = {}, context = {}, occurredAt = "2026-07-27T00:00
 
 function interactionOf(records) {
   return buildInteraction({ id: INTERACTION, records, first: records[0], last: records.at(-1) });
+}
+
+const FINGERPRINT = `sha256:${"0123456789abcdef".repeat(4)}`;
+
+function targetManifest({
+  backendAlias = "hf_transformers",
+  model = {
+    id: "openai/gpt-oss-20b",
+    id_fingerprint: FINGERPRINT,
+  },
+  provider = null,
+  runtime = {
+    python_version: "3.12.8",
+    hf: {
+      transformers_version: "4.55.0",
+      torch_version: "2.7.1",
+    },
+  },
+  schemaVersion = 3,
+} = {}) {
+  return {
+    schema_version: schemaVersion,
+    backend_alias: backendAlias,
+    model,
+    provider,
+    runtime,
+  };
 }
 
 describe("event accessors", () => {
@@ -272,6 +306,216 @@ describe("event previews", () => {
   });
 });
 
+describe("target execution identity", () => {
+  it("normalizes every supported backend without mixing model and runtime provenance", () => {
+    const transformers = normalizeTargetManifest(targetManifest());
+    assert.equal(transformers.state, "ready");
+    assert.equal(transformers.modelKind, "public");
+    assert.equal(transformers.canonicalModel, "openai/gpt-oss-20b");
+    assert.equal(transformers.modelLabel, "openai/gpt-oss-20b");
+    assert.equal(transformers.modelTitle, "openai/gpt-oss-20b");
+    assert.equal(transformers.backendAlias, "hf_transformers");
+    assert.equal(transformers.frameworkLabel, "Hugging Face Transformers");
+    assert.equal(
+      transformers.frameworkTitle,
+      "Hugging Face Transformers (hf_transformers)",
+    );
+    assert.equal(transformers.runtimeLabel, "Transformers 4.55.0 · Torch 2.7.1");
+    assert.equal(transformers.runtimeTitle, transformers.runtimeLabel);
+    assert.equal(
+      transformers.compactLabel,
+      "openai/gpt-oss-20b → Hugging Face Transformers",
+    );
+    assert.match(transformers.searchText, /openai\/gpt-oss-20b/);
+    assert.match(transformers.searchText, /hf_transformers/);
+    assert.match(transformers.searchText, /Hugging Face Transformers/);
+
+    const processor = normalizeTargetManifest(targetManifest({
+      backendAlias: "hf_processor",
+    }));
+    assert.equal(processor.frameworkLabel, "Hugging Face Processor");
+
+    const vllm = normalizeTargetManifest(targetManifest({
+      backendAlias: "vllm_metal",
+      provider: { runtime_version: "vllm-metal-test" },
+      runtime: { python_version: "3.12.8", hf: null, vllm: {} },
+    }));
+    assert.equal(vllm.frameworkLabel, "vLLM-Metal");
+    assert.equal(vllm.runtimeLabel, "vllm-metal-test");
+
+    const deterministic = normalizeTargetManifest(targetManifest({
+      backendAlias: "deterministic_rules",
+      model: null,
+      runtime: { python_version: "3.12.8", hf: null },
+    }));
+    assert.equal(deterministic.modelKind, "none");
+    assert.equal(deterministic.canonicalModel, null);
+    assert.equal(deterministic.modelLabel, "모델 없음");
+    assert.equal(deterministic.frameworkLabel, "Deterministic rules");
+    assert.equal(deterministic.runtimeLabel, "Python 3.12.8");
+  });
+
+  it("shows only a shortened fingerprint for a private model", () => {
+    const identity = normalizeTargetManifest(targetManifest({
+      backendAlias: "hf_processor",
+      model: { id: null, id_fingerprint: FINGERPRINT },
+    }));
+
+    assert.equal(identity.state, "ready");
+    assert.equal(identity.modelKind, "private");
+    assert.equal(identity.canonicalModel, FINGERPRINT);
+    assert.equal(identity.modelLabel, "비공개 모델 · sha256:0123456789ab");
+    assert.match(identity.modelTitle, new RegExp(FINGERPRINT));
+    assert.ok(!identity.compactLabel.includes(FINGERPRINT));
+    assert.ok(identity.searchText.includes(FINGERPRINT));
+  });
+
+  it("distinguishes missing, malformed and unsupported provenance", () => {
+    const missing = normalizeTargetManifest(null);
+    assert.equal(missing.state, "missing");
+    assert.equal(missing.modelLabel, "미기록");
+    assert.equal(missing.frameworkLabel, "미기록");
+    assert.equal(missing.runtimeLabel, "미기록");
+
+    for (const malformed of [
+      [],
+      {},
+      targetManifest({ backendAlias: "unknown" }),
+      targetManifest({ backendAlias: "__proto__" }),
+      targetManifest({ backendAlias: "constructor" }),
+      targetManifest({ backendAlias: null }),
+      targetManifest({ backendAlias: " hf_transformers " }),
+      targetManifest({ model: null }),
+      targetManifest({ model: { id: " padded/model ", id_fingerprint: FINGERPRINT } }),
+      targetManifest({ model: { id: 7, id_fingerprint: FINGERPRINT } }),
+      targetManifest({ model: { id: null, id_fingerprint: "short" } }),
+      targetManifest({ runtime: null }),
+      targetManifest({ runtime: { hf: null } }),
+      targetManifest({ runtime: { hf: {} } }),
+      targetManifest({
+        backendAlias: "vllm_metal",
+        provider: null,
+        runtime: { python_version: "3.12.8", hf: null },
+      }),
+      targetManifest({
+        backendAlias: "vllm_metal",
+        provider: {},
+        runtime: { python_version: "3.12.8", hf: null },
+      }),
+      targetManifest({
+        backendAlias: "deterministic_rules",
+        runtime: { python_version: "", hf: null },
+      }),
+      targetManifest({
+        backendAlias: "deterministic_rules",
+        model: { id: "impossible", id_fingerprint: FINGERPRINT },
+        runtime: { python_version: "3.12.8", hf: null },
+      }),
+    ]) {
+      const identity = normalizeTargetManifest(malformed);
+      assert.equal(identity.state, "invalid");
+      assert.equal(identity.modelLabel, "표시 불가");
+      assert.equal(identity.frameworkLabel, "표시 불가");
+      assert.equal(identity.runtimeLabel, "표시 불가");
+    }
+
+    const unsupported = normalizeTargetManifest(targetManifest({ schemaVersion: 2 }));
+    assert.equal(unsupported.state, "unsupported");
+    assert.equal(unsupported.schemaVersion, 2);
+  });
+
+  it("formats one canonical compact summary for lists and headers", () => {
+    const ready = normalizeTargetManifest(targetManifest());
+    assert.deepEqual(formatTargetSummary(ready), {
+      text: "openai/gpt-oss-20b → Hugging Face Transformers",
+      title: "openai/gpt-oss-20b → Hugging Face Transformers (hf_transformers) · Transformers 4.55.0 · Torch 2.7.1",
+      state: "ready",
+    });
+    assert.deepEqual(formatTargetSummary(normalizeTargetManifest(null)), {
+      text: "실행 정보 미기록",
+      title: "이 run에는 target manifest가 기록되지 않았습니다.",
+      state: "missing",
+    });
+    assert.deepEqual(formatTargetSummary(normalizeTargetManifest({})), {
+      text: "실행 정보 표시 불가",
+      title: "target manifest 형식이 올바르지 않습니다.",
+      state: "invalid",
+    });
+    assert.deepEqual(
+      formatTargetSummary(normalizeTargetManifest(targetManifest({ schemaVersion: 4 }))),
+      {
+        text: "실행 정보 표시 불가",
+        title: "지원하지 않는 target manifest schema입니다.",
+        state: "unsupported",
+      },
+    );
+    assert.deepEqual(formatTargetSummary({ state: "future" }), {
+      text: "실행 정보 표시 불가",
+      title: "target manifest 형식이 올바르지 않습니다.",
+      state: "invalid",
+    });
+    assert.deepEqual(formatTargetSummary({ state: "__proto__" }), {
+      text: "실행 정보 표시 불가",
+      title: "target manifest 형식이 올바르지 않습니다.",
+      state: "invalid",
+    });
+  });
+
+  it("selects the first producer sequence even if storage arrival and validity disagree", () => {
+    const lateValid = record(
+      TARGET_MANIFEST_KIND,
+      targetManifest({ backendAlias: "hf_processor" }),
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    lateValid.event.sequence = 9;
+    const earliestInvalid = record(
+      TARGET_MANIFEST_KIND,
+      { schema_version: 3 },
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    earliestInvalid.event.sequence = 2;
+    const middleConflict = record(
+      TARGET_MANIFEST_KIND,
+      targetManifest({
+        backendAlias: "deterministic_rules",
+        model: null,
+        runtime: { python_version: "3.12.8", hf: null },
+      }),
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    middleConflict.event.sequence = 5;
+
+    assert.equal(
+      targetManifestRecord([lateValid, { event: { kind: "session.created" } }, earliestInvalid]),
+      earliestInvalid,
+    );
+    assert.equal(targetIdentityFromRecords([lateValid, earliestInvalid, middleConflict]).state, "invalid");
+    assert.equal(targetManifestRecord([]), null);
+    assert.equal(targetManifestRecord(null), null);
+    assert.equal(targetIdentityFromRecords([]).state, "missing");
+    assert.equal(targetIdentityFromRun({ target_manifest: lateValid.event.payload }).frameworkLabel,
+      "Hugging Face Processor");
+    assert.equal(targetIdentityFromRun({}).state, "missing");
+  });
+
+  it("uses stable arrival order only as a fallback for malformed producer sequences", () => {
+    const first = record(
+      TARGET_MANIFEST_KIND,
+      targetManifest(),
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    first.event.sequence = "bad";
+    const second = record(
+      TARGET_MANIFEST_KIND,
+      targetManifest({ backendAlias: "hf_processor" }),
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    second.event.sequence = null;
+
+    assert.equal(targetManifestRecord([first, second]), first);
+  });
+});
+
 describe("session grouping", () => {
   it("groups by session, previews the first prompt and sorts by recency", () => {
     const other = "session_9999zzzz";
@@ -296,6 +540,19 @@ describe("session grouping", () => {
   it("keeps ALL_SESSIONS distinct from any real identifier", () => {
     assert.equal(ALL_SESSIONS, "__all_sessions__");
     assert.equal(deriveSessions([record("session.created")])[0].id, SESSION);
+  });
+
+  it("does not group a context-free target manifest as a session or interaction", () => {
+    const manifest = record(
+      TARGET_MANIFEST_KIND,
+      targetManifest(),
+      { session_id: null, interaction_id: null, turn_id: null },
+    );
+    const lifecycle = record("interaction.started", { user_message: "hello" });
+
+    assert.equal(deriveSessions([manifest, lifecycle]).length, 1);
+    assert.equal(deriveSessions([manifest, lifecycle])[0].records.length, 1);
+    assert.equal(interactionModels([manifest, lifecycle])[0].records.length, 1);
   });
 
   it("orders sessions and interactions by first appearance", () => {
@@ -344,9 +601,68 @@ describe("interaction reconstruction", () => {
     const [turn] = interaction.turns;
     assert.equal(turn.index, 1);
     assert.equal(turn.model, "gemma-local");
+    assert.deepEqual(turn.reportedModels, ["gemma-local"]);
     assert.equal(turn.content, "hello");
     assert.equal(turn.reasoning, "think more");
     assert.equal(turn.streaming, true);
+  });
+
+  it("keeps unique reported models as hints without choosing a canonical model", () => {
+    const interaction = interactionOf([
+      record("generation.started", { model: "served-a" }),
+      record("generation.started", { model: "served-a" }),
+      record("generation.started", { model: " served-b " }),
+      record("generation.started", { model: "" }),
+      record("generation.started", { model: 7 }),
+    ]);
+    const [turn] = interaction.turns;
+
+    assert.deepEqual(turn.reportedModels, ["served-a", "served-b"]);
+    assert.equal(turn.model, null);
+
+    const ready = normalizeTargetManifest(targetManifest());
+    assert.deepEqual(formatTurnIdentity(turn, ready), {
+      text: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers",
+      title: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers (hf_transformers) · Transformers 4.55.0 · Torch 2.7.1 · 보고 모델 2개: served-a, served-b",
+    });
+
+    assert.deepEqual(formatTurnIdentity(turn, normalizeTargetManifest(null)), {
+      text: "turn 1 · 보고 모델 2개 · framework 미기록",
+      title: "turn 1 · 실행 정보 미기록 · 보고 모델 2개: served-a, served-b · framework 미기록",
+    });
+
+    const oneReported = { index: 3, reportedModels: ["served-only"] };
+    assert.deepEqual(formatTurnIdentity(oneReported, normalizeTargetManifest(null)), {
+      text: "turn 3 · 보고 모델: served-only · framework 미기록",
+      title: "turn 3 · 실행 정보 미기록 · 보고 모델: served-only · framework 미기록",
+    });
+  });
+
+  it("keeps invalid provenance explicit while retaining reported model diagnostics", () => {
+    assert.deepEqual(
+      formatTurnIdentity(
+        { index: 2, reportedModels: ["served"] },
+        normalizeTargetManifest({}),
+      ),
+      {
+        text: "turn 2 · 실행 정보 표시 불가",
+        title: "turn 2 · target manifest 형식이 올바르지 않습니다. · 보고 모델: served",
+      },
+    );
+    assert.deepEqual(
+      formatTurnIdentity(
+        { reportedModels: [] },
+        normalizeTargetManifest(targetManifest({ schemaVersion: 1 })),
+      ),
+      {
+        text: "turn · 실행 정보 표시 불가",
+        title: "turn · 지원하지 않는 target manifest schema입니다.",
+      },
+    );
+    assert.deepEqual(formatTurnIdentity({}, normalizeTargetManifest(null)), {
+      text: "turn · 실행 정보 미기록",
+      title: "turn · 이 run에는 target manifest가 기록되지 않았습니다.",
+    });
   });
 
   it("falls back to the completion message and then the agent decision", () => {
