@@ -62,6 +62,7 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         *,
         ingest_token: str,
         console_token: str,
+        reader_token: str,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         host, port = server_address
@@ -73,6 +74,13 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         self.store = store
         self.ingest_token = validate_token(ingest_token)
         self.console_token = validate_token(console_token)
+        self.reader_token = validate_token(reader_token)
+        if (
+            token_matches(self.ingest_token, self.console_token)
+            or token_matches(self.ingest_token, self.reader_token)
+            or token_matches(self.console_token, self.reader_token)
+        ):
+            raise ValueError("observer role tokens must be pairwise distinct")
         self._clock = clock
         self._sessions: dict[str, float] = {}
         self._sessions_lock = threading.Lock()
@@ -124,6 +132,7 @@ def build_observer_server(
     port: int = 8766,
     ingest_token: str,
     console_token: str,
+    reader_token: str,
     clock: Callable[[], float] = time.monotonic,
 ) -> ObserverHTTPServer:
     """Build the loopback-only observer service without starting it."""
@@ -136,6 +145,7 @@ def build_observer_server(
         store,
         ingest_token=ingest_token,
         console_token=console_token,
+        reader_token=reader_token,
         clock=clock,
     )
 
@@ -197,6 +207,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/ingest/events" and method == "POST":
             self._ingest_events()
             return
+        if parsed.path.startswith("/v1/read/"):
+            self._reader_route(method, parsed)
+            return
         if parsed.path == "/v1/auth/session" and method == "POST":
             self._login()
             return
@@ -216,6 +229,90 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._run_route(method, parsed)
             return
         self._error(404, "endpoint_not_found", "endpoint was not found")
+
+    def _reader_route(self, method: str, parsed: Any) -> None:
+        """Serve the bearer-only, session-scoped Observer reader surface."""
+
+        if not self._reader_authenticated():
+            self._error(401, "reader_unauthorized", "reader authentication is required")
+            return
+        if method != "GET":
+            self._error(405, "method_not_allowed", "method is not allowed")
+            return
+        if parsed.path == "/v1/read/health":
+            if parsed.query:
+                self._error(400, "invalid_reader_query", "reader query is invalid")
+                return
+            self._json(200, {"status": "ok"})
+            return
+        if parsed.path == "/v1/read/events":
+            try:
+                run_id, session_id, after, limit = self._reader_query(
+                    parsed,
+                    include_limit=True,
+                )
+                events = self.observer.store.events_for_session(
+                    run_id,
+                    session_id,
+                    after=after,
+                    limit=limit,
+                )
+            except (TypeError, ValueError):
+                self._error(400, "invalid_reader_query", "reader query is invalid")
+                return
+            self._json(
+                200,
+                {
+                    "events": events,
+                    "next_cursor": events[-1]["id"] if len(events) == limit else None,
+                },
+            )
+            return
+        if parsed.path == "/v1/read/stream":
+            self._reader_stream(parsed)
+            return
+        self._error(404, "endpoint_not_found", "endpoint was not found")
+
+    def _reader_query(
+        self,
+        parsed: Any,
+        *,
+        include_limit: bool,
+    ) -> tuple[str, str, int, int]:
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=False)
+        expected = {"run_id", "session_id", "after"}
+        if include_limit:
+            expected.add("limit")
+        required = {"run_id", "session_id"}
+        if not required <= set(query) or not set(query) <= expected:
+            raise ValueError("reader query has invalid fields")
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError("reader query fields must be singular")
+        run_id = query["run_id"][0]
+        session_id = query["session_id"][0]
+        if (
+            not run_id
+            or len(run_id) > 128
+            or run_id != run_id.strip()
+            or not session_id
+            or len(session_id) > 128
+            or session_id != session_id.strip()
+        ):
+            raise ValueError("reader scope is invalid")
+        after_text = query.get("after", ["0"])[0]
+        limit_text = query.get("limit", ["1000"])[0]
+        if (
+            not after_text.isascii()
+            or not after_text.isdecimal()
+            or not limit_text.isascii()
+            or not limit_text.isdecimal()
+        ):
+            raise ValueError("reader cursor or limit is invalid")
+        after = int(after_text)
+        limit = int(limit_text)
+        if after < 0 or not 1 <= limit <= 1_000:
+            raise ValueError("reader cursor or limit is out of range")
+        return run_id, session_id, after, limit
 
     def _static(self, path: str) -> None:
         filename, content_type = _STATIC_FILES[path]
@@ -361,8 +458,56 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             # only observes the end of a revoked stream once the socket closes.
             self.close_connection = True
 
+    def _reader_stream(self, parsed: Any) -> None:
+        try:
+            run_id, session_id, cursor, _ = self._reader_query(
+                parsed,
+                include_limit=False,
+            )
+            last_event_ids = self.headers.get_all("Last-Event-ID", failobj=[])
+            if len(last_event_ids) > 1:
+                raise ValueError
+            if last_event_ids:
+                last_event_id = last_event_ids[0]
+                if not last_event_id.isascii() or not last_event_id.isdecimal():
+                    raise ValueError
+                cursor = max(cursor, int(last_event_id))
+        except (TypeError, ValueError):
+            self._error(400, "invalid_stream_cursor", "stream cursor is invalid")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            while True:
+                events = self.observer.store.events_for_session(
+                    run_id,
+                    session_id,
+                    after=cursor,
+                    limit=200,
+                )
+                for item in events:
+                    cursor = item["id"]
+                    encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(
+                        f"id: {cursor}\nevent: telemetry\ndata: {encoded}\n\n".encode("utf-8")
+                    )
+                if events:
+                    self.wfile.flush()
+                time.sleep(0.1)
+        except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
+            pass
+        finally:
+            self.close_connection = True
+
     def _ingest_authenticated(self) -> bool:
         return self._bearer_matches(self.observer.ingest_token)
+
+    def _reader_authenticated(self) -> bool:
+        return self._bearer_matches(self.observer.reader_token)
 
     def _console_authenticated(self) -> bool:
         return self._console_session() is not None
@@ -448,8 +593,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--database", type=Path, default=DEFAULT_OBSERVER_DATABASE)
     parser.add_argument("--ingest-token-file", type=Path)
     parser.add_argument("--console-token-file", type=Path)
+    parser.add_argument("--reader-token-file", type=Path)
     parser.add_argument("--create-ingest-token-file", type=Path)
     parser.add_argument("--create-console-token-file", type=Path)
+    parser.add_argument("--create-reader-token-file", type=Path)
     return parser
 
 
@@ -460,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide exactly one ingest token-file option")
     if bool(args.console_token_file) == bool(args.create_console_token_file):
         parser.error("provide exactly one console token-file option")
+    if bool(args.reader_token_file) == bool(args.create_reader_token_file):
+        parser.error("provide exactly one reader token-file option")
     ingest_token = (
         create_token_file(args.create_ingest_token_file)
         if args.create_ingest_token_file
@@ -470,6 +619,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.create_console_token_file
         else resolve_token(args.console_token_file)
     )
+    reader_token = (
+        create_token_file(args.create_reader_token_file)
+        if args.create_reader_token_file
+        else resolve_token(args.reader_token_file)
+    )
     store = ObserverStore(args.database)
     try:
         server = build_observer_server(
@@ -478,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             ingest_token=ingest_token,
             console_token=console_token,
+            reader_token=reader_token,
         )
     except Exception:
         store.close()

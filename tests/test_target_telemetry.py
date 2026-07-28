@@ -11,6 +11,7 @@ from lab.target.telemetry import build_telemetry_emitter, load_telemetry_config
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
+READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
 
 
 def _write_private(path: Path, content: str) -> None:
@@ -49,6 +50,7 @@ def test_target_emitter_delivers_only_to_authenticated_observer(tmp_path: Path) 
         port=0,
         ingest_token=INGEST_TOKEN,
         console_token=CONSOLE_TOKEN,
+        reader_token=READER_TOKEN,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
