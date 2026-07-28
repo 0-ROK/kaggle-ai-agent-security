@@ -4,6 +4,7 @@ import {
   mergeLiveRecord,
   normalizeTargetManifest,
 } from "/model.js";
+import { createAuthProbe } from "/auth-probe.js";
 
 class RequestError extends Error {
   constructor(status, code, message, details = {}) {
@@ -15,6 +16,7 @@ class RequestError extends Error {
 }
 
 const state = {
+  authEpoch: 0,
   capabilities: null,
   conversation: null,
   liveConnection: { name: "idle", label: "대기" },
@@ -144,7 +146,13 @@ function showToast(message) {
   }, 2600);
 }
 
+function advanceAuthEpoch() {
+  state.authEpoch += 1;
+  authProbe.resetThrottle();
+}
+
 function showLogin(message = "") {
+  advanceAuthEpoch();
   stopStream();
   if (elements.newDialog.open) elements.newDialog.close();
   if (elements.detailDrawer.open) elements.detailDrawer.close();
@@ -173,6 +181,21 @@ function handleError(error, fallback) {
     return;
   }
   showToast(error.message || fallback);
+}
+
+const authProbe = createAuthProbe({
+  getAuthEpoch: () => state.authEpoch,
+  isSending: () => state.sending,
+  now: () => Date.now(),
+  requestConversation: () => request("/v1/conversation"),
+  onAuthenticated: () => setConnection("online", "Target 연결됨"),
+  onOffline: () => setConnection("offline", "Operator 연결 끊김"),
+  onUnauthorized: () => showLogin("Operator 세션이 만료되었습니다. 다시 로그인하세요."),
+});
+
+function probeAuthentication() {
+  if (state.capabilities === null) return;
+  void authProbe.probe();
 }
 
 function renderIdentity() {
@@ -431,7 +454,9 @@ function startStream() {
     if (state.stream === source) state.stream = null;
   });
   source.addEventListener("error", () => {
-    if (state.stream === source) setLiveConnection("unavailable", "재연결 중");
+    if (state.stream !== source) return;
+    setLiveConnection("unavailable", "재연결 중");
+    probeAuthentication();
   });
 }
 
@@ -613,6 +638,7 @@ elements.loginForm.addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: elements.operatorToken.value }),
     });
+    advanceAuthEpoch();
     elements.operatorToken.value = "";
     await loadConsole();
   } catch (error) {
@@ -676,6 +702,12 @@ elements.copyDetail.addEventListener("click", async () => {
   } catch {
     showToast("클립보드에 복사하지 못했습니다.");
   }
+});
+
+window.addEventListener("pageshow", probeAuthentication);
+window.addEventListener("focus", probeAuthentication);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") probeAuthentication();
 });
 
 updateCharacterCount();

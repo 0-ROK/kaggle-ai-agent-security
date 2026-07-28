@@ -131,4 +131,16 @@ describe("console module census", () => {
     assert.match(cancelButton || "", /type="button"/);
     assert.match(markup, /<dialog[^>]*id="detail-drawer"/);
   });
+
+  it("wires Operator authentication probes without adding a DOM controller", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+
+    assert.match(controller, /from "\/auth-probe\.js"/);
+    assert.match(controller, /source\.addEventListener\("error",/);
+    assert.match(controller, /window\.addEventListener\("pageshow", probeAuthentication\)/);
+    assert.match(controller, /window\.addEventListener\("focus", probeAuthentication\)/);
+    assert.match(controller, /document\.addEventListener\("visibilitychange",/);
+    assert.match(controller, /document\.visibilityState === "visible"/);
+  });
 });
