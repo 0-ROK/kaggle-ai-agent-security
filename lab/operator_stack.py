@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -110,6 +111,61 @@ def _port_available(host: str, port: int) -> bool:
     return True
 
 
+def _reserve_operator_ipv6_guard(port: int) -> socket.socket | None:
+    """Reserve IPv6 localhost while the Operator serves the same port on IPv4."""
+
+    try:
+        addresses = socket.getaddrinfo(
+            "localhost",
+            port,
+            type=socket.SOCK_STREAM,
+        )
+    except OSError as exc:
+        raise StackError("localhost cannot be resolved safely") from exc
+
+    ipv4_hosts: set[str] = set()
+    ipv6_hosts: set[str] = set()
+    for family, _socket_type, _protocol, _canonical_name, address in addresses:
+        if family == socket.AF_INET:
+            host = address[0]
+            ipv4_hosts.add(host)
+        elif family == socket.AF_INET6:
+            host = address[0]
+            ipv6_hosts.add(host)
+        else:
+            continue
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError as exc:
+            raise StackError("localhost resolved to an invalid address") from exc
+        if not is_loopback:
+            raise StackError("localhost resolved outside the loopback interface")
+
+    if ipv4_hosts - {"127.0.0.1"} or ipv6_hosts - {"::1"}:
+        raise StackError("localhost resolved to an unexpected loopback address")
+    if "127.0.0.1" not in ipv4_hosts:
+        raise StackError("localhost must resolve to 127.0.0.1 for the Operator")
+    if "::1" not in ipv6_hosts:
+        return None
+
+    guard: socket.socket | None = None
+    try:
+        guard = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        guard.set_inheritable(False)
+        if hasattr(socket, "IPV6_V6ONLY"):
+            guard.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        # Deliberately do not listen: localhost clients fall through to the
+        # actual IPv4 Operator, while another process cannot claim ::1.
+        guard.bind(("::1", port))
+    except OSError as exc:
+        if guard is not None:
+            guard.close()
+        raise StackError(
+            f"Operator IPv6 localhost port {port} is already in use or unavailable"
+        ) from exc
+    return guard
+
+
 @dataclass(frozen=True, slots=True)
 class StackConfig:
     """Validated public launcher configuration."""
@@ -137,6 +193,10 @@ class StackConfig:
     @property
     def operator_url(self) -> str:
         return f"http://localhost:{self.operator_port}/"
+
+    @property
+    def operator_readiness_url(self) -> str:
+        return f"http://127.0.0.1:{self.operator_port}/"
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +297,7 @@ class RuntimeDeps:
     browser_open: Callable[[str], bool] = lambda url: webbrowser.open(url, new=2)
     signal_sender: Callable[[Any, int], None] = _default_signal_sender
     port_checker: Callable[[str, int], bool] = _port_available
+    operator_ipv6_guard_factory: Callable[[int], Any] = _reserve_operator_ipv6_guard
     environ: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
     output: TextIO = field(default_factory=lambda: sys.stderr)
     poll_interval_s: float = 0.1
@@ -357,12 +418,19 @@ def _current_uid() -> int:
     return os.geteuid() if hasattr(os, "geteuid") else os.getuid()
 
 
-def _open_flags(*, directory: bool = False, writable: bool = False) -> int:
+def _open_flags(
+    *,
+    directory: bool = False,
+    writable: bool = False,
+    nonblocking: bool = False,
+) -> int:
     flags = os.O_RDWR if writable else os.O_RDONLY
     flags |= getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     if directory:
         flags |= getattr(os, "O_DIRECTORY", 0)
+    if nonblocking:
+        flags |= getattr(os, "O_NONBLOCK", 0)
     return flags
 
 
@@ -409,7 +477,7 @@ def _ensure_private_directory(path: Path) -> None:
 
 def _validate_private_regular(path: Path, *, label: str) -> None:
     try:
-        fd = os.open(path, _open_flags())
+        fd = os.open(path, _open_flags(nonblocking=True))
     except OSError as exc:
         raise StackError(f"{label} is unavailable or unsafe") from exc
     try:
@@ -593,7 +661,7 @@ def _prepare_credentials(
 
 def _read_private_text(path: Path, *, label: str) -> str:
     try:
-        fd = os.open(path, _open_flags())
+        fd = os.open(path, _open_flags(nonblocking=True))
     except OSError as exc:
         raise StackError(f"{label} is unavailable or unsafe") from exc
     try:
@@ -803,6 +871,21 @@ def _write_log(
         print(f"[{prefix}] {rendered}", file=deps.output, flush=True)
 
 
+def _write_log_best_effort(
+    deps: RuntimeDeps,
+    message: object,
+    *,
+    redactor: _Redactor,
+    prefix: str = "stack",
+) -> None:
+    """Keep diagnostic output failures from interrupting process cleanup."""
+
+    try:
+        _write_log(deps, message, redactor=redactor, prefix=prefix)
+    except Exception:
+        pass
+
+
 def _pump_output(
     name: str,
     stream: Any,
@@ -847,6 +930,7 @@ def _launch_child(
     spec: ChildSpec,
     prepared: PreparedStack,
     *,
+    registry: list[RunningChild],
     deps: RuntimeDeps,
     redactor: _Redactor,
 ) -> RunningChild:
@@ -867,17 +951,28 @@ def _launch_child(
         )
     except OSError as exc:
         raise StackError(f"{spec.name} process cannot be started") from exc
-    output_thread = None
+    child = RunningChild(spec=spec, process=process)
+    # Register immediately after Popen succeeds. Any later setup failure must
+    # leave the process visible to the supervisor's final bounded cleanup.
+    registry.append(child)
     if process.stdout is not None:
-        output_thread = threading.Thread(
-            target=_pump_output,
-            args=(spec.name, process.stdout),
-            kwargs={"deps": deps, "redactor": redactor},
-            name=f"operator-stack-{spec.name}-output",
-            daemon=True,
-        )
-        output_thread.start()
-    return RunningChild(spec=spec, process=process, output_thread=output_thread)
+        try:
+            output_thread = threading.Thread(
+                target=_pump_output,
+                args=(spec.name, process.stdout),
+                kwargs={"deps": deps, "redactor": redactor},
+                name=f"operator-stack-{spec.name}-output",
+                daemon=True,
+            )
+            output_thread.start()
+        except BaseException:
+            try:
+                _stop_child(child, deps=deps, redactor=redactor)
+            except Exception:
+                pass
+            raise
+        child.output_thread = output_thread
+    return child
 
 
 def _response_status(response: Any) -> int:
@@ -947,24 +1042,37 @@ def _authenticated_json_get(
     return value
 
 
+def _remaining_readiness_timeout(
+    deadline: float,
+    *,
+    clock: Callable[[], float],
+) -> float:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise _ReadinessPending
+    return remaining
+
+
 def _observer_readiness_check(
     config: StackConfig,
     credentials: StackCredentials,
     *,
     opener: Any,
     timeout_s: float,
+    clock: Callable[[], float] = time.monotonic,
 ) -> None:
+    deadline = clock() + timeout_s
     ingest = _authenticated_json_get(
         opener,
         f"{config.observer_url}/v1/ingest/health",
         credentials.observer_ingest,
-        timeout_s=timeout_s,
+        timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
     )
     reader = _authenticated_json_get(
         opener,
         f"{config.observer_url}/v1/read/health",
         credentials.observer_reader,
-        timeout_s=timeout_s,
+        timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
     )
     if ingest != {"status": "ok"} or reader != {"status": "ok"}:
         raise StackError("Observer readiness response is invalid")
@@ -983,18 +1091,20 @@ def _target_readiness_check(
     *,
     opener: Any,
     timeout_s: float,
+    clock: Callable[[], float] = time.monotonic,
 ) -> None:
+    deadline = clock() + timeout_s
     health = _authenticated_json_get(
         opener,
         f"{config.target_url}/healthz",
         credentials.target,
-        timeout_s=timeout_s,
+        timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
     )
     handshake = _authenticated_json_get(
         opener,
         f"{config.target_url}/v1/handshake",
         credentials.target,
-        timeout_s=timeout_s,
+        timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
     )
     if health.get("status") != "ok":
         raise StackError("Target health response is invalid")
@@ -1012,7 +1122,7 @@ def _operator_readiness_check(
 ) -> None:
     headers, body = _http_get(
         opener,
-        config.operator_url,
+        config.operator_readiness_url,
         headers={
             "Accept": "text/html",
             "Host": f"localhost:{config.operator_port}",
@@ -1089,23 +1199,61 @@ def _stop_child(
     *,
     deps: RuntimeDeps,
     redactor: _Redactor,
-) -> None:
+) -> bool:
     if child.process.poll() is None:
-        _write_log(deps, "stopping", redactor=redactor, prefix=child.spec.name)
-        _send_process_signal(child, signal.SIGINT, deps=deps)
-        if not _wait_for_process(child.process, deps.sigint_timeout_s):
-            _send_process_signal(child, signal.SIGTERM, deps=deps)
-            if not _wait_for_process(child.process, deps.sigterm_timeout_s):
-                _send_process_signal(child, signal.SIGKILL, deps=deps)
-                if not _wait_for_process(child.process, deps.sigkill_timeout_s):
-                    _write_log(
-                        deps,
-                        "did not exit after SIGKILL",
-                        redactor=redactor,
-                        prefix=child.spec.name,
-                    )
+        _write_log_best_effort(
+            deps,
+            "stopping",
+            redactor=redactor,
+            prefix=child.spec.name,
+        )
+        escalation = (
+            (signal.SIGINT, deps.sigint_timeout_s),
+            (signal.SIGTERM, deps.sigterm_timeout_s),
+            (signal.SIGKILL, deps.sigkill_timeout_s),
+        )
+        for signum, timeout_s in escalation:
+            try:
+                _send_process_signal(child, signum, deps=deps)
+            except Exception:
+                _write_log_best_effort(
+                    deps,
+                    f"could not send signal {signum}",
+                    redactor=redactor,
+                    prefix=child.spec.name,
+                )
+            try:
+                if _wait_for_process(child.process, timeout_s):
+                    break
+            except Exception:
+                _write_log_best_effort(
+                    deps,
+                    "could not wait for process exit",
+                    redactor=redactor,
+                    prefix=child.spec.name,
+                )
+        else:
+            _write_log_best_effort(
+                deps,
+                "did not exit after SIGKILL",
+                redactor=redactor,
+                prefix=child.spec.name,
+            )
+    try:
+        stopped = child.process.poll() is not None
+    except Exception:
+        stopped = False
     if child.output_thread is not None:
-        child.output_thread.join(timeout=0.2)
+        try:
+            child.output_thread.join(timeout=0.2)
+        except Exception:
+            _write_log_best_effort(
+                deps,
+                "output pump could not be joined",
+                redactor=redactor,
+                prefix=child.spec.name,
+            )
+    return stopped
 
 
 def _shutdown_children(
@@ -1113,17 +1261,21 @@ def _shutdown_children(
     *,
     deps: RuntimeDeps,
     redactor: _Redactor,
-) -> None:
+) -> bool:
+    stopped = True
     for child in reversed(children):
         try:
-            _stop_child(child, deps=deps, redactor=redactor)
+            child_stopped = _stop_child(child, deps=deps, redactor=redactor)
         except Exception:
-            _write_log(
+            child_stopped = False
+            _write_log_best_effort(
                 deps,
                 "cleanup failed for this child; continuing with the remaining children",
                 redactor=redactor,
                 prefix=child.spec.name,
             )
+        stopped = child_stopped and stopped
+    return stopped
 
 
 def _monitor_children(
@@ -1194,6 +1346,35 @@ def _display_ready_message(
     _write_log(deps, "Press Ctrl+C to stop the stack", redactor=redactor)
 
 
+def _open_browser_async(
+    url: str,
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> threading.Thread:
+    """Request a browser without blocking supervision or signal cleanup."""
+
+    def open_browser() -> None:
+        try:
+            opened = deps.browser_open(url)
+        except Exception:
+            opened = False
+        if not opened:
+            _write_log_best_effort(
+                deps,
+                "browser could not be opened automatically; use the Operator URL above",
+                redactor=redactor,
+            )
+
+    thread = threading.Thread(
+        target=open_browser,
+        name="operator-stack-browser-open",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def _run_supervisor(
     config: StackConfig,
     *,
@@ -1204,11 +1385,13 @@ def _run_supervisor(
 
     deps = RuntimeDeps() if deps is None else deps
     prepared: PreparedStack | None = None
+    operator_ipv6_guard: Any = None
     children: list[RunningChild] = []
     redactor = _Redactor()
     ready = False
     result = 2
     try:
+        operator_ipv6_guard = deps.operator_ipv6_guard_factory(config.operator_port)
         prepared = _prepare_state(config, port_checker=deps.port_checker)
         redactor = _Redactor(prepared.credentials.values())
         specs = _build_child_specs(config, prepared.paths)
@@ -1216,8 +1399,13 @@ def _run_supervisor(
         if stop_requested():
             raise _StopRequested
 
-        observer = _launch_child(specs[0], prepared, deps=deps, redactor=redactor)
-        children.append(observer)
+        observer = _launch_child(
+            specs[0],
+            prepared,
+            registry=children,
+            deps=deps,
+            redactor=redactor,
+        )
         _wait_until_ready(
             "Observer",
             lambda timeout: _observer_readiness_check(
@@ -1225,6 +1413,7 @@ def _run_supervisor(
                 prepared.credentials,
                 opener=deps.opener,
                 timeout_s=timeout,
+                clock=deps.clock,
             ),
             (observer,),
             timeout_s=config.startup_timeout_s,
@@ -1236,8 +1425,13 @@ def _run_supervisor(
         if stop_requested():
             raise _StopRequested
 
-        target = _launch_child(specs[1], prepared, deps=deps, redactor=redactor)
-        children.append(target)
+        target = _launch_child(
+            specs[1],
+            prepared,
+            registry=children,
+            deps=deps,
+            redactor=redactor,
+        )
         _wait_until_ready(
             "Target",
             lambda timeout: _target_readiness_check(
@@ -1245,6 +1439,7 @@ def _run_supervisor(
                 prepared.credentials,
                 opener=deps.opener,
                 timeout_s=timeout,
+                clock=deps.clock,
             ),
             (observer, target),
             timeout_s=config.startup_timeout_s,
@@ -1255,8 +1450,13 @@ def _run_supervisor(
         if stop_requested():
             raise _StopRequested
 
-        operator = _launch_child(specs[2], prepared, deps=deps, redactor=redactor)
-        children.append(operator)
+        operator = _launch_child(
+            specs[2],
+            prepared,
+            registry=children,
+            deps=deps,
+            redactor=redactor,
+        )
         _wait_until_ready(
             "Operator",
             lambda timeout: _operator_readiness_check(
@@ -1272,17 +1472,12 @@ def _run_supervisor(
         )
         ready = True
         _display_ready_message(config, prepared.paths, deps=deps, redactor=redactor)
-        if config.open_browser:
-            try:
-                opened = deps.browser_open(config.operator_url)
-            except Exception:
-                opened = False
-            if not opened:
-                _write_log(
-                    deps,
-                    "browser could not be opened automatically; use the Operator URL above",
-                    redactor=redactor,
-                )
+        if config.open_browser and not stop_requested():
+            _open_browser_async(
+                config.operator_url,
+                deps=deps,
+                redactor=redactor,
+            )
         result = _monitor_children(
             (observer, target, operator),
             stop_requested=stop_requested,
@@ -1293,26 +1488,49 @@ def _run_supervisor(
         result = 0
     except (StackError, LabError, OSError, TypeError, ValueError) as exc:
         message = exc.message if isinstance(exc, LabError) else str(exc)
-        _write_log(deps, f"startup failed: {message}", redactor=redactor)
+        _write_log_best_effort(
+            deps,
+            f"startup failed: {message}",
+            redactor=redactor,
+        )
         result = 1 if ready else 2
     except Exception as exc:
-        _write_log(
+        _write_log_best_effort(
             deps,
             f"stack failed unexpectedly: {exc}",
             redactor=redactor,
         )
         result = 1 if ready else 2
     finally:
-        _shutdown_children(children, deps=deps, redactor=redactor)
+        children_stopped = _shutdown_children(children, deps=deps, redactor=redactor)
+        if not children_stopped:
+            _write_log_best_effort(
+                deps,
+                "one or more child processes could not be stopped",
+                redactor=redactor,
+            )
+            if result == 0:
+                result = 1
         if prepared is not None:
             try:
                 prepared.close()
             except OSError:
-                _write_log(
+                _write_log_best_effort(
                     deps,
                     "stack lock could not be released cleanly",
                     redactor=redactor,
                 )
+        if operator_ipv6_guard is not None:
+            try:
+                operator_ipv6_guard.close()
+            except Exception:
+                _write_log_best_effort(
+                    deps,
+                    "Operator IPv6 localhost guard could not be released cleanly",
+                    redactor=redactor,
+                )
+                if result == 0:
+                    result = 1
     return result
 
 

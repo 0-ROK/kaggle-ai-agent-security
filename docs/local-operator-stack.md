@@ -26,6 +26,9 @@ reader role bearer로 두 health endpoint를, Target은 bearer로 health와 hand
 Operator 화면은 [http://localhost:8767](http://localhost:8767), Observer
 archive 화면은 [http://127.0.0.1:8766](http://127.0.0.1:8766)에서 엽니다.
 Operator는 `localhost:<port>` Host와 mutation의 Origin을 정확히 검증합니다.
+통합 launcher는 Operator readiness를 `127.0.0.1`로 직접 확인하며,
+`localhost`가 `::1`도 가리키면 같은 port를 non-listening guard로 점유해
+브라우저가 다른 IPv6 listener에 연결되지 않도록 합니다.
 Observer는 loopback에 bind하며, Operator cookie와 Observer cookie의 host를
 분리하기 위해 문서와 launcher는 Observer URL에 `127.0.0.1`을 사용합니다.
 
@@ -73,8 +76,8 @@ directory는 current-user 소유 `0700`, lock·token·config·database 파일은
   healthy 상태로 실행해야 합니다.
 - HF alias와 임의 child option 전달은 통합 실행기에서 지원하지 않습니다.
 - 같은 state directory는 `stack.lock`으로 한 process만 사용할 수 있습니다.
-  세 port 중 하나라도 이미 사용 중이면 기존 process를 adopt하거나 종료하지
-  않고 시작을 거절합니다.
+  세 IPv4 port 중 하나 또는 Operator의 `::1` port가 이미 사용 중이면 기존
+  process를 adopt하거나 종료하지 않고 시작을 거절합니다.
 
 ## 수동 실행: 첫 실행
 

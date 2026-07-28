@@ -238,6 +238,9 @@ def test_startup_order_failure_modes_and_historical_boundary_are_explicit() -> N
     assert "Observer만 종료되면" in local_guide
     assert "Observer는 ingest와 reader role bearer" in normalized_guide
     assert "Operator는 credential 없이 exact `Host`의 정적 root" in normalized_guide
+    assert "Operator readiness를 `127.0.0.1`로 직접 확인" in normalized_guide
+    assert "`localhost`가 `::1`도 가리키면" in normalized_guide
+    assert "non-listening guard" in normalized_guide
 
     qualification = _read(QUALIFICATION)
     assert "역사적 snapshot" in qualification

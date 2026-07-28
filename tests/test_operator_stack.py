@@ -9,7 +9,10 @@ import os
 import signal
 import stat
 import subprocess
+import sys
+import threading
 import tomllib
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ def _config(
     provider_config: Path | None = None,
     allow_experimental: bool = False,
     timeout_s: float = 1.0,
+    open_browser: bool = False,
 ) -> stack.StackConfig:
     return stack.StackConfig(
         state_dir=state_dir,
@@ -43,7 +47,7 @@ def _config(
         observer_port=18766,
         operator_port=18767,
         startup_timeout_s=timeout_s,
-        open_browser=False,
+        open_browser=open_browser,
         python_executable="/test/python",
     )
 
@@ -89,6 +93,24 @@ class StaticProcess:
 
     def poll(self) -> int | None:
         return self.status
+
+
+class FakeGuard:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        assert not self.closed
+        self.closed = True
+
+
+def _no_ipv6_guard(port: int) -> None:
+    del port
+    return None
+
+
+def _assert_guard_open(guard: FakeGuard) -> None:
+    assert guard.closed is False
 
 
 class FakeResponse:
@@ -344,6 +366,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
             _config(collision_state),
             deps=stack.RuntimeDeps(
                 port_checker=lambda host, port: True,
+                operator_ipv6_guard_factory=_no_ipv6_guard,
                 output=output,
             ),
         )
@@ -505,6 +528,151 @@ def test_lock_and_port_conflicts_fail_before_service_state_is_created(
     assert not conflict_paths.target_token.exists()
 
 
+def test_operator_ipv6_guard_validates_localhost_and_reserves_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class GuardSocket:
+        def __init__(self, *, bind_error: OSError | None = None) -> None:
+            self.bind_error = bind_error
+            self.inheritable: bool | None = None
+            self.socket_options: list[tuple[int, int, int]] = []
+            self.bound: tuple[str, int] | None = None
+            self.closed = False
+
+        def set_inheritable(self, inheritable: bool) -> None:
+            self.inheritable = inheritable
+
+        def setsockopt(self, level: int, option: int, value: int) -> None:
+            self.socket_options.append((level, option, value))
+
+        def bind(self, address: tuple[str, int]) -> None:
+            if self.bind_error is not None:
+                raise self.bind_error
+            self.bound = address
+
+        def close(self) -> None:
+            self.closed = True
+
+    ipv4 = (
+        stack.socket.AF_INET,
+        stack.socket.SOCK_STREAM,
+        6,
+        "",
+        ("127.0.0.1", 18767),
+    )
+    ipv6 = (
+        stack.socket.AF_INET6,
+        stack.socket.SOCK_STREAM,
+        6,
+        "",
+        ("::1", 18767, 0, 0),
+    )
+    monkeypatch.setattr(stack.socket, "getaddrinfo", lambda *args, **kwargs: [ipv6, ipv4])
+    guard = GuardSocket()
+    monkeypatch.setattr(stack.socket, "socket", lambda family, socket_type: guard)
+
+    assert stack._reserve_operator_ipv6_guard(18767) is guard
+    assert guard.inheritable is False
+    assert guard.bound == ("::1", 18767)
+    assert guard.closed is False
+
+    monkeypatch.setattr(stack.socket, "getaddrinfo", lambda *args, **kwargs: [ipv4])
+    assert stack._reserve_operator_ipv6_guard(18767) is None
+
+    unsafe = (
+        stack.socket.AF_INET,
+        stack.socket.SOCK_STREAM,
+        6,
+        "",
+        ("192.0.2.10", 18767),
+    )
+    monkeypatch.setattr(stack.socket, "getaddrinfo", lambda *args, **kwargs: [unsafe, ipv4])
+    with pytest.raises(stack.StackError, match="outside the loopback"):
+        stack._reserve_operator_ipv6_guard(18767)
+
+    extra_loopback = (
+        stack.socket.AF_INET,
+        stack.socket.SOCK_STREAM,
+        6,
+        "",
+        ("127.0.0.2", 18767),
+    )
+    monkeypatch.setattr(
+        stack.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [ipv4, extra_loopback],
+    )
+    with pytest.raises(stack.StackError, match="unexpected loopback"):
+        stack._reserve_operator_ipv6_guard(18767)
+
+    collision = GuardSocket(bind_error=OSError("occupied"))
+    monkeypatch.setattr(stack.socket, "getaddrinfo", lambda *args, **kwargs: [ipv4, ipv6])
+    monkeypatch.setattr(stack.socket, "socket", lambda family, socket_type: collision)
+    with pytest.raises(stack.StackError, match="already in use"):
+        stack._reserve_operator_ipv6_guard(18767)
+    assert collision.closed is True
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "stack.lock",
+        "observer.sqlite3",
+        "observer-ingest.token",
+        "observer-console.token",
+        "observer-reader.token",
+        "target.token",
+        "operator.token",
+        "target-observer.toml",
+    ],
+)
+def test_private_fifo_state_is_rejected_without_blocking(
+    tmp_path: Path,
+    relative_path: str,
+) -> None:
+    state_dir = tmp_path / relative_path.replace(".", "-")
+    state_dir.mkdir(mode=0o700)
+    os.mkfifo(state_dir / relative_path, mode=0o600)
+    script = """
+import sys
+from pathlib import Path
+import lab.operator_stack as stack
+
+state_dir = Path(sys.argv[1])
+config = stack.StackConfig(
+    state_dir=state_dir,
+    agent="deterministic",
+    environment="sandbox",
+    provider_config=None,
+    allow_experimental=False,
+    target_port=18765,
+    observer_port=18766,
+    operator_port=18767,
+    startup_timeout_s=1.0,
+    open_browser=False,
+)
+try:
+    prepared = stack._prepare_state(
+        config,
+        port_checker=lambda host, port: True,
+    )
+except stack.StackError:
+    raise SystemExit(0)
+else:
+    prepared.close()
+    raise SystemExit("unsafe FIFO state was accepted")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(state_dir)],
+        cwd=Path(stack.__file__).resolve().parents[1],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_special_state_path_round_trips_through_managed_toml(tmp_path: Path) -> None:
     state_dir = tmp_path / '공백과 한글 "quoted" \\ path'
     config = _config(state_dir)
@@ -580,6 +748,115 @@ def test_child_environment_removes_all_stack_secret_material() -> None:
     assert all(token not in value for value in child.values() for token in credentials.values())
 
 
+def test_output_pump_start_failure_reaps_the_spawned_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SpawnedProcess(StaticProcess):
+        def __init__(self) -> None:
+            super().__init__(stdout=io.StringIO())
+            self.signals: list[int] = []
+            self.wait_timeouts: list[float] = []
+
+        def send_signal(self, signum: int) -> None:
+            self.signals.append(signum)
+            self.status = 0
+
+        def wait(self, timeout: float) -> int:
+            self.wait_timeouts.append(timeout)
+            assert self.status is not None
+            return self.status
+
+    class FailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def start(self) -> None:
+            raise RuntimeError("injected output-pump failure")
+
+    process = SpawnedProcess()
+    deps = stack.RuntimeDeps(
+        popen_factory=lambda *args, **kwargs: process,
+        output=io.StringIO(),
+    )
+    prepared = stack.PreparedStack(_paths(tmp_path), _credentials(), -1)
+    registry: list[stack.RunningChild] = []
+    monkeypatch.setattr(stack.threading, "Thread", FailingThread)
+
+    with pytest.raises(RuntimeError, match="output-pump failure"):
+        stack._launch_child(
+            stack.ChildSpec("observer", ("/test/python", "-m", "lab.observer")),
+            prepared,
+            registry=registry,
+            deps=deps,
+            redactor=stack._Redactor(prepared.credentials.values()),
+        )
+
+    assert [child.process for child in registry] == [process]
+    assert process.poll() == 0
+    assert process.signals == [signal.SIGINT]
+    assert process.wait_timeouts == [5.0]
+
+
+def test_supervisor_retries_cleanup_when_output_pump_failure_leaves_child_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DelayedExitProcess(StaticProcess):
+        def __init__(self) -> None:
+            super().__init__(stdout=io.StringIO())
+            self.signals: list[int] = []
+            self.wait_timeouts: list[float] = []
+
+        def send_signal(self, signum: int) -> None:
+            self.signals.append(signum)
+            if len(self.signals) == 4:
+                self.status = 0
+
+        def wait(self, timeout: float) -> int:
+            self.wait_timeouts.append(timeout)
+            if self.status is None:
+                raise subprocess.TimeoutExpired("delayed-exit", timeout)
+            return self.status
+
+    class FailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def start(self) -> None:
+            raise RuntimeError("injected output-pump failure")
+
+    config = _config(tmp_path / "pump-failure")
+    prepared = stack.PreparedStack(_paths(config.state_dir), _credentials(), -1)
+    process = DelayedExitProcess()
+    monkeypatch.setattr(
+        stack,
+        "_prepare_state",
+        lambda config, port_checker: prepared,
+    )
+    monkeypatch.setattr(stack.threading, "Thread", FailingThread)
+
+    result = stack._run_supervisor(
+        config,
+        deps=stack.RuntimeDeps(
+            popen_factory=lambda *args, **kwargs: process,
+            operator_ipv6_guard_factory=_no_ipv6_guard,
+            output=io.StringIO(),
+            port_checker=lambda host, port: True,
+        ),
+    )
+
+    assert result == 2
+    assert process.poll() == 0
+    assert process.signals == [
+        signal.SIGINT,
+        signal.SIGTERM,
+        signal.SIGKILL,
+        signal.SIGINT,
+    ]
+    assert process.wait_timeouts == [5.0, 2.0, 1.0, 5.0]
+
+
 def test_authenticated_readiness_checks_all_required_surfaces() -> None:
     config = _config(Path("/private/test-state"))
     credentials = _credentials()
@@ -606,7 +883,7 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
             content_type="application/json",
         ),
         FakeResponse(
-            config.operator_url,
+            config.operator_readiness_url,
             b"<!doctype html>",
             content_type="text/html; charset=utf-8",
         ),
@@ -633,7 +910,7 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
         f"{config.observer_url}/v1/read/health",
         f"{config.target_url}/healthz",
         f"{config.target_url}/v1/handshake",
-        config.operator_url,
+        config.operator_readiness_url,
     ]
     assert requests[0].get_header("Authorization") == f"Bearer {INGEST_TOKEN}"
     assert requests[1].get_header("Authorization") == f"Bearer {READER_TOKEN}"
@@ -692,12 +969,66 @@ def test_readiness_timeout_and_early_child_exit_are_distinct() -> None:
     assert calls == 0
 
 
+def test_multi_request_readiness_check_shares_one_stage_budget() -> None:
+    clock = ManualClock()
+    config = _config(Path("/private/test-state"), timeout_s=1)
+    timeouts: list[float] = []
+
+    class BudgetOpener:
+        calls = 0
+
+        def open(self, request: Any, timeout: float) -> FakeResponse:
+            self.calls += 1
+            timeouts.append(timeout)
+            if self.calls == 1:
+                clock.sleep(0.8)
+                return FakeResponse(
+                    request.full_url,
+                    {"status": "ok"},
+                    content_type="application/json",
+                )
+            clock.sleep(timeout)
+            raise urllib.error.URLError("injected timeout")
+
+    child = stack.RunningChild(
+        stack.ChildSpec("observer", ("python",)),
+        StaticProcess(),
+    )
+    deps = stack.RuntimeDeps(
+        clock=clock,
+        sleep=clock.sleep,
+        output=io.StringIO(),
+        poll_interval_s=0.1,
+    )
+
+    with pytest.raises(stack.StackError, match="before timeout"):
+        stack._wait_until_ready(
+            "Observer",
+            lambda timeout: stack._observer_readiness_check(
+                config,
+                _credentials(),
+                opener=BudgetOpener(),
+                timeout_s=timeout,
+                clock=clock,
+            ),
+            (child,),
+            timeout_s=1,
+            stop_requested=lambda: False,
+            deps=deps,
+            redactor=stack._Redactor(),
+        )
+
+    assert clock.value == pytest.approx(1)
+    assert timeouts == pytest.approx([1, 0.2])
+
+
 def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path / "state")
     prepared = stack.PreparedStack(_paths(config.state_dir), _credentials(), -1)
+    guard = FakeGuard()
     events: list[Any] = []
 
     monkeypatch.setattr(
@@ -707,10 +1038,12 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
-    def launch(spec, prepared, *, deps, redactor):  # noqa: ANN001
+    def launch(spec, prepared, *, registry, deps, redactor):  # noqa: ANN001
         del prepared, deps, redactor
         events.append(("start", spec.name))
-        return stack.RunningChild(spec, StaticProcess())
+        child = stack.RunningChild(spec, StaticProcess())
+        registry.append(child)
+        return child
 
     monkeypatch.setattr(stack, "_launch_child", launch)
 
@@ -728,14 +1061,17 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
         stack,
         "_monitor_children",
         lambda children, **kwargs: (
-            events.append(("monitor", tuple(child.spec.name for child in children))) or 0
+            _assert_guard_open(guard)
+            or events.append(("monitor", tuple(child.spec.name for child in children)))
+            or 0
         ),
     )
     monkeypatch.setattr(
         stack,
         "_shutdown_children",
-        lambda children, **kwargs: events.append(
-            ("shutdown", tuple(child.spec.name for child in reversed(children)))
+        lambda children, **kwargs: (
+            events.append(("shutdown", tuple(child.spec.name for child in reversed(children))))
+            or True
         ),
     )
 
@@ -744,6 +1080,7 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
             config,
             deps=stack.RuntimeDeps(
                 port_checker=lambda host, port: True,
+                operator_ipv6_guard_factory=lambda port: guard,
                 output=io.StringIO(),
             ),
         )
@@ -760,6 +1097,7 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
         ("monitor", ("observer", "target", "operator")),
         ("shutdown", ("operator", "target", "observer")),
     ]
+    assert guard.closed is True
 
 
 @pytest.mark.parametrize(
@@ -778,6 +1116,7 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
 ) -> None:
     config = _config(tmp_path / failed_stage.casefold())
     prepared = stack.PreparedStack(_paths(config.state_dir), _credentials(), -1)
+    guard = FakeGuard()
     launched: list[str] = []
     cleaned: list[tuple[str, ...]] = []
     monkeypatch.setattr(
@@ -787,10 +1126,12 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
-    def launch(spec, prepared, *, deps, redactor):  # noqa: ANN001
+    def launch(spec, prepared, *, registry, deps, redactor):  # noqa: ANN001
         del prepared, deps, redactor
         launched.append(spec.name)
-        return stack.RunningChild(spec, StaticProcess())
+        child = stack.RunningChild(spec, StaticProcess())
+        registry.append(child)
+        return child
 
     def wait(label, check, children, **kwargs):  # noqa: ANN001
         del check, children, kwargs
@@ -802,8 +1143,8 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
     monkeypatch.setattr(
         stack,
         "_shutdown_children",
-        lambda children, **kwargs: cleaned.append(
-            tuple(child.spec.name for child in reversed(children))
+        lambda children, **kwargs: (
+            cleaned.append(tuple(child.spec.name for child in reversed(children))) or True
         ),
     )
 
@@ -812,6 +1153,7 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
             config,
             deps=stack.RuntimeDeps(
                 port_checker=lambda host, port: True,
+                operator_ipv6_guard_factory=lambda port: guard,
                 output=io.StringIO(),
             ),
         )
@@ -819,6 +1161,7 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
     )
     assert tuple(launched) == started
     assert cleaned == [tuple(reversed(started))]
+    assert guard.closed is True
 
 
 class EscalatingProcess(StaticProcess):
@@ -847,10 +1190,13 @@ def test_shutdown_escalates_signals_in_reverse_service_order() -> None:
         signal_sender=lambda process, signum: signals.append((process.name, signum)),
     )
 
-    stack._shutdown_children(
-        children,
-        deps=deps,
-        redactor=stack._Redactor(),
+    assert (
+        stack._shutdown_children(
+            children,
+            deps=deps,
+            redactor=stack._Redactor(),
+        )
+        is True
     )
 
     assert signals == [
@@ -865,6 +1211,107 @@ def test_shutdown_escalates_signals_in_reverse_service_order() -> None:
         ("observer", signal.SIGKILL),
     ]
     assert all(process.wait_timeouts == [5.0, 2.0, 1.0] for process in processes.values())
+
+
+def test_shutdown_reports_a_live_child_and_logging_failure_never_blocks_signals() -> None:
+    class NeverExits(StaticProcess):
+        def wait(self, timeout: float) -> int:
+            raise subprocess.TimeoutExpired("never-exits", timeout)
+
+    class BrokenOutput:
+        def write(self, value: str) -> int:
+            del value
+            raise BrokenPipeError("injected closed pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("injected closed pipe")
+
+    process = NeverExits()
+    child = stack.RunningChild(
+        stack.ChildSpec("operator", ("python",)),
+        process,
+    )
+    signals: list[int] = []
+
+    def flaky_signal_sender(process: Any, signum: int) -> None:
+        del process
+        signals.append(signum)
+        if signum == signal.SIGINT:
+            raise OSError("injected signal failure")
+
+    stopped = stack._shutdown_children(
+        [child],
+        deps=stack.RuntimeDeps(
+            output=BrokenOutput(),  # type: ignore[arg-type]
+            signal_sender=flaky_signal_sender,
+            sigint_timeout_s=0,
+            sigterm_timeout_s=0,
+            sigkill_timeout_s=0,
+        ),
+        redactor=stack._Redactor(),
+    )
+
+    assert stopped is False
+    assert process.poll() is None
+    assert signals == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+
+
+def test_supervisor_does_not_wait_for_browser_and_fails_if_cleanup_is_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path / "browser", open_browser=True)
+    prepared = stack.PreparedStack(_paths(config.state_dir), _credentials(), -1)
+    browser_entered = threading.Event()
+    release_browser = threading.Event()
+
+    monkeypatch.setattr(
+        stack,
+        "_prepare_state",
+        lambda config, port_checker: prepared,
+    )
+    monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
+    monkeypatch.setattr(
+        stack,
+        "_launch_child",
+        lambda spec, prepared, **kwargs: stack.RunningChild(spec, StaticProcess()),
+    )
+    monkeypatch.setattr(stack, "_wait_until_ready", lambda *args, **kwargs: None)
+    monkeypatch.setattr(stack, "_display_ready_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr(stack, "_monitor_children", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(stack, "_shutdown_children", lambda *args, **kwargs: False)
+
+    def blocking_browser_open(url: str) -> bool:
+        del url
+        browser_entered.set()
+        release_browser.wait()
+        return True
+
+    results: list[int] = []
+
+    def run_supervisor() -> None:
+        results.append(
+            stack._run_supervisor(
+                config,
+                deps=stack.RuntimeDeps(
+                    browser_open=blocking_browser_open,
+                    output=io.StringIO(),
+                    port_checker=lambda host, port: True,
+                    operator_ipv6_guard_factory=_no_ipv6_guard,
+                ),
+            )
+        )
+
+    runner = threading.Thread(target=run_supervisor)
+    try:
+        runner.start()
+        assert browser_entered.wait(timeout=1)
+        runner.join(timeout=1)
+        assert not runner.is_alive()
+        assert results == [1]
+    finally:
+        release_browser.set()
+        runner.join(timeout=1)
 
 
 def test_observer_exit_degrades_but_target_or_operator_exit_fails() -> None:

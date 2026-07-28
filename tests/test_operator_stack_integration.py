@@ -70,6 +70,24 @@ def _three_free_ports() -> tuple[int, int, int]:
     return tuple(ports)  # type: ignore[return-value]
 
 
+def _localhost_has_ipv6() -> bool:
+    try:
+        addresses = socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    return any(
+        family == socket.AF_INET6 and address[0] == "::1"
+        for family, _socket_type, _protocol, _canonical_name, address in addresses
+    )
+
+
+def _ipv6_guard_candidate() -> socket.socket:
+    candidate = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    if hasattr(socket, "IPV6_V6ONLY"):
+        candidate.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    return candidate
+
+
 def _json_request(
     opener: Any,
     url: str,
@@ -161,6 +179,37 @@ def _child_pid(parent_pid: int, module: str) -> int:
     raise AssertionError(f"could not find {module} child of stack process {parent_pid}")
 
 
+def _pid_runs_module(pid: int, module: str) -> bool:
+    completed = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    return completed.returncode == 0 and f"-m {module}" in completed.stdout
+
+
+def _stop_owned_child(pid: int, module: str) -> None:
+    for signum, timeout_s in (
+        (signal.SIGINT, 5.0),
+        (signal.SIGTERM, 2.0),
+        (signal.SIGKILL, 1.0),
+    ):
+        if not _pid_runs_module(pid, module):
+            return
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if not _pid_runs_module(pid, module):
+                return
+            time.sleep(0.05)
+    assert not _pid_runs_module(pid, module), f"could not stop owned {module} child {pid}"
+
+
 def _wait_for_ports_to_close(ports: tuple[int, int, int]) -> None:
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
@@ -196,14 +245,10 @@ def _stop_stack(process: subprocess.Popen[str]) -> None:
         return
     process.send_signal(signal.SIGINT)
     try:
-        process.wait(timeout=15.0)
+        process.wait(timeout=30.0)
     except subprocess.TimeoutExpired:
-        process.terminate()
-        try:
-            process.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5.0)
+        process.kill()
+        process.wait(timeout=5.0)
 
 
 def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shutdown(
@@ -240,9 +285,16 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
     output = _OutputCollector(process)
     operator_origin = f"http://localhost:{operator_port}"
     observer_origin = f"http://127.0.0.1:{observer_port}"
+    service_pids: dict[str, int] = {}
 
     try:
         output.wait_for("[stack] Press Ctrl+C to stop the stack")
+        for module in ("lab.observer", "lab.target", "lab.operator"):
+            service_pids[module] = _child_pid(process.pid, module)
+        if _localhost_has_ipv6():
+            with _ipv6_guard_candidate() as candidate:
+                with pytest.raises(OSError):
+                    candidate.bind(("::1", operator_port))
 
         operator, operator_cookies = _cookie_opener()
         operator_token = (state_dir / "operator.token").read_text(encoding="utf-8").strip()
@@ -297,7 +349,7 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
         observed_run = _wait_for_deterministic_run(observer, observer_origin)
         assert observed_run["event_count"] > 0
 
-        observer_pid = _child_pid(process.pid, "lab.observer")
+        observer_pid = service_pids["lab.observer"]
         os.kill(observer_pid, signal.SIGINT)
         output.wait_for("live telemetry is unavailable")
 
@@ -316,8 +368,11 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
         assert second_result["result"]["agent_turns"] >= 1
 
         process.send_signal(signal.SIGINT)
-        assert process.wait(timeout=15.0) == 0
+        assert process.wait(timeout=30.0) == 0
         _wait_for_ports_to_close(ports)
+        if _localhost_has_ipv6():
+            with _ipv6_guard_candidate() as candidate:
+                candidate.bind(("::1", operator_port))
 
         combined_output = output.text
         for path in (
@@ -330,4 +385,15 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
             token = (state_dir / path).read_text(encoding="utf-8").strip()
             assert token not in combined_output
     finally:
+        if process.poll() is None:
+            for module in ("lab.observer", "lab.target", "lab.operator"):
+                if module not in service_pids:
+                    try:
+                        service_pids[module] = _child_pid(process.pid, module)
+                    except AssertionError:
+                        pass
         _stop_stack(process)
+        for module, pid in reversed(tuple(service_pids.items())):
+            _stop_owned_child(pid, module)
+        if service_pids:
+            _wait_for_ports_to_close(ports)
