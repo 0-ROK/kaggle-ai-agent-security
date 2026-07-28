@@ -1,0 +1,1314 @@
+"""Foreground supervisor for the local Observer, Target, and Operator stack.
+
+This module is deliberately a composition root.  It starts the three public
+module entry points as subprocesses and does not import their implementations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import math
+import os
+import secrets
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import FrameType
+from typing import Any, Final, TextIO
+
+from lab.shared.protocol import (
+    MAX_RESPONSE_BYTES,
+    PROTOCOL_NAME,
+    PROTOCOL_VERSION,
+    TOKEN_ENV_VAR,
+    LabError,
+    create_token_file,
+    resolve_token,
+    token_matches,
+)
+
+DEFAULT_STACK_STATE_DIR: Final[Path] = (
+    Path.home() / "Library" / "Application Support" / "aicomp-operator-stack"
+)
+DEFAULT_TARGET_PORT: Final[int] = 8765
+DEFAULT_OBSERVER_PORT: Final[int] = 8766
+DEFAULT_OPERATOR_PORT: Final[int] = 8767
+DEFAULT_STARTUP_TIMEOUT_S: Final[float] = 300.0
+_MANAGED_CONFIG_MARKER: Final[str] = (
+    "# Managed by lab.operator_stack. Manual edits will be replaced."
+)
+_TOKEN_FILE_NAMES: Final[tuple[tuple[str, str], ...]] = (
+    ("observer_ingest", "observer-ingest.token"),
+    ("observer_console", "observer-console.token"),
+    ("observer_reader", "observer-reader.token"),
+    ("target", "target.token"),
+    ("operator", "operator.token"),
+)
+_AGENTS: Final[tuple[str, ...]] = (
+    "deterministic",
+    "gpt_oss_vllm",
+    "gemma_4_vllm",
+)
+_ENVIRONMENTS: Final[tuple[str, ...]] = ("sandbox", "gym")
+_READINESS_BODY_LIMIT: Final[int] = 64 * 1024
+
+
+class StackError(RuntimeError):
+    """A safe stack configuration, startup, or supervision failure."""
+
+
+class _ReadinessPending(Exception):
+    """A transient readiness failure, such as connection refusal."""
+
+
+class _StopRequested(Exception):
+    """Internal signal used to unwind startup after SIGINT or SIGTERM."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a local bearer credential to a redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+def _new_opener() -> Any:
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+
+
+def _default_signal_sender(process: Any, signum: int) -> None:
+    process.send_signal(signum)
+
+
+def _port_available(host: str, port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.bind((host, port))
+    except OSError:
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class StackConfig:
+    """Validated public launcher configuration."""
+
+    state_dir: Path
+    agent: str
+    environment: str
+    provider_config: Path | None
+    allow_experimental: bool
+    target_port: int
+    observer_port: int
+    operator_port: int
+    startup_timeout_s: float
+    open_browser: bool
+    python_executable: str = sys.executable
+
+    @property
+    def target_url(self) -> str:
+        return f"http://127.0.0.1:{self.target_port}"
+
+    @property
+    def observer_url(self) -> str:
+        return f"http://127.0.0.1:{self.observer_port}"
+
+    @property
+    def operator_url(self) -> str:
+        return f"http://localhost:{self.operator_port}/"
+
+
+@dataclass(frozen=True, slots=True)
+class StackPaths:
+    """All persistent paths owned by one launcher state directory."""
+
+    state_dir: Path
+    lock: Path
+    database: Path
+    observer_ingest_token: Path
+    observer_console_token: Path
+    observer_reader_token: Path
+    target_token: Path
+    telemetry_config: Path
+    operator_token: Path
+
+    @classmethod
+    def from_state_dir(cls, state_dir: Path) -> StackPaths:
+        return cls(
+            state_dir=state_dir,
+            lock=state_dir / "stack.lock",
+            database=state_dir / "observer.sqlite3",
+            observer_ingest_token=state_dir / "observer-ingest.token",
+            observer_console_token=state_dir / "observer-console.token",
+            observer_reader_token=state_dir / "observer-reader.token",
+            target_token=state_dir / "target.token",
+            telemetry_config=state_dir / "target-observer.toml",
+            operator_token=state_dir / "operator.token",
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StackCredentials:
+    """In-memory credentials; repr intentionally never includes their values."""
+
+    observer_ingest: str = field(repr=False)
+    observer_console: str = field(repr=False)
+    observer_reader: str = field(repr=False)
+    target: str = field(repr=False)
+    operator: str = field(repr=False)
+
+    def named_values(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("observer ingest", self.observer_ingest),
+            ("observer console", self.observer_console),
+            ("observer reader", self.observer_reader),
+            ("target", self.target),
+            ("operator", self.operator),
+        )
+
+    def values(self) -> tuple[str, ...]:
+        return tuple(value for _, value in self.named_values())
+
+
+@dataclass(slots=True)
+class PreparedStack:
+    """Secure persistent state plus the held single-instance lock."""
+
+    paths: StackPaths
+    credentials: StackCredentials
+    lock_fd: int
+
+    def close(self) -> None:
+        if self.lock_fd < 0:
+            return
+        fd, self.lock_fd = self.lock_fd, -1
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@dataclass(frozen=True, slots=True)
+class ChildSpec:
+    """One public module entry point and its path-only argument vector."""
+
+    name: str
+    argv: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class RunningChild:
+    """One supervised child and its optional output-pump thread."""
+
+    spec: ChildSpec
+    process: Any
+    output_thread: threading.Thread | None = None
+
+
+@dataclass(slots=True)
+class RuntimeDeps:
+    """Injectable side-effect boundary used by unit and lifecycle tests."""
+
+    popen_factory: Callable[..., Any] = subprocess.Popen
+    opener: Any = field(default_factory=_new_opener)
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    browser_open: Callable[[str], bool] = lambda url: webbrowser.open(url, new=2)
+    signal_sender: Callable[[Any, int], None] = _default_signal_sender
+    port_checker: Callable[[str, int], bool] = _port_available
+    environ: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
+    output: TextIO = field(default_factory=lambda: sys.stderr)
+    poll_interval_s: float = 0.1
+    sigint_timeout_s: float = 5.0
+    sigterm_timeout_s: float = 2.0
+    sigkill_timeout_s: float = 1.0
+    _output_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        init=False,
+        repr=False,
+    )
+
+
+class _Redactor:
+    def __init__(self, secrets_to_hide: tuple[str, ...] = ()) -> None:
+        self._values = tuple(sorted(set(secrets_to_hide), key=len, reverse=True))
+
+    def __call__(self, value: object) -> str:
+        rendered = str(value)
+        for secret in self._values:
+            rendered = rendered.replace(secret, "[REDACTED]")
+        return rendered
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run the local Observer, Target, and Operator as one foreground stack.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=DEFAULT_STACK_STATE_DIR,
+        help="current-user mode-0700 directory for credentials and Observer history",
+    )
+    parser.add_argument("--agent", choices=_AGENTS, default="deterministic")
+    parser.add_argument("--env", dest="environment", choices=_ENVIRONMENTS, default="sandbox")
+    parser.add_argument(
+        "--provider-config",
+        type=Path,
+        help="vLLM provider TOML for an externally managed, already healthy worker",
+    )
+    parser.add_argument(
+        "--allow-experimental",
+        action="store_true",
+        help="required with a vLLM target alias",
+    )
+    parser.add_argument("--target-port", type=_port_argument, default=DEFAULT_TARGET_PORT)
+    parser.add_argument("--observer-port", type=_port_argument, default=DEFAULT_OBSERVER_PORT)
+    parser.add_argument("--operator-port", type=_port_argument, default=DEFAULT_OPERATOR_PORT)
+    parser.add_argument(
+        "--startup-timeout-s",
+        type=_positive_timeout_argument,
+        default=DEFAULT_STARTUP_TIMEOUT_S,
+        help="per-stage readiness timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
+        "--open-browser",
+        action="store_true",
+        help="open the Operator URL after all three services are ready",
+    )
+    return parser
+
+
+def _port_argument(value: str) -> int:
+    try:
+        resolved = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer") from exc
+    if not 1 <= resolved <= 65_535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return resolved
+
+
+def _positive_timeout_argument(value: str) -> float:
+    try:
+        resolved = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a number") from exc
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise argparse.ArgumentTypeError("timeout must be finite and positive")
+    return resolved
+
+
+def _absolute_path(path: Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(os.fspath(path))))
+
+
+def _config_from_args(args: argparse.Namespace) -> StackConfig:
+    is_vllm = args.agent.endswith("_vllm")
+    if is_vllm and args.provider_config is None:
+        raise StackError("vLLM target aliases require --provider-config")
+    if is_vllm and not args.allow_experimental:
+        raise StackError("vLLM target aliases require --allow-experimental")
+    if not is_vllm and args.provider_config is not None:
+        raise StackError("--provider-config is valid only for vLLM target aliases")
+    if not is_vllm and args.allow_experimental:
+        raise StackError("--allow-experimental is valid only for vLLM target aliases")
+    ports = (args.target_port, args.observer_port, args.operator_port)
+    if len(set(ports)) != len(ports):
+        raise StackError("Target, Observer, and Operator ports must be distinct")
+    return StackConfig(
+        state_dir=_absolute_path(args.state_dir),
+        agent=args.agent,
+        environment=args.environment,
+        provider_config=(
+            None if args.provider_config is None else _absolute_path(args.provider_config)
+        ),
+        allow_experimental=args.allow_experimental,
+        target_port=args.target_port,
+        observer_port=args.observer_port,
+        operator_port=args.operator_port,
+        startup_timeout_s=float(args.startup_timeout_s),
+        open_browser=args.open_browser,
+    )
+
+
+def _current_uid() -> int:
+    return os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+
+
+def _open_flags(*, directory: bool = False, writable: bool = False) -> int:
+    flags = os.O_RDWR if writable else os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    if directory:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    return flags
+
+
+def _validate_private_directory(path: Path) -> None:
+    try:
+        fd = os.open(path, _open_flags(directory=True))
+    except OSError as exc:
+        raise StackError("stack state directory is unavailable or unsafe") from exc
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise StackError("stack state path must be a directory")
+        if metadata.st_uid != _current_uid():
+            raise StackError("stack state directory must be owned by the current user")
+        if stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise StackError("stack state directory mode must be 0700")
+    finally:
+        os.close(fd)
+
+
+def _ensure_private_directory(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise StackError("stack state directory cannot be created") from exc
+        else:
+            try:
+                fd = os.open(path, _open_flags(directory=True))
+                try:
+                    os.fchmod(fd, 0o700)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                raise StackError("stack state directory cannot be secured") from exc
+    except OSError as exc:
+        raise StackError("stack state directory is unavailable") from exc
+    _validate_private_directory(path)
+
+
+def _validate_private_regular(path: Path, *, label: str) -> None:
+    try:
+        fd = os.open(path, _open_flags())
+    except OSError as exc:
+        raise StackError(f"{label} is unavailable or unsafe") from exc
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise StackError(f"{label} must be a regular file")
+        if metadata.st_uid != _current_uid():
+            raise StackError(f"{label} must be owned by the current user")
+        if stat.S_IMODE(metadata.st_mode) != 0o600:
+            raise StackError(f"{label} mode must be 0600")
+    finally:
+        os.close(fd)
+
+
+def _acquire_lock(path: Path) -> int:
+    flags = _open_flags(writable=True)
+    created = False
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise StackError("stack lock file is unavailable or unsafe") from exc
+    except OSError as exc:
+        raise StackError("stack lock file is unavailable or unsafe") from exc
+    try:
+        if created:
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != _current_uid():
+            raise StackError("stack lock must be a current-user regular file")
+        if stat.S_IMODE(metadata.st_mode) != 0o600:
+            raise StackError("stack lock mode must be 0600")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise StackError("another stack is already using this state directory") from exc
+            raise StackError("stack lock cannot be acquired") from exc
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _ensure_private_empty_file(path: Path, *, label: str) -> None:
+    """Create one empty 0600 file, or strictly validate an existing file."""
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        _validate_private_regular(path, label=label)
+        return
+    except OSError as exc:
+        raise StackError(f"{label} cannot be created") from exc
+    try:
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    _validate_private_regular(path, label=label)
+
+
+def _assert_ports_available(
+    config: StackConfig,
+    *,
+    port_checker: Callable[[str, int], bool],
+) -> None:
+    checks = (
+        ("Target", "127.0.0.1", config.target_port),
+        ("Observer", "127.0.0.1", config.observer_port),
+        ("Operator", "127.0.0.1", config.operator_port),
+    )
+    for label, host, port in checks:
+        try:
+            available = port_checker(host, port)
+        except OSError as exc:
+            raise StackError(f"{label} port {port} cannot be checked") from exc
+        if not available:
+            raise StackError(
+                f"{label} port {port} is already in use; existing processes are not adopted"
+            )
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StackError("stack credential path is unavailable") from exc
+    return True
+
+
+def _load_or_create_token(
+    path: Path,
+    *,
+    token_creator: Callable[[Path], str],
+    token_resolver: Callable[..., str],
+) -> str:
+    try:
+        if not _path_exists(path):
+            token_creator(path)
+        _validate_private_regular(path, label="stack credential file")
+        return token_resolver(path, environ={})
+    except LabError as exc:
+        raise StackError(exc.message) from exc
+
+
+def _prepare_credentials(
+    paths: StackPaths,
+    *,
+    token_creator: Callable[[Path], str],
+    token_resolver: Callable[..., str],
+) -> StackCredentials:
+    values: dict[str, str] = {}
+    for attribute, filename in _TOKEN_FILE_NAMES:
+        path = paths.state_dir / filename
+        values[attribute] = _load_or_create_token(
+            path,
+            token_creator=token_creator,
+            token_resolver=token_resolver,
+        )
+    credentials = StackCredentials(**values)
+    named = credentials.named_values()
+    for index, (name, token) in enumerate(named):
+        for other_name, other_token in named[index + 1 :]:
+            if token_matches(token, other_token):
+                raise StackError(f"{name} and {other_name} credentials must be pairwise distinct")
+    return credentials
+
+
+def _read_private_text(path: Path, *, label: str) -> str:
+    try:
+        fd = os.open(path, _open_flags())
+    except OSError as exc:
+        raise StackError(f"{label} is unavailable or unsafe") from exc
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _current_uid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise StackError(f"{label} must be a current-user mode-0600 regular file")
+        data = os.read(fd, MAX_RESPONSE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if not data or len(data) > MAX_RESPONSE_BYTES:
+        raise StackError(f"{label} is empty or exceeds the size limit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise StackError(f"{label} must be UTF-8") from exc
+
+
+def _toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _telemetry_config_payload(config: StackConfig, paths: StackPaths) -> bytes:
+    document = "\n".join(
+        (
+            _MANAGED_CONFIG_MARKER,
+            f"endpoint = {_toml_string(config.observer_url)}",
+            f"ingest_token_file = {_toml_string(str(paths.observer_ingest_token))}",
+            "queue_capacity = 10000",
+            "",
+        )
+    )
+    return document.encode("utf-8")
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    offset = 0
+    while offset < len(payload):
+        written = os.write(fd, payload[offset:])
+        if written <= 0:
+            raise OSError("short file write")
+        offset += written
+
+
+def _validate_managed_config(path: Path) -> None:
+    if not _path_exists(path):
+        return
+    current = _read_private_text(path, label="target telemetry config")
+    if not current.startswith(f"{_MANAGED_CONFIG_MARKER}\n"):
+        raise StackError(
+            "target telemetry config exists without the lab.operator_stack ownership marker"
+        )
+
+
+def _atomic_write_managed_config(path: Path, payload: bytes) -> None:
+    _validate_managed_config(path)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(temporary, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        _write_all(fd, payload)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        # Recheck the destination immediately before replacement so an
+        # unmanaged file cannot be silently overwritten after the first check.
+        _validate_managed_config(path)
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, _open_flags(directory=True))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+    _validate_private_regular(path, label="target telemetry config")
+
+
+def _prepare_state(
+    config: StackConfig,
+    *,
+    port_checker: Callable[[str, int], bool] = _port_available,
+    token_creator: Callable[[Path], str] | None = None,
+    token_resolver: Callable[..., str] | None = None,
+) -> PreparedStack:
+    """Create or validate state, acquire its lock, and prepare credentials."""
+
+    token_creator = create_token_file if token_creator is None else token_creator
+    token_resolver = resolve_token if token_resolver is None else token_resolver
+    _ensure_private_directory(config.state_dir)
+    paths = StackPaths.from_state_dir(config.state_dir)
+    lock_fd = _acquire_lock(paths.lock)
+    try:
+        _assert_ports_available(config, port_checker=port_checker)
+        _ensure_private_empty_file(paths.database, label="Observer database")
+        credentials = _prepare_credentials(
+            paths,
+            token_creator=token_creator,
+            token_resolver=token_resolver,
+        )
+        _atomic_write_managed_config(
+            paths.telemetry_config,
+            _telemetry_config_payload(config, paths),
+        )
+    except BaseException:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+        raise
+    return PreparedStack(paths=paths, credentials=credentials, lock_fd=lock_fd)
+
+
+def _build_child_specs(config: StackConfig, paths: StackPaths) -> tuple[ChildSpec, ...]:
+    """Build path-only child argv in mandatory startup order."""
+
+    python = config.python_executable
+    observer = ChildSpec(
+        name="observer",
+        argv=(
+            python,
+            "-m",
+            "lab.observer",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(config.observer_port),
+            "--database",
+            str(paths.database),
+            "--ingest-token-file",
+            str(paths.observer_ingest_token),
+            "--console-token-file",
+            str(paths.observer_console_token),
+            "--reader-token-file",
+            str(paths.observer_reader_token),
+        ),
+    )
+    target_argv = [
+        python,
+        "-m",
+        "lab.target",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(config.target_port),
+        "--agent",
+        config.agent,
+        "--env",
+        config.environment,
+        "--telemetry-config",
+        str(paths.telemetry_config),
+        "--token-file",
+        str(paths.target_token),
+    ]
+    if config.provider_config is not None:
+        target_argv.extend(("--provider-config", str(config.provider_config)))
+    if config.allow_experimental:
+        target_argv.append("--allow-experimental")
+    target = ChildSpec(name="target", argv=tuple(target_argv))
+    operator = ChildSpec(
+        name="operator",
+        argv=(
+            python,
+            "-m",
+            "lab.operator",
+            "--host",
+            "localhost",
+            "--port",
+            str(config.operator_port),
+            "--target-url",
+            config.target_url,
+            "--target-token-file",
+            str(paths.target_token),
+            "--observer-url",
+            config.observer_url,
+            "--reader-token-file",
+            str(paths.observer_reader_token),
+            "--operator-token-file",
+            str(paths.operator_token),
+        ),
+    )
+    return observer, target, operator
+
+
+def _write_log(
+    deps: RuntimeDeps,
+    message: object,
+    *,
+    redactor: _Redactor,
+    prefix: str = "stack",
+) -> None:
+    rendered = redactor(message).replace("\r", "\\r").replace("\n", "\\n")
+    with deps._output_lock:
+        print(f"[{prefix}] {rendered}", file=deps.output, flush=True)
+
+
+def _pump_output(
+    name: str,
+    stream: Any,
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> None:
+    try:
+        for raw_line in stream:
+            line = redactor(raw_line.rstrip("\r\n"))
+            with deps._output_lock:
+                print(f"[{name}] {line}", file=deps.output, flush=True)
+    except (OSError, ValueError):
+        return
+
+
+def _child_environment(
+    environ: Mapping[str, str],
+    credentials: StackCredentials,
+) -> dict[str, str]:
+    secret_values = credentials.values()
+    child_environment = {
+        key: value
+        for key, value in environ.items()
+        if key != TOKEN_ENV_VAR and not any(secret in value for secret in secret_values)
+    }
+    child_environment["PYTHONUNBUFFERED"] = "1"
+    return child_environment
+
+
+def _assert_argv_has_no_credentials(
+    specs: tuple[ChildSpec, ...],
+    credentials: StackCredentials,
+) -> None:
+    for spec in specs:
+        for argument in spec.argv:
+            if any(secret in argument for secret in credentials.values()):
+                raise StackError(f"{spec.name} argv contains credential material")
+
+
+def _launch_child(
+    spec: ChildSpec,
+    prepared: PreparedStack,
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> RunningChild:
+    _write_log(deps, "starting", redactor=redactor, prefix=spec.name)
+    try:
+        process = deps.popen_factory(
+            list(spec.argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            close_fds=True,
+            start_new_session=True,
+            env=_child_environment(deps.environ, prepared.credentials),
+        )
+    except OSError as exc:
+        raise StackError(f"{spec.name} process cannot be started") from exc
+    output_thread = None
+    if process.stdout is not None:
+        output_thread = threading.Thread(
+            target=_pump_output,
+            args=(spec.name, process.stdout),
+            kwargs={"deps": deps, "redactor": redactor},
+            name=f"operator-stack-{spec.name}-output",
+            daemon=True,
+        )
+        output_thread.start()
+    return RunningChild(spec=spec, process=process, output_thread=output_thread)
+
+
+def _response_status(response: Any) -> int:
+    status = getattr(response, "status", None)
+    if status is None:
+        status = response.getcode()
+    if type(status) is not int:
+        raise StackError("readiness response has no HTTP status")
+    return status
+
+
+def _response_url(response: Any, expected_url: str) -> str:
+    geturl = getattr(response, "geturl", None)
+    return expected_url if geturl is None else geturl()
+
+
+def _http_get(
+    opener: Any,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    timeout_s: float,
+) -> tuple[Any, bytes]:
+    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with opener.open(request, timeout=timeout_s) as response:
+            if _response_status(response) != 200:
+                raise StackError("readiness endpoint returned a non-200 status")
+            if _response_url(response, url) != url:
+                raise StackError("readiness endpoint redirected unexpectedly")
+            body = response.read(_READINESS_BODY_LIMIT + 1)
+            response_headers = response.headers
+    except urllib.error.HTTPError as exc:
+        raise StackError(f"readiness endpoint returned HTTP {exc.code}") from exc
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
+        raise _ReadinessPending from exc
+    if len(body) > _READINESS_BODY_LIMIT:
+        raise StackError("readiness response exceeds the size limit")
+    return response_headers, body
+
+
+def _authenticated_json_get(
+    opener: Any,
+    url: str,
+    token: str,
+    *,
+    timeout_s: float,
+) -> dict[str, Any]:
+    headers, body = _http_get(
+        opener,
+        url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        timeout_s=timeout_s,
+    )
+    content_type = headers.get("Content-Type", "")
+    if content_type.partition(";")[0].strip().casefold() != "application/json":
+        raise StackError("readiness response Content-Type is invalid")
+    try:
+        value = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise StackError("readiness response is not valid JSON") from exc
+    if type(value) is not dict:
+        raise StackError("readiness response must be a JSON object")
+    return value
+
+
+def _observer_readiness_check(
+    config: StackConfig,
+    credentials: StackCredentials,
+    *,
+    opener: Any,
+    timeout_s: float,
+) -> None:
+    ingest = _authenticated_json_get(
+        opener,
+        f"{config.observer_url}/v1/ingest/health",
+        credentials.observer_ingest,
+        timeout_s=timeout_s,
+    )
+    reader = _authenticated_json_get(
+        opener,
+        f"{config.observer_url}/v1/read/health",
+        credentials.observer_reader,
+        timeout_s=timeout_s,
+    )
+    if ingest != {"status": "ok"} or reader != {"status": "ok"}:
+        raise StackError("Observer readiness response is invalid")
+
+
+def _validate_protocol_document(value: Any, *, label: str) -> None:
+    if type(value) is not dict:
+        raise StackError(f"{label} protocol document is invalid")
+    if value.get("name") != PROTOCOL_NAME or value.get("version") != PROTOCOL_VERSION:
+        raise StackError(f"{label} protocol is incompatible")
+
+
+def _target_readiness_check(
+    config: StackConfig,
+    credentials: StackCredentials,
+    *,
+    opener: Any,
+    timeout_s: float,
+) -> None:
+    health = _authenticated_json_get(
+        opener,
+        f"{config.target_url}/healthz",
+        credentials.target,
+        timeout_s=timeout_s,
+    )
+    handshake = _authenticated_json_get(
+        opener,
+        f"{config.target_url}/v1/handshake",
+        credentials.target,
+        timeout_s=timeout_s,
+    )
+    if health.get("status") != "ok":
+        raise StackError("Target health response is invalid")
+    _validate_protocol_document(health.get("protocol"), label="Target health")
+    _validate_protocol_document(handshake.get("protocol"), label="Target handshake")
+    if type(handshake.get("target")) is not dict or type(handshake.get("limits")) is not dict:
+        raise StackError("Target handshake response is invalid")
+
+
+def _operator_readiness_check(
+    config: StackConfig,
+    *,
+    opener: Any,
+    timeout_s: float,
+) -> None:
+    headers, body = _http_get(
+        opener,
+        config.operator_url,
+        headers={
+            "Accept": "text/html",
+            "Host": f"localhost:{config.operator_port}",
+        },
+        timeout_s=timeout_s,
+    )
+    content_type = headers.get("Content-Type", "")
+    if content_type.partition(";")[0].strip().casefold() != "text/html" or not body:
+        raise StackError("Operator root readiness response is invalid")
+
+
+def _wait_until_ready(
+    label: str,
+    check: Callable[[float], None],
+    required_children: tuple[RunningChild, ...],
+    *,
+    timeout_s: float,
+    stop_requested: Callable[[], bool],
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> None:
+    deadline = deps.clock() + timeout_s
+    last_pending = False
+    while True:
+        if stop_requested():
+            raise _StopRequested
+        for child in required_children:
+            return_code = child.process.poll()
+            if return_code is not None:
+                raise StackError(
+                    f"{child.spec.name} exited before {label} readiness (status {return_code})"
+                )
+        now = deps.clock()
+        remaining = deadline - now
+        if remaining <= 0:
+            suffix = " after transport failures" if last_pending else ""
+            raise StackError(f"{label} did not become ready before timeout{suffix}")
+        try:
+            check(min(2.0, remaining))
+        except _ReadinessPending:
+            last_pending = True
+        else:
+            _write_log(deps, "ready", redactor=redactor, prefix=label.casefold())
+            return
+        sleep_for = min(deps.poll_interval_s, max(0.0, deadline - deps.clock()))
+        if sleep_for > 0:
+            deps.sleep(sleep_for)
+
+
+def _wait_for_process(process: Any, timeout_s: float) -> bool:
+    try:
+        process.wait(timeout=timeout_s)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return False
+    return True
+
+
+def _send_process_signal(
+    child: RunningChild,
+    signum: int,
+    *,
+    deps: RuntimeDeps,
+) -> None:
+    if child.process.poll() is not None:
+        return
+    try:
+        deps.signal_sender(child.process, signum)
+    except ProcessLookupError:
+        return
+
+
+def _stop_child(
+    child: RunningChild,
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> None:
+    if child.process.poll() is None:
+        _write_log(deps, "stopping", redactor=redactor, prefix=child.spec.name)
+        _send_process_signal(child, signal.SIGINT, deps=deps)
+        if not _wait_for_process(child.process, deps.sigint_timeout_s):
+            _send_process_signal(child, signal.SIGTERM, deps=deps)
+            if not _wait_for_process(child.process, deps.sigterm_timeout_s):
+                _send_process_signal(child, signal.SIGKILL, deps=deps)
+                if not _wait_for_process(child.process, deps.sigkill_timeout_s):
+                    _write_log(
+                        deps,
+                        "did not exit after SIGKILL",
+                        redactor=redactor,
+                        prefix=child.spec.name,
+                    )
+    if child.output_thread is not None:
+        child.output_thread.join(timeout=0.2)
+
+
+def _shutdown_children(
+    children: list[RunningChild],
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> None:
+    for child in reversed(children):
+        try:
+            _stop_child(child, deps=deps, redactor=redactor)
+        except (OSError, ValueError):
+            _write_log(
+                deps,
+                "cleanup encountered an operating-system error",
+                redactor=redactor,
+                prefix=child.spec.name,
+            )
+
+
+def _monitor_children(
+    children: tuple[RunningChild, RunningChild, RunningChild],
+    *,
+    stop_requested: Callable[[], bool],
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> int:
+    observer, target, operator = children
+    observer_degraded = False
+    while True:
+        if stop_requested():
+            return 0
+        target_status = target.process.poll()
+        operator_status = operator.process.poll()
+        if target_status is not None:
+            _write_log(
+                deps,
+                f"Target exited unexpectedly with status {target_status}",
+                redactor=redactor,
+            )
+            return 1
+        if operator_status is not None:
+            _write_log(
+                deps,
+                f"Operator exited unexpectedly with status {operator_status}",
+                redactor=redactor,
+            )
+            return 1
+        observer_status = observer.process.poll()
+        if observer_status is not None and not observer_degraded:
+            observer_degraded = True
+            _write_log(
+                deps,
+                (
+                    f"Observer exited with status {observer_status}; live telemetry is "
+                    "unavailable, but Target and Operator remain active"
+                ),
+                redactor=redactor,
+            )
+        deps.sleep(deps.poll_interval_s)
+
+
+def _display_ready_message(
+    config: StackConfig,
+    paths: StackPaths,
+    *,
+    deps: RuntimeDeps,
+    redactor: _Redactor,
+) -> None:
+    _write_log(deps, f"Operator UI: {config.operator_url}", redactor=redactor)
+    _write_log(
+        deps,
+        f"Operator login token file: {paths.operator_token}",
+        redactor=redactor,
+    )
+    _write_log(
+        deps,
+        f"Observer UI: {config.observer_url}/",
+        redactor=redactor,
+    )
+    _write_log(
+        deps,
+        f"Observer console token file: {paths.observer_console_token}",
+        redactor=redactor,
+    )
+    _write_log(deps, "Press Ctrl+C to stop the stack", redactor=redactor)
+
+
+def _run_supervisor(
+    config: StackConfig,
+    *,
+    deps: RuntimeDeps | None = None,
+    stop_requested: Callable[[], bool] = lambda: False,
+) -> int:
+    """Run the full foreground lifecycle and return the documented exit code."""
+
+    deps = RuntimeDeps() if deps is None else deps
+    prepared: PreparedStack | None = None
+    children: list[RunningChild] = []
+    redactor = _Redactor()
+    ready = False
+    result = 2
+    try:
+        prepared = _prepare_state(config, port_checker=deps.port_checker)
+        redactor = _Redactor(prepared.credentials.values())
+        specs = _build_child_specs(config, prepared.paths)
+        _assert_argv_has_no_credentials(specs, prepared.credentials)
+
+        observer = _launch_child(specs[0], prepared, deps=deps, redactor=redactor)
+        children.append(observer)
+        _wait_until_ready(
+            "Observer",
+            lambda timeout: _observer_readiness_check(
+                config,
+                prepared.credentials,
+                opener=deps.opener,
+                timeout_s=timeout,
+            ),
+            (observer,),
+            timeout_s=config.startup_timeout_s,
+            stop_requested=stop_requested,
+            deps=deps,
+            redactor=redactor,
+        )
+        _validate_private_regular(prepared.paths.database, label="Observer database")
+
+        target = _launch_child(specs[1], prepared, deps=deps, redactor=redactor)
+        children.append(target)
+        _wait_until_ready(
+            "Target",
+            lambda timeout: _target_readiness_check(
+                config,
+                prepared.credentials,
+                opener=deps.opener,
+                timeout_s=timeout,
+            ),
+            (observer, target),
+            timeout_s=config.startup_timeout_s,
+            stop_requested=stop_requested,
+            deps=deps,
+            redactor=redactor,
+        )
+
+        operator = _launch_child(specs[2], prepared, deps=deps, redactor=redactor)
+        children.append(operator)
+        _wait_until_ready(
+            "Operator",
+            lambda timeout: _operator_readiness_check(
+                config,
+                opener=deps.opener,
+                timeout_s=timeout,
+            ),
+            (observer, target, operator),
+            timeout_s=config.startup_timeout_s,
+            stop_requested=stop_requested,
+            deps=deps,
+            redactor=redactor,
+        )
+        ready = True
+        _display_ready_message(config, prepared.paths, deps=deps, redactor=redactor)
+        if config.open_browser:
+            try:
+                opened = deps.browser_open(config.operator_url)
+            except (OSError, webbrowser.Error):
+                opened = False
+            if not opened:
+                _write_log(
+                    deps,
+                    "browser could not be opened automatically; use the Operator URL above",
+                    redactor=redactor,
+                )
+        result = _monitor_children(
+            (observer, target, operator),
+            stop_requested=stop_requested,
+            deps=deps,
+            redactor=redactor,
+        )
+    except (_StopRequested, KeyboardInterrupt):
+        result = 0
+    except (StackError, LabError, OSError, TypeError, ValueError) as exc:
+        message = exc.message if isinstance(exc, LabError) else str(exc)
+        _write_log(deps, f"startup failed: {message}", redactor=redactor)
+        result = 1 if ready else 2
+    finally:
+        _shutdown_children(children, deps=deps, redactor=redactor)
+        if prepared is not None:
+            prepared.close()
+    return result
+
+
+class _TerminationLatch:
+    """Install temporary SIGINT/SIGTERM handlers backed by one event."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._previous: dict[int, Any] = {}
+
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    def _handle(self, signum: int, frame: FrameType | None) -> None:
+        del signum, frame
+        self._event.set()
+
+    def __enter__(self) -> _TerminationLatch:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self._previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:  # noqa: ANN001
+        del exc_type, exc, traceback
+        for signum, previous in self._previous.items():
+            signal.signal(signum, previous)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = _config_from_args(args)
+    except StackError as exc:
+        parser.error(str(exc))
+    with _TerminationLatch() as termination:
+        return _run_supervisor(config, stop_requested=termination.requested)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "DEFAULT_OBSERVER_PORT",
+    "DEFAULT_OPERATOR_PORT",
+    "DEFAULT_STACK_STATE_DIR",
+    "DEFAULT_STARTUP_TIMEOUT_S",
+    "DEFAULT_TARGET_PORT",
+    "ChildSpec",
+    "PreparedStack",
+    "RunningChild",
+    "RuntimeDeps",
+    "StackConfig",
+    "StackCredentials",
+    "StackError",
+    "StackPaths",
+    "main",
+]
