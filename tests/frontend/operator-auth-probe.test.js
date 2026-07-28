@@ -102,6 +102,43 @@ describe("Operator authentication probe", () => {
     assert.equal(requests, 2);
   });
 
+  it("does not replace a message's busy state when a prior probe settles", async () => {
+    const successful = deferred();
+    const successContext = fixture({ requestConversation: () => successful.promise });
+    const successProbe = successContext.probe.probe();
+    successContext.setSending(true);
+    successful.resolve({});
+    assert.deepEqual(
+      await successProbe,
+      { status: "skipped", reason: "sending" },
+    );
+    assert.deepEqual(successContext.calls.authenticated, []);
+
+    const failed = deferred();
+    const failureContext = fixture({ requestConversation: () => failed.promise });
+    const failureProbe = failureContext.probe.probe();
+    failureContext.setSending(true);
+    failed.reject({ status: 503 });
+    assert.deepEqual(
+      await failureProbe,
+      { status: "skipped", reason: "sending" },
+    );
+    assert.deepEqual(failureContext.calls.offline, []);
+  });
+
+  it("still closes an expired authentication boundary during a message", async () => {
+    const failed = deferred();
+    const context = fixture({ requestConversation: () => failed.promise });
+    const probe = context.probe.probe();
+    context.setSending(true);
+    const unauthorized = { status: 401 };
+    failed.reject(unauthorized);
+
+    assert.deepEqual(await probe, { status: "unauthorized" });
+    assert.deepEqual(context.calls.unauthorized, [unauthorized]);
+    assert.deepEqual(context.calls.offline, []);
+  });
+
   it("resets the throttle after an authentication transition", async () => {
     let requests = 0;
     const context = fixture({

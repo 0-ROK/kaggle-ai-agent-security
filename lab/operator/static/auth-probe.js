@@ -34,14 +34,23 @@ export function createAuthProbe({
       .then(
         (value) => {
           if (authEpoch !== getAuthEpoch()) return { status: "stale" };
+          if (isSending()) {
+            return { status: "skipped", reason: "sending" };
+          }
           onAuthenticated(value);
           return { status: "authenticated" };
         },
         (error) => {
           if (authEpoch !== getAuthEpoch()) return { status: "stale" };
+          // A 401 is an authentication boundary, so it still wins if a message
+          // started after this probe. Non-auth failures must not overwrite the
+          // message's busy state.
           if (unauthorized(error)) {
             onUnauthorized(error);
             return { status: "unauthorized" };
+          }
+          if (isSending()) {
+            return { status: "skipped", reason: "sending" };
           }
           onOffline(error);
           return { status: "offline" };
