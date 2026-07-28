@@ -126,6 +126,7 @@ p {
 .eyebrow,
 .archive-section-heading,
 .run-meta,
+.run-identity,
 .session-meta,
 .message-time,
 .turn-index,
@@ -496,6 +497,23 @@ p {
   white-space: nowrap;
 }
 
+.run-identity {
+  color: var(--ink-soft);
+  display: block;
+  font-size: 0.61rem;
+  line-height: 1.35;
+  margin-top: 0.3rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-identity[data-state="missing"],
+.run-identity[data-state="invalid"],
+.run-identity[data-state="unsupported"] {
+  color: var(--muted);
+}
+
 .run-meta {
   color: var(--muted);
   display: flex;
@@ -615,6 +633,7 @@ p {
 .conversation-header {
   background: rgb(244 247 251 / 94%);
   border-bottom: 1px solid var(--rule);
+  flex-wrap: wrap;
   gap: 1rem;
   min-height: 5.15rem;
   padding: 0.8rem clamp(1rem, 3vw, 2.3rem);
@@ -623,6 +642,7 @@ p {
 }
 
 .conversation-title {
+  flex: 1 1 32rem;
   min-width: 0;
 }
 
@@ -643,10 +663,73 @@ p {
 .conversation-title p {
   color: var(--muted);
   font-size: 0.72rem;
-  margin-top: 0.22rem;
+  margin-top: 0.38rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.execution-identity {
+  align-items: stretch;
+  background: rgb(255 255 255 / 72%);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--cobalt);
+  display: flex;
+  margin-top: 0.48rem;
+  max-width: 100%;
+  min-width: 0;
+  width: fit-content;
+}
+
+.execution-identity[data-state="missing"],
+.execution-identity[data-state="invalid"],
+.execution-identity[data-state="unsupported"] {
+  border-left-color: var(--muted);
+}
+
+.identity-field {
+  border-right: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+  justify-content: center;
+  max-width: min(23rem, 35vw);
+  min-width: 7.2rem;
+  overflow: hidden;
+  padding: 0.3rem 0.56rem;
+}
+
+.identity-field small {
+  color: var(--muted);
+  font-family: "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.5rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+}
+
+.identity-field strong {
+  display: block;
+  font-family: "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.62rem;
+  font-weight: 620;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.identity-detail {
+  align-self: stretch;
+  border: 0;
+  color: var(--cobalt);
+  flex: 0 0 auto;
+  font-size: 0.62rem;
+  font-weight: 680;
+  padding: 0.35rem 0.58rem;
+  white-space: nowrap;
+}
+
+.identity-detail:hover {
+  background: var(--cobalt-soft);
 }
 
 .run-status {
@@ -957,6 +1040,27 @@ p {
   color: var(--muted);
   font-size: 0.57rem;
   margin-right: auto;
+  max-width: 72%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-identity-marker {
+  padding: 0 0 1rem 3.2rem;
+}
+
+.turn-identity-footer {
+  border-top: 1px solid var(--rule);
+  display: flex;
+  max-width: min(48rem, 96%);
+  padding-top: 0.38rem;
+}
+
+.turn-identity-footer .turn-index {
+  display: block;
+  max-width: 100%;
 }
 
 .copy-message,
@@ -1485,6 +1589,20 @@ body.detail-open .detail-drawer {
     flex-direction: column;
   }
 
+  .conversation-title {
+    flex: 0 1 auto;
+    width: 100%;
+  }
+
+  .execution-identity {
+    width: 100%;
+  }
+
+  .identity-field {
+    flex: 1 1 8rem;
+    max-width: none;
+  }
+
   .conversation-actions {
     justify-content: space-between;
     width: 100%;
@@ -1560,6 +1678,26 @@ body.detail-open .detail-drawer {
     max-width: 75vw;
   }
 
+  .execution-identity {
+    flex-wrap: wrap;
+  }
+
+  .identity-field {
+    flex-basis: calc(50% - 1px);
+    min-width: 0;
+  }
+
+  .identity-field:first-child {
+    flex-basis: 100%;
+  }
+
+  .identity-detail {
+    border-top: 1px solid var(--rule);
+    flex: 1 0 100%;
+    padding: 0.42rem 0.55rem;
+    text-align: left;
+  }
+
   .conversation-actions {
     gap: 0.35rem;
   }
@@ -1581,6 +1719,10 @@ body.detail-open .detail-drawer {
     font-size: 0.9rem;
   }
 
+  .turn-index {
+    max-width: 62%;
+  }
+
   .conversation-scroll {
     padding: 1.2rem 0.65rem 4rem;
   }
@@ -1592,6 +1734,7 @@ body.detail-open .detail-drawer {
   .session-break,
   .interaction-divider,
   .thread-entry,
+  .turn-identity-marker,
   .interaction-result {
     padding-left: 1.75rem;
   }

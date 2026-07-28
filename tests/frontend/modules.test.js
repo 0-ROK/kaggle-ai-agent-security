@@ -9,7 +9,16 @@ import { describe, it } from "node:test";
 
 const STATIC_URL = new URL("../../lab/observer/static/", import.meta.url);
 const PACKAGE_URL = new URL("../../package.json", import.meta.url);
+const INDEX_URL = new URL("index.html", STATIC_URL);
+const APP_URL = new URL("app.js", STATIC_URL);
 const STATIC_PREFIX = "lab/observer/static/";
+const EXECUTION_IDENTITY_IDS = [
+  "execution-identity",
+  "execution-model",
+  "execution-framework",
+  "execution-runtime",
+  "execution-detail",
+];
 
 // Modules that wire the DOM and cannot be imported outside a browser.  Adding
 // one here is a deliberate decision: it removes the module from the coverage
@@ -57,6 +66,22 @@ describe("console module census", () => {
     const present = await consoleModules();
     for (const name of DOM_MODULES) {
       assert.ok(present.includes(name), `${name} is allowlisted but no longer exists`);
+    }
+  });
+
+  it("keeps execution identity markup wired to the DOM controller", async () => {
+    const [markup, controller] = await Promise.all([
+      readFile(INDEX_URL, "utf8"),
+      readFile(APP_URL, "utf8"),
+    ]);
+
+    for (const id of EXECUTION_IDENTITY_IDS) {
+      assert.equal(
+        [...markup.matchAll(new RegExp(`id="${id}"`, "g"))].length,
+        1,
+        `${id} must appear exactly once in index.html`,
+      );
+      assert.match(controller, new RegExp(`#${id}`), `${id} is not wired in app.js`);
     }
   });
 });
