@@ -251,6 +251,53 @@ def _error(response: urllib.error.HTTPError) -> dict[str, Any]:
     return json.load(response)["error"]
 
 
+def test_static_assets_enforce_exact_host_and_security_headers() -> None:
+    with running_operator() as (url, server, _):
+        opener = urllib.request.build_opener()
+        with pytest.raises(urllib.error.HTTPError) as wrong_host:
+            urllib.request.urlopen(f"{url}/", timeout=3)
+        assert wrong_host.value.code == 421
+
+        delivered = {}
+        for path, content_type in (
+            ("/", "text/html; charset=utf-8"),
+            ("/app.css", "text/css; charset=utf-8"),
+            ("/app.js", "text/javascript; charset=utf-8"),
+            ("/model.js", "text/javascript; charset=utf-8"),
+            ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
+        ):
+            with _request(opener, url, server, path) as response:
+                delivered[path] = response.read().decode("utf-8")
+                assert response.headers["Content-Type"] == content_type
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
+                assert response.headers["X-Frame-Options"] == "DENY"
+                assert response.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+                assert "microphone=()" in response.headers["Permissions-Policy"]
+                assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+        serialized = json.dumps(delivered)
+        for secret in (
+            OPERATOR_TOKEN,
+            TARGET_TOKEN,
+            READER_TOKEN,
+            RAW_SESSION_SECRET,
+            RAW_REQUEST_SECRET,
+            OBSERVATION_RUN,
+            OBSERVATION_SESSION,
+        ):
+            assert secret not in serialized
+        for asset in ("/app.js", "/model.js", "/web/static/target-identity.js"):
+            for forbidden_control_detail in (
+                "/v1/sessions",
+                "/interact",
+                "/reset",
+                "/snapshot",
+                "Authorization",
+                "127.0.0.1:8000",
+            ):
+                assert forbidden_control_detail not in delivered[asset]
+
+
 def test_login_requires_exact_origin_strict_json_and_host_only_cookie() -> None:
     with running_operator() as (url, server, _):
         opener = urllib.request.build_opener()

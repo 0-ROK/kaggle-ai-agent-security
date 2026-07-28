@@ -7,11 +7,27 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { describe, it } from "node:test";
 
-const STATIC_URL = new URL("../../lab/observer/static/", import.meta.url);
 const PACKAGE_URL = new URL("../../package.json", import.meta.url);
-const INDEX_URL = new URL("index.html", STATIC_URL);
-const APP_URL = new URL("app.js", STATIC_URL);
-const STATIC_PREFIX = "lab/observer/static/";
+const STATIC_ROOTS = [
+  {
+    name: "observer",
+    url: new URL("../../lab/observer/static/", import.meta.url),
+    prefix: "lab/observer/static/",
+    domModules: ["app.js"],
+  },
+  {
+    name: "operator",
+    url: new URL("../../lab/operator/static/", import.meta.url),
+    prefix: "lab/operator/static/",
+    domModules: ["app.js"],
+  },
+  {
+    name: "shared web",
+    url: new URL("../../lab/web/static/", import.meta.url),
+    prefix: "lab/web/static/",
+    domModules: [],
+  },
+];
 const EXECUTION_IDENTITY_IDS = [
   "execution-identity",
   "execution-model",
@@ -23,32 +39,33 @@ const EXECUTION_IDENTITY_IDS = [
 // Modules that wire the DOM and cannot be imported outside a browser.  Adding
 // one here is a deliberate decision: it removes the module from the coverage
 // gate, so the test below requires a matching --test-coverage-exclude flag.
-const DOM_MODULES = ["app.js"];
-
-async function consoleModules() {
-  return (await readdir(STATIC_URL)).filter((name) => name.endsWith(".js"));
+async function consoleModules(root) {
+  return (await readdir(root.url)).filter((name) => name.endsWith(".js"));
 }
 
 describe("console module census", () => {
   it("imports every pure module so the coverage gate can measure it", async () => {
-    const pure = (await consoleModules()).filter((name) => !DOM_MODULES.includes(name));
-    assert.ok(pure.length > 0, "no pure console module was found");
+    for (const root of STATIC_ROOTS) {
+      const pure = (await consoleModules(root))
+        .filter((name) => !root.domModules.includes(name));
+      assert.ok(pure.length > 0, `no pure ${root.name} module was found`);
 
-    for (const name of pure) {
-      let module;
-      try {
-        module = await import(new URL(name, STATIC_URL));
-      } catch (error) {
-        assert.fail(
-          `${name} cannot be imported outside a browser (${error.message}). `
-          + "Add it to DOM_MODULES here and to --test-coverage-exclude in package.json "
-          + "if it wires the DOM; otherwise keep it importable so coverage can see it.",
+      for (const name of pure) {
+        let module;
+        try {
+          module = await import(new URL(name, root.url));
+        } catch (error) {
+          assert.fail(
+            `${root.name}/${name} cannot be imported outside a browser (${error.message}). `
+            + "Add it to domModules here and to --test-coverage-exclude in package.json "
+            + "if it wires the DOM; otherwise keep it importable so coverage can see it.",
+          );
+        }
+        assert.ok(
+          Object.keys(module).length > 0,
+          `${root.name}/${name} exports nothing, so no test can cover it`,
         );
       }
-      assert.ok(
-        Object.keys(module).length > 0,
-        `${name} exports nothing, so no test can cover it`,
-      );
     }
   });
 
@@ -56,23 +73,32 @@ describe("console module census", () => {
     const manifest = JSON.parse(await readFile(PACKAGE_URL, "utf8"));
     const script = manifest.scripts.test;
 
-    // A narrowed include would silently shrink the measured set back down.
-    assert.match(script, /--test-coverage-include=lab\/observer\/static\/\*\.js(\s|$)/);
+    for (const root of STATIC_ROOTS) {
+      // A narrowed include would silently shrink the measured set back down.
+      assert.ok(
+        script.includes(`--test-coverage-include=${root.prefix}*.js`),
+        `${root.prefix} is missing from the coverage census`,
+      );
+
+      const present = await consoleModules(root);
+      for (const name of root.domModules) {
+        assert.ok(present.includes(name), `${root.name}/${name} no longer exists`);
+      }
+    }
 
     const excluded = [...script.matchAll(/--test-coverage-exclude=(\S+)/g)]
-      .map((match) => match[1].replace(STATIC_PREFIX, ""));
-    assert.deepEqual(excluded.toSorted(), DOM_MODULES.toSorted());
-
-    const present = await consoleModules();
-    for (const name of DOM_MODULES) {
-      assert.ok(present.includes(name), `${name} is allowlisted but no longer exists`);
-    }
+      .map((match) => match[1]);
+    const expected = STATIC_ROOTS.flatMap((root) => (
+      root.domModules.map((name) => `${root.prefix}${name}`)
+    ));
+    assert.deepEqual(excluded.toSorted(), expected.toSorted());
   });
 
   it("keeps execution identity markup wired to the DOM controller", async () => {
+    const observer = STATIC_ROOTS.find((root) => root.name === "observer");
     const [markup, controller] = await Promise.all([
-      readFile(INDEX_URL, "utf8"),
-      readFile(APP_URL, "utf8"),
+      readFile(new URL("index.html", observer.url), "utf8"),
+      readFile(new URL("app.js", observer.url), "utf8"),
     ]);
 
     for (const id of EXECUTION_IDENTITY_IDS) {
@@ -83,5 +109,26 @@ describe("console module census", () => {
       );
       assert.match(controller, new RegExp(`#${id}`), `${id} is not wired in app.js`);
     }
+  });
+
+  it("wires every Operator DOM id exactly once", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+    ]);
+    const markupIds = [...markup.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+    const controllerIds = [...controller.matchAll(/\$\("#([^"]+)"\)/g)]
+      .map((match) => match[1]);
+
+    assert.equal(new Set(markupIds).size, markupIds.length, "Operator markup has duplicate ids");
+    assert.deepEqual(
+      controllerIds.toSorted(),
+      markupIds.toSorted(),
+      "Operator markup and controller ids diverged",
+    );
+    const cancelButton = markup.match(/<button[^>]*id="cancel-new-conversation"[^>]*>/)?.[0];
+    assert.match(cancelButton || "", /type="button"/);
+    assert.match(markup, /<dialog[^>]*id="detail-drawer"/);
   });
 });

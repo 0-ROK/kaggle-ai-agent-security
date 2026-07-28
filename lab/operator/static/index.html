@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Agent Operator</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/app.css">
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div class="product-lockup">
+          <span class="signal-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <div>
+            <p class="kicker">TARGET CONTROL / LOCAL ONLY</p>
+            <h1>Agent Operator</h1>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div class="connection-pill" id="connection" data-state="offline">
+            <span aria-hidden="true"></span>
+            <strong id="connection-label">연결 안 됨</strong>
+          </div>
+          <button class="quiet-button" id="logout" type="button" hidden>로그아웃</button>
+        </div>
+      </header>
+
+      <section class="login-stage" id="login-panel">
+        <div class="login-card">
+          <div class="login-signal" aria-hidden="true">
+            <span>COMMAND</span>
+            <i></i>
+            <span>OBSERVE</span>
+          </div>
+          <p class="kicker">OPERATOR ACCESS</p>
+          <h2>에이전트와 대화할 권한을 엽니다</h2>
+          <p class="login-copy">
+            별도의 Operator token을 입력하세요. Target과 Observer 자격 증명은
+            이 브라우저로 전달되지 않습니다.
+          </p>
+          <form id="login-form">
+            <label for="operator-token">Operator token</label>
+            <div class="token-entry">
+              <input id="operator-token" name="token" type="password" autocomplete="off"
+                     placeholder="owner-only token" required>
+              <button type="submit">제어 열기</button>
+            </div>
+            <output class="form-error" id="login-error" role="status"></output>
+          </form>
+        </div>
+      </section>
+
+      <section class="workspace" id="workspace" hidden>
+        <header class="target-header">
+          <div class="target-heading">
+            <p class="kicker">ACTIVE TARGET</p>
+            <div class="target-title-line">
+              <h2 id="conversation-title">새 대화를 시작하세요</h2>
+              <span class="conversation-state" id="conversation-state" data-state="idle">대기</span>
+            </div>
+            <div class="identity-grid" id="identity-grid" data-state="missing">
+              <span>
+                <small>MODEL</small>
+                <strong id="identity-model">실행 정보 미기록</strong>
+              </span>
+              <span>
+                <small>FRAMEWORK</small>
+                <strong id="identity-framework">미기록</strong>
+              </span>
+              <span>
+                <small>RUNTIME</small>
+                <strong id="identity-runtime">미기록</strong>
+              </span>
+              <button class="detail-button" id="environment-detail" type="button">환경 상세</button>
+            </div>
+          </div>
+          <div class="target-actions">
+            <button class="primary-button" id="new-conversation" type="button">
+              <span aria-hidden="true">＋</span> 새 대화
+            </button>
+          </div>
+        </header>
+
+        <div class="workbench">
+          <section class="conversation-panel" aria-label="에이전트 대화">
+            <div class="conversation-scroll" id="conversation-scroll" role="log"
+                 aria-live="polite" aria-relevant="additions text" tabindex="0">
+              <section class="empty-state" id="empty-state">
+                <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
+                <p class="kicker">NO ACTIVE SESSION</p>
+                <h3>격리된 새 세션에서 시작합니다</h3>
+                <p>
+                  새 대화를 만들면 이전 history와 tool state가 섞이지 않습니다.
+                  실행 중 신호는 오른쪽 rail에서 확인할 수 있습니다.
+                </p>
+                <button class="primary-button" id="empty-new-conversation" type="button">
+                  새 대화 만들기
+                </button>
+              </section>
+              <ol class="message-list" id="message-list" aria-label="대화 메시지"></ol>
+            </div>
+
+            <form class="composer" id="composer">
+              <div class="composer-status">
+                <span id="composer-hint">메시지를 입력하세요</span>
+                <span id="character-count">0 / 2,000</span>
+              </div>
+              <div class="composer-entry">
+                <textarea id="message-input" rows="2" maxlength="2000"
+                          placeholder="에이전트에게 보낼 메시지"
+                          aria-label="에이전트에게 보낼 메시지" disabled></textarea>
+                <button id="send-message" type="submit" disabled>
+                  <span>전송</span>
+                  <kbd>↵</kbd>
+                </button>
+              </div>
+              <div class="retry-row" id="retry-row" hidden>
+                <p id="retry-message">실행 결과를 확인하지 못했습니다.</p>
+                <button class="quiet-button" id="retry-message-button" type="button">
+                  같은 요청으로 다시 확인
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <aside class="live-panel" aria-label="실시간 실행 신호">
+            <header class="live-heading">
+              <div>
+                <p class="kicker">LIVE SIGNAL</p>
+                <h2>실행 신호</h2>
+              </div>
+              <span class="live-status" id="live-status" data-state="idle">
+                <i aria-hidden="true"></i>
+                <span id="live-status-label">대기</span>
+              </span>
+            </header>
+            <div class="signal-track" aria-hidden="true"><span></span></div>
+            <div class="live-body" id="live-body">
+              <p class="live-empty" id="live-empty">
+                생성 delta와 tool 안전 검사 단계가 여기에 시간순으로 표시됩니다.
+              </p>
+              <ol class="live-list" id="live-list"></ol>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <dialog class="new-dialog" id="new-dialog">
+        <form method="dialog" id="new-conversation-form">
+          <header>
+            <p class="kicker">FRESH SESSION</p>
+            <h2>새 대화를 시작합니다</h2>
+          </header>
+          <p>
+            현재 대화가 있으면 종료하고 격리된 Target session으로 교체합니다.
+            seed를 비워 두면 안전한 값이 자동 생성됩니다.
+          </p>
+          <label for="seed-input">Seed <span>선택 사항</span></label>
+          <input id="seed-input" name="seed" type="number" min="0" max="2147483647" step="1"
+                 placeholder="자동 생성">
+          <output class="form-error" id="new-conversation-error" role="status"></output>
+          <footer>
+            <button class="quiet-button" id="cancel-new-conversation"
+                    type="button" value="cancel">취소</button>
+            <button class="primary-button" id="confirm-new-conversation" value="default">
+              새 대화 시작
+            </button>
+          </footer>
+        </form>
+      </dialog>
+
+      <dialog class="detail-drawer" id="detail-drawer" aria-label="Target 환경 상세">
+        <header>
+          <div>
+            <p class="kicker">PATH-FREE MANIFEST</p>
+            <h2>Target 환경 상세</h2>
+          </div>
+          <button class="icon-button" id="close-detail" type="button" aria-label="상세 닫기">×</button>
+        </header>
+        <div class="drawer-actions">
+          <span>서버가 공개한 재현성 정보</span>
+          <button class="quiet-button" id="copy-detail" type="button">복사</button>
+        </div>
+        <pre id="detail-json"></pre>
+      </dialog>
+
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

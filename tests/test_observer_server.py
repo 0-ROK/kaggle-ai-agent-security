@@ -233,6 +233,7 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         ("/app.css", "text/css; charset=utf-8"),
         ("/app.js", "text/javascript; charset=utf-8"),
         ("/model.js", "text/javascript; charset=utf-8"),
+        ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
     ):
         with _request(url, path) as response:
             delivered[path] = response.read().decode("utf-8")
@@ -242,7 +243,8 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
 
     assert '<script type="module" src="/app.js">' in delivered["/"]
     assert 'from "/model.js"' in delivered["/app.js"]
-    for asset in ("/app.js", "/model.js"):
+    assert 'from "../../web/static/target-identity.js"' in delivered["/model.js"]
+    for asset in ("/app.js", "/model.js", "/web/static/target-identity.js"):
         for forbidden_control_surface in (
             "/v1/targets",
             "/interact",

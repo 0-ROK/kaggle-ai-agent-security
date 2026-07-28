@@ -42,6 +42,17 @@ _SESSION_TTL_S: Final[int] = 8 * 60 * 60
 _MAX_MESSAGE_CHARS: Final[int] = 2_000
 _MAX_CLIENT_MESSAGE_ID_CHARS: Final[int] = 128
 _CONVERSATION_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,256}")
+_STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
+_STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/model.js": ("model.js", "text/javascript; charset=utf-8"),
+    "/web/static/target-identity.js": (
+        "../../web/static/target-identity.js",
+        "text/javascript; charset=utf-8",
+    ),
+}
 _CONTENT_SECURITY_POLICY: Final[str] = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -294,6 +305,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         if method in {"POST", "DELETE"}:
             self._require_origin()
         parsed = urlsplit(self.path)
+
+        if parsed.path in _STATIC_FILES:
+            self._require_get(method, parsed)
+            self._static(parsed.path)
+            return
 
         if parsed.path == "/v1/auth/session":
             if method == "POST":
@@ -661,6 +677,17 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
 
     def _sse_comment(self, value: str) -> None:
         self.wfile.write(f": {value}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def _static(self, path: str) -> None:
+        relative_path, content_type = _STATIC_FILES[path]
+        data = (_STATIC_DIR / relative_path).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(data)
         self.wfile.flush()
 
     def _json(
