@@ -37,6 +37,7 @@ _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
+_STREAM_HEARTBEAT_S: Final[float] = 10.0
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
 DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-observer"
@@ -435,6 +436,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
+        last_write = time.monotonic()
         try:
             while True:
                 if not self.observer.valid_console_session(session):
@@ -450,6 +452,11 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     )
                 if events:
                     self.wfile.flush()
+                    last_write = time.monotonic()
+                elif time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_write = time.monotonic()
                 time.sleep(0.1)
         except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
             pass
@@ -481,6 +488,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
+        last_write = time.monotonic()
         try:
             while True:
                 events = self.observer.store.events_for_session(
@@ -497,6 +505,11 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     )
                 if events:
                     self.wfile.flush()
+                    last_write = time.monotonic()
+                elif time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_write = time.monotonic()
                 time.sleep(0.1)
         except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
             pass

@@ -467,6 +467,25 @@ def test_expired_session_close_is_idempotent(target_url):
     client.close()
 
 
+def test_session_cleanup_can_use_a_shorter_request_timeout(target_url):
+    url, _ = target_url
+    client = RemoteTargetClient(url, TOKEN, timeout_s=30)
+    env = client.create_session(1)
+    original_opener = client._opener
+    seen: list[tuple[str, float]] = []
+
+    class RecordingOpener:
+        def open(self, request, timeout):  # noqa: ANN001
+            seen.append((request.get_method(), timeout))
+            return original_opener.open(request, timeout=timeout)
+
+    client._opener = RecordingOpener()
+    env.close(timeout_s=0.25)
+    client.close()
+
+    assert seen == [("DELETE", 0.25)]
+
+
 def test_exceptional_session_exit_abandons_without_deleting_remotely(target_url):
     url, runtime = target_url
     client = RemoteTargetClient(url, TOKEN)

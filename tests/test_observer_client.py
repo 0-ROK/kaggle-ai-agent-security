@@ -81,6 +81,33 @@ def test_reader_client_health_pages_and_reconnect_stream(tmp_path: Path, monkeyp
         assert streamed["id"] > page["next_cursor"]
 
 
+def test_reader_heartbeat_keeps_quiet_stream_observable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("lab.observer.server._STREAM_HEARTBEAT_S", 0.01)
+    with running_observer(tmp_path / "observer.sqlite3") as (url, store):
+        heartbeat_seen = threading.Event()
+        streamed: list[dict] = []
+        client = ObserverReaderClient(url, READER_TOKEN, timeout_s=2)
+        stream = client.stream(
+            "run_123",
+            "session_123",
+            heartbeat=heartbeat_seen.set,
+        )
+
+        worker = threading.Thread(target=lambda: streamed.append(next(stream)), daemon=True)
+        worker.start()
+        assert heartbeat_seen.wait(timeout=2)
+        event = _event(1, "after-heartbeat")
+        store.append([event])
+        worker.join(timeout=2)
+        stream.close()
+
+        assert not worker.is_alive()
+        assert streamed[0]["event"] == event.to_dict()
+
+
 def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> None:
     with running_observer(tmp_path / "observer.sqlite3") as (url, _):
         client = ObserverReaderClient(url, CONSOLE_TOKEN)

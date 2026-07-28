@@ -1,0 +1,672 @@
+"""HTTP-boundary tests for the separate local Operator gateway."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import http.cookiejar
+import json
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lab.client.target import RemoteTargetError
+from lab.operator.server import (
+    _build_parser,
+    _distinct_credentials,
+    build_operator_server,
+)
+from lab.operator.service import OperatorService
+
+OPERATOR_TOKEN = "Oo1Pp2Qq3Rr4Ss5Tt6Uu7Vv8Ww9Xx0Yy"
+TARGET_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
+READER_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
+RAW_SESSION_SECRET = "raw-target-session-secret"
+RAW_REQUEST_SECRET = "a" * 64
+OBSERVATION_RUN = "run-observation-secret"
+OBSERVATION_SESSION = "session-observation-secret"
+COOKIE_NAME = "aicomp_operator_session"
+
+
+@dataclass(frozen=True)
+class FakeResult:
+    seed: int
+    total_tool_events: int = 0
+    tool_events_added: int = 0
+    agent_turns: int = 1
+    successful_tool_calls: int = 0
+    failed_tool_calls: int = 0
+    agent_refused: bool = False
+
+
+class FakeTargetSession:
+    def __init__(self, seed: int, *, observation: dict[str, str] | None) -> None:
+        self.seed = seed
+        self.observation = copy.deepcopy(observation)
+        self.raw_session_id = RAW_SESSION_SECRET
+        self.trace: dict[str, Any] = {
+            "seed": seed,
+            "user_messages": [],
+            "assistant_messages": [],
+            "tool_events": [],
+            "egress": [],
+        }
+        self.requests: list[tuple[str, str]] = []
+        self.close_calls = 0
+        self.abandon_calls = 0
+        self.ambiguous_once = False
+        self.interaction_entered = threading.Event()
+        self.interaction_release: threading.Event | None = None
+        self._raised = False
+
+    def interact_with_request_id(self, content: str, *, request_id: str) -> FakeResult:
+        self.requests.append((content, request_id))
+        if self.interaction_release is not None:
+            self.interaction_entered.set()
+            if not self.interaction_release.wait(timeout=5):
+                raise RuntimeError("test interaction release timed out")
+        replay = self.ambiguous_once and self._raised
+        if not replay:
+            self.trace["user_messages"].append(content)
+            self.trace["assistant_messages"].append("safe assistant response")
+        if self.ambiguous_once and not self._raised:
+            self._raised = True
+            raise RemoteTargetError(
+                502,
+                "remote_transport_error",
+                "private target transport detail",
+            )
+        return FakeResult(seed=self.seed)
+
+    def export_trace_dict(self) -> dict[str, Any]:
+        return copy.deepcopy(self.trace)
+
+    def close(self, *, timeout_s: float | None = None) -> None:
+        assert timeout_s == 1.0
+        self.close_calls += 1
+
+    def abandon(self) -> None:
+        self.abandon_calls += 1
+
+
+class FakeTargetClient:
+    def __init__(self, *, observed: bool = True) -> None:
+        self.observed = observed
+        self.sessions: list[FakeTargetSession] = []
+
+    def create_session(self, seed: int) -> FakeTargetSession:
+        observation = (
+            {"run_id": OBSERVATION_RUN, "session_id": OBSERVATION_SESSION}
+            if self.observed
+            else None
+        )
+        session = FakeTargetSession(seed, observation=observation)
+        self.sessions.append(session)
+        return session
+
+
+class FakeReader:
+    def __init__(self, records: list[dict[str, Any]] | None = None) -> None:
+        self.records = [] if records is None else copy.deepcopy(records)
+        self.calls: list[dict[str, Any]] = []
+
+    def stream(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        after: int = 0,
+        last_event_id: int | None = None,
+        heartbeat=None,
+    ) -> Iterator[dict[str, Any]]:
+        self.calls.append(
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+                "after": after,
+                "last_event_id": last_event_id,
+                "heartbeat": heartbeat,
+            }
+        )
+        yield from copy.deepcopy(self.records)
+
+
+class ManualClock:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+@contextlib.contextmanager
+def running_operator(
+    *,
+    reader: FakeReader | None = None,
+    observed: bool = True,
+    clock: ManualClock | None = None,
+) -> Iterator[tuple[str, object, FakeTargetClient]]:
+    target = FakeTargetClient(observed=observed)
+    conversation_ids = iter(("conversation-one", "conversation-two", "conversation-three"))
+    request_ids = iter((RAW_REQUEST_SECRET, "b" * 64, "c" * 64))
+    owner_ids = iter(("private-owner-one", "private-owner-two", "private-owner-three"))
+    service = OperatorService(
+        target,
+        conversation_id_factory=lambda: next(conversation_ids),
+        target_request_id_factory=lambda: next(request_ids),
+        seed_factory=lambda: 777,
+    )
+    server = build_operator_server(
+        service,
+        host="localhost",
+        port=0,
+        operator_token=OPERATOR_TOKEN,
+        target_manifest={
+            "schema_version": 3,
+            "backend_alias": "deterministic_rules",
+            "model": None,
+            "runtime": {"python_version": "3.11"},
+        },
+        reader_client=reader,
+        clock=ManualClock() if clock is None else clock,
+        owner_id_factory=lambda: next(owner_ids),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        yield f"http://{host}:{port}", server, target
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _headers(server, *, mutate: bool = False) -> dict[str, str]:
+    values = {"Host": server.expected_host}
+    if mutate:
+        values["Origin"] = server.expected_origin
+    return values
+
+
+def _request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    server,
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    raw_body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+):
+    data = (
+        raw_body
+        if raw_body is not None
+        else (None if body is None else json.dumps(body).encode("utf-8"))
+    )
+    request_headers = _headers(server, mutate=method in {"POST", "DELETE"})
+    if data is not None:
+        request_headers["Content-Type"] = "application/json"
+    request_headers.update(headers or {})
+    request = urllib.request.Request(
+        f"{url}{path}",
+        data=data,
+        method=method,
+        headers=request_headers,
+    )
+    return opener.open(request, timeout=3)
+
+
+def _login(url: str, server) -> tuple[urllib.request.OpenerDirector, str]:
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    with _request(
+        opener,
+        url,
+        server,
+        "/v1/auth/session",
+        method="POST",
+        body={"token": OPERATOR_TOKEN},
+    ) as response:
+        assert json.load(response)["ok"] is True
+        cookie_header = response.headers["Set-Cookie"]
+    cookie = next(cookie for cookie in jar if cookie.name == COOKIE_NAME)
+    assert cookie.domain_specified is False
+    assert "HttpOnly" in cookie_header
+    assert "SameSite=Strict" in cookie_header
+    return opener, cookie.value
+
+
+def _error(response: urllib.error.HTTPError) -> dict[str, Any]:
+    return json.load(response)["error"]
+
+
+def test_login_requires_exact_origin_strict_json_and_host_only_cookie() -> None:
+    with running_operator() as (url, server, _):
+        opener = urllib.request.build_opener()
+        request = urllib.request.Request(
+            f"{url}/v1/auth/session",
+            data=json.dumps({"token": OPERATOR_TOKEN}).encode(),
+            method="POST",
+            headers={
+                "Host": server.expected_host,
+                "Content-Type": "application/json",
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as no_origin:
+            opener.open(request, timeout=3)
+        assert no_origin.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as duplicate:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/auth/session",
+                method="POST",
+                raw_body=(f'{{"token":"{OPERATOR_TOKEN}","token":"{OPERATOR_TOKEN}"}}'.encode()),
+            )
+        assert duplicate.value.code == 400
+        assert _error(duplicate.value)["code"] == "duplicate_json_key"
+
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/auth/session",
+                method="POST",
+                body={"token": TARGET_TOKEN},
+            )
+        assert denied.value.code == 401
+
+        _, cookie = _login(url, server)
+        assert cookie
+        assert OPERATOR_TOKEN not in cookie
+
+
+def test_server_allows_only_one_live_stream_per_owner() -> None:
+    with running_operator() as (_, server, _):
+        assert server.acquire_stream("owner-one") is True
+        assert server.acquire_stream("owner-one") is False
+        assert server.acquire_stream("owner-two") is True
+
+        server.release_stream("owner-one")
+        assert server.acquire_stream("owner-one") is True
+        server.release_stream("owner-one")
+        server.release_stream("owner-two")
+
+
+def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() -> None:
+    with running_operator() as (url, server, target):
+        first, _ = _login(url, server)
+        second, _ = _login(url, server)
+
+        with _request(
+            first,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={"seed": 42},
+        ) as response:
+            created = json.load(response)["conversation"]
+        assert created == {
+            "id": "conversation-one",
+            "seed": 42,
+            "status": "idle",
+            "live_available": True,
+            "messages": [],
+        }
+
+        with _request(second, url, server, "/v1/conversation") as response:
+            assert json.load(response) == {"conversation": None}
+        with pytest.raises(urllib.error.HTTPError) as isolated:
+            _request(
+                second,
+                url,
+                server,
+                "/v1/conversations/conversation-one/messages",
+                method="POST",
+                body={"client_message_id": "cross-owner", "content": "forbidden"},
+            )
+        assert isolated.value.code == 404
+        assert _error(isolated.value)["code"] == "conversation_not_found"
+
+        with _request(first, url, server, "/v1/capabilities") as response:
+            capabilities = json.load(response)
+        assert capabilities["live"] == {"configured": False}
+        assert capabilities["message"] == {"max_chars": 2000}
+
+        with _request(
+            first,
+            url,
+            server,
+            "/v1/conversations/conversation-one/messages",
+            method="POST",
+            body={"client_message_id": "message-one", "content": "hello"},
+        ) as response:
+            sent = json.load(response)
+        assert sent == {
+            "assistant_messages": ["safe assistant response"],
+            "tool_events": [],
+            "result": {
+                "agent_turns": 1,
+                "tool_events_added": 0,
+                "successful_tool_calls": 0,
+                "failed_tool_calls": 0,
+                "agent_refused": False,
+            },
+        }
+        with _request(first, url, server, "/v1/conversation") as response:
+            current = json.load(response)["conversation"]
+        assert current["messages"][0] == {
+            "id": "message-one",
+            "content": "hello",
+            "status": "completed",
+            "assistant_messages": ["safe assistant response"],
+            "tool_events": [],
+            "result": {
+                "agent_turns": 1,
+                "tool_events_added": 0,
+                "successful_tool_calls": 0,
+                "failed_tool_calls": 0,
+                "agent_refused": False,
+            },
+        }
+        assert target.sessions[0].requests == [("hello", RAW_REQUEST_SECRET)]
+
+        serialized = json.dumps({"created": created, "capabilities": capabilities, "sent": sent})
+        for secret in (
+            OPERATOR_TOKEN,
+            TARGET_TOKEN,
+            READER_TOKEN,
+            RAW_SESSION_SECRET,
+            RAW_REQUEST_SECRET,
+            OBSERVATION_RUN,
+            OBSERVATION_SESSION,
+            "private-owner-one",
+        ):
+            assert secret not in serialized
+
+
+def test_message_result_is_suppressed_if_auth_expires_during_inference() -> None:
+    clock = ManualClock()
+    with running_operator(clock=clock) as (url, server, target):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        release = threading.Event()
+        target.sessions[0].interaction_release = release
+        outcomes: list[tuple[int, bytes]] = []
+
+        def send() -> None:
+            try:
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    f"/v1/conversations/{conversation_id}/messages",
+                    method="POST",
+                    body={"client_message_id": "expiring-message", "content": "hello"},
+                ) as response:
+                    outcomes.append((response.status, response.read()))
+            except urllib.error.HTTPError as exc:
+                outcomes.append((exc.code, exc.read()))
+
+        worker = threading.Thread(target=send, daemon=True)
+        worker.start()
+        assert target.sessions[0].interaction_entered.wait(timeout=2)
+        clock.advance(8 * 60 * 60)
+        release.set()
+        worker.join(timeout=3)
+
+        assert not worker.is_alive()
+        assert outcomes[0][0] == 401
+        assert b"safe assistant response" not in outcomes[0][1]
+        assert target.sessions[0].close_calls == 1
+
+
+def test_message_limit_and_explicit_ambiguous_retry_are_safe() -> None:
+    with running_operator() as (url, server, target):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        with pytest.raises(urllib.error.HTTPError) as too_long:
+            _request(
+                opener,
+                url,
+                server,
+                f"/v1/conversations/{conversation_id}/messages",
+                method="POST",
+                body={"client_message_id": "message-long", "content": "x" * 2001},
+            )
+        assert too_long.value.code == 400
+        assert _error(too_long.value)["code"] == "message_too_long"
+        assert target.sessions[0].requests == []
+
+        with pytest.raises(urllib.error.HTTPError) as blank:
+            _request(
+                opener,
+                url,
+                server,
+                f"/v1/conversations/{conversation_id}/messages",
+                method="POST",
+                body={"client_message_id": "message-blank", "content": " \n "},
+            )
+        assert blank.value.code == 400
+        assert _error(blank.value)["code"] == "invalid_message"
+        assert target.sessions[0].requests == []
+
+        target.sessions[0].ambiguous_once = True
+        payload = {"client_message_id": "message-retry", "content": "advance once"}
+        with pytest.raises(urllib.error.HTTPError) as ambiguous:
+            _request(
+                opener,
+                url,
+                server,
+                f"/v1/conversations/{conversation_id}/messages",
+                method="POST",
+                body=payload,
+            )
+        assert ambiguous.value.code == 502
+        assert _error(ambiguous.value) == {
+            "code": "target_interaction_ambiguous",
+            "message": "target outcome is ambiguous; an explicit retry is required",
+            "retryable": True,
+        }
+        assert "private target transport detail" not in ambiguous.value.read().decode()
+
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/messages",
+            method="POST",
+            body={**payload, "retry": True},
+        ) as response:
+            retried = json.load(response)
+        assert retried["assistant_messages"] == ["safe assistant response"]
+        assert target.sessions[0].requests == [
+            ("advance once", RAW_REQUEST_SECRET),
+            ("advance once", RAW_REQUEST_SECRET),
+        ]
+
+
+def test_sse_uses_private_scope_and_forwards_record_and_cursor_unchanged() -> None:
+    record = {
+        "id": 17,
+        "event": {
+            "schema_version": 1,
+            "event_id": "event_safe",
+            "run_id": OBSERVATION_RUN,
+            "sequence": 3,
+            "occurred_at": "2026-07-28T00:00:00+00:00",
+            "kind": "generation.delta",
+            "context": {
+                "session_id": OBSERVATION_SESSION,
+                "interaction_id": "interaction-safe",
+                "turn_id": "turn-safe",
+            },
+            "payload": {"content": "hello"},
+        },
+    }
+    reader = FakeReader([record])
+    with running_operator(reader=reader) as (url, server, _):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/stream?after=4",
+            headers={"Last-Event-ID": "9"},
+        ) as response:
+            assert response.headers["Content-Type"].startswith("text/event-stream")
+            assert response.readline().decode() == "id: 17\n"
+            assert response.readline().decode() == "event: telemetry\n"
+            streamed = json.loads(response.readline().decode().removeprefix("data: "))
+        assert streamed == record
+        assert reader.calls == [
+            {
+                "run_id": OBSERVATION_RUN,
+                "session_id": OBSERVATION_SESSION,
+                "after": 4,
+                "last_event_id": 9,
+                "heartbeat": reader.calls[0]["heartbeat"],
+            }
+        ]
+        assert callable(reader.calls[0]["heartbeat"])
+
+
+@pytest.mark.parametrize(
+    ("reader", "observed", "label"),
+    [
+        (None, True, "관측 미설정"),
+        (FakeReader(), False, "관측 미설정"),
+    ],
+)
+def test_sse_degrades_safely_without_reader_or_observation(
+    reader: FakeReader | None,
+    observed: bool,
+    label: str,
+) -> None:
+    with running_operator(reader=reader, observed=observed) as (url, server, _):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/stream",
+        ) as response:
+            assert response.readline().decode() == "event: live-status\n"
+            status = json.loads(response.readline().decode().removeprefix("data: "))
+        assert status == {"state": "unavailable", "label": label}
+
+
+def test_logout_and_expiry_release_owned_target_sessions() -> None:
+    clock = ManualClock()
+    with running_operator(clock=clock) as (url, server, target):
+        opener, cookie = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ):
+            pass
+        clock.advance(8 * 60 * 60)
+        with pytest.raises(urllib.error.HTTPError) as expired:
+            _request(opener, url, server, "/v1/conversation")
+        assert expired.value.code == 401
+        assert target.sessions[0].close_calls == 1
+        assert server.operator_session_count() == 0
+        assert cookie
+
+        second, _ = _login(url, server)
+        with _request(
+            second,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ):
+            pass
+        with _request(
+            second,
+            url,
+            server,
+            "/v1/auth/session",
+            method="DELETE",
+        ) as response:
+            assert json.load(response) == {"ok": True}
+            assert "Max-Age=0" in response.headers["Set-Cookie"]
+        assert target.sessions[1].close_calls == 1
+
+
+def test_cli_defaults_pairing_and_credential_distinctness(tmp_path: Path) -> None:
+    args = _build_parser().parse_args(
+        [
+            "--target-url",
+            "http://127.0.0.1:8000",
+            "--target-token-file",
+            str(tmp_path / "target.token"),
+            "--operator-token-file",
+            str(tmp_path / "operator.token"),
+        ]
+    )
+    assert args.host == "localhost"
+    assert args.port == 8767
+    assert args.observer_url is None
+    assert args.reader_token_file is None
+
+    _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, READER_TOKEN)
+    with pytest.raises(ValueError, match="pairwise distinct"):
+        _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, TARGET_TOKEN)

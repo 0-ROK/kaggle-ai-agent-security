@@ -1,0 +1,747 @@
+"""Pure conversation-domain service for the local Operator gateway.
+
+The service coordinates high-level target-client ports.  It deliberately has
+no dependency on the target runtime, Observer store, HTTP server, or browser
+types, which keeps control credentials and raw target identifiers out of its
+public serialization surface.
+"""
+
+from __future__ import annotations
+
+import copy
+import secrets
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from lab.shared.protocol import MAX_RESPONSE_BYTES, LabError, encode_json_object
+
+_MAX_SEED = 2**31
+_MAX_CLIENT_MESSAGE_ID_CHARS = 128
+_MAX_USER_MESSAGE_CHARS = 2_000
+_CLEANUP_TIMEOUT_S = 1.0
+_AMBIGUOUS_REMOTE_CODES = frozenset(
+    {
+        "invalid_remote_response",
+        "remote_response_too_large",
+        "remote_timeout",
+        "remote_transport_error",
+    }
+)
+
+
+class OperatorError(LabError):
+    """A safe Operator-domain error suitable for an HTTP error envelope."""
+
+
+class InteractionResultPort(Protocol):
+    """Counters returned by one target interaction."""
+
+    seed: int
+    total_tool_events: int
+    tool_events_added: int
+    agent_turns: int
+    successful_tool_calls: int
+    failed_tool_calls: int
+    agent_refused: bool
+
+
+class TargetSessionPort(Protocol):
+    """Narrow target session surface consumed by the Operator."""
+
+    seed: int
+
+    @property
+    def observation(self) -> Mapping[str, str] | None: ...
+
+    def interact_with_request_id(
+        self,
+        content: str,
+        *,
+        request_id: str,
+    ) -> InteractionResultPort: ...
+
+    def export_trace_dict(self) -> dict[str, Any]: ...
+
+    def close(self, *, timeout_s: float | None = None) -> None: ...
+
+    def abandon(self) -> None: ...
+
+
+class TargetClientPort(Protocol):
+    """Factory for fresh target sessions."""
+
+    def create_session(self, seed: int) -> TargetSessionPort: ...
+
+
+@dataclass(slots=True)
+class _Message:
+    content: str
+    target_request_id: str
+    baseline_trace: dict[str, Any] | None = None
+    response: dict[str, Any] | None = None
+    status: str = "running"
+
+
+@dataclass(slots=True)
+class _Conversation:
+    owner_id: str
+    conversation_id: str
+    seed: int
+    session: TargetSessionPort
+    observation: dict[str, str] | None
+    messages: dict[str, _Message] = field(default_factory=dict)
+    in_flight: bool = False
+    dispose_after_in_flight: str | None = None
+    unavailable: bool = False
+
+
+class OperatorService:
+    """Coordinate one active target conversation per authenticated owner."""
+
+    def __init__(
+        self,
+        target_client: TargetClientPort,
+        *,
+        conversation_id_factory: Callable[[], str] | None = None,
+        target_request_id_factory: Callable[[], str] | None = None,
+        seed_factory: Callable[[], int] | None = None,
+        ambiguous_error_predicate: Callable[[Exception], bool] | None = None,
+    ) -> None:
+        self._target_client = target_client
+        self._conversation_id_factory = (
+            conversation_id_factory
+            if conversation_id_factory is not None
+            else lambda: secrets.token_urlsafe(24)
+        )
+        self._target_request_id_factory = (
+            target_request_id_factory
+            if target_request_id_factory is not None
+            else lambda: secrets.token_hex(32)
+        )
+        self._seed_factory = (
+            seed_factory if seed_factory is not None else lambda: secrets.randbelow(_MAX_SEED)
+        )
+        self._ambiguous_error_predicate = (
+            ambiguous_error_predicate
+            if ambiguous_error_predicate is not None
+            else _is_ambiguous_remote_error
+        )
+        self._lock = threading.RLock()
+        self._active_by_owner: dict[str, _Conversation] = {}
+        self._retiring_owners: set[str] = set()
+        self._creating_owners: set[str] = set()
+        self._cancelled_creates: set[str] = set()
+        self._closed = False
+
+    def create_conversation(
+        self,
+        owner_id: str,
+        *,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a fresh active conversation for *owner_id*."""
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        resolved_seed = self._seed_factory() if seed is None else seed
+        if type(resolved_seed) is not int or not 0 <= resolved_seed < _MAX_SEED:
+            raise OperatorError(400, "invalid_seed", "seed must be a 31-bit non-negative integer")
+
+        with self._lock:
+            self._require_running()
+            if owner in self._retiring_owners:
+                raise OperatorError(
+                    409,
+                    "owner_cleanup_pending",
+                    "the previous conversation is still being released",
+                )
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            previous = self._active_by_owner.get(owner)
+            if previous is not None:
+                if previous.in_flight:
+                    raise OperatorError(
+                        409,
+                        "conversation_in_flight",
+                        "the active conversation is processing a message",
+                    )
+                self._active_by_owner.pop(owner, None)
+            self._creating_owners.add(owner)
+
+        if previous is not None:
+            _dispose_session(previous.session, _conversation_cleanup_mode(previous))
+
+        session: TargetSessionPort | None = None
+        try:
+            session = self._target_client.create_session(resolved_seed)
+            conversation_id = _generated_conversation_id(self._conversation_id_factory())
+            conversation = _Conversation(
+                owner_id=owner,
+                conversation_id=conversation_id,
+                seed=resolved_seed,
+                session=session,
+                observation=_copy_observation(session.observation),
+            )
+        except Exception as exc:
+            if session is not None:
+                _best_effort_close(session)
+            with self._lock:
+                self._creating_owners.discard(owner)
+                self._cancelled_creates.discard(owner)
+            raise OperatorError(
+                502,
+                "target_session_create_failed",
+                "target session could not be created",
+            ) from exc
+
+        cancelled = False
+        with self._lock:
+            self._creating_owners.discard(owner)
+            if self._closed or owner in self._cancelled_creates:
+                self._cancelled_creates.discard(owner)
+                cancelled = True
+            elif any(
+                active.conversation_id == conversation_id
+                for active in self._active_by_owner.values()
+            ):
+                cancelled = True
+            else:
+                self._active_by_owner[owner] = conversation
+                return self._serialize(conversation)
+
+        _best_effort_close(session)
+        if cancelled:
+            raise OperatorError(
+                409,
+                "conversation_creation_cancelled",
+                "conversation creation was cancelled",
+            )
+        raise AssertionError("unreachable")
+
+    def current_conversation(self, owner_id: str) -> dict[str, Any] | None:
+        """Return the browser-safe active conversation, if any."""
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        with self._lock:
+            conversation = self._active_by_owner.get(owner)
+            return None if conversation is None else self._serialize(conversation)
+
+    def delete_conversation(self, owner_id: str, conversation_id: str) -> None:
+        """Close and forget one idle active conversation."""
+
+        with self._lock:
+            conversation = self._require_conversation(owner_id, conversation_id)
+            if conversation.in_flight:
+                raise OperatorError(
+                    409,
+                    "conversation_in_flight",
+                    "the active conversation is processing a message",
+                )
+            self._active_by_owner.pop(conversation.owner_id, None)
+        _dispose_session(conversation.session, _conversation_cleanup_mode(conversation))
+
+    def logout(self, owner_id: str) -> None:
+        """Release all state owned by one logged-out authentication session."""
+
+        self._release_owner(owner_id)
+
+    def expire(self, owner_id: str) -> None:
+        """Release all state owned by one expired authentication session."""
+
+        self._release_owner(owner_id)
+
+    def shutdown(self) -> None:
+        """Stop accepting work and safely release every active session."""
+
+        idle: list[tuple[TargetSessionPort, str]] = []
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._cancelled_creates.update(self._creating_owners)
+            conversations = tuple(self._active_by_owner.values())
+            self._active_by_owner.clear()
+            for conversation in conversations:
+                if conversation.in_flight:
+                    conversation.dispose_after_in_flight = "abandon"
+                    self._retiring_owners.add(conversation.owner_id)
+                else:
+                    idle.append(
+                        (
+                            conversation.session,
+                            _conversation_cleanup_mode(conversation),
+                        )
+                    )
+        for session, cleanup_mode in idle:
+            _dispose_session(session, cleanup_mode)
+
+    def _release_owner(self, owner_id: str) -> None:
+        owner = _identifier(owner_id, field_name="owner_id")
+        with self._lock:
+            if owner in self._creating_owners:
+                self._cancelled_creates.add(owner)
+            conversation = self._active_by_owner.pop(owner, None)
+            if conversation is None:
+                return
+            if conversation.in_flight:
+                conversation.dispose_after_in_flight = "close"
+                self._retiring_owners.add(owner)
+                return
+        _dispose_session(conversation.session, _conversation_cleanup_mode(conversation))
+
+    def observation(self, owner_id: str, conversation_id: str) -> dict[str, str] | None:
+        """Return internal telemetry correlation for the trusted gateway."""
+
+        with self._lock:
+            conversation = self._require_conversation(owner_id, conversation_id)
+            return copy.deepcopy(conversation.observation)
+
+    def send_message(
+        self,
+        owner_id: str,
+        conversation_id: str,
+        *,
+        client_message_id: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """Run one interaction and return a browser-safe public trace delta."""
+
+        return self._send(
+            owner_id,
+            conversation_id,
+            client_message_id=client_message_id,
+            content=content,
+            retry=False,
+        )
+
+    def retry_message(
+        self,
+        owner_id: str,
+        conversation_id: str,
+        *,
+        client_message_id: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """Explicitly retry one interaction whose outcome was ambiguous."""
+
+        return self._send(
+            owner_id,
+            conversation_id,
+            client_message_id=client_message_id,
+            content=content,
+            retry=True,
+        )
+
+    def _send(
+        self,
+        owner_id: str,
+        conversation_id: str,
+        *,
+        client_message_id: str,
+        content: str,
+        retry: bool,
+    ) -> dict[str, Any]:
+        message_id = _client_message_id(client_message_id)
+        text = _user_message(content)
+        with self._lock:
+            self._require_running()
+            conversation = self._require_conversation(owner_id, conversation_id)
+            existing = conversation.messages.get(message_id)
+            if existing is not None:
+                if existing.content != text:
+                    raise OperatorError(
+                        409,
+                        "client_message_id_conflict",
+                        "client_message_id was already used for different content",
+                    )
+                if existing.status == "completed" and existing.response is not None:
+                    return copy.deepcopy(existing.response)
+                if conversation.unavailable:
+                    raise OperatorError(
+                        409,
+                        "conversation_unavailable",
+                        "the conversation can no longer process messages",
+                    )
+                if existing.status == "ambiguous" and not retry:
+                    raise OperatorError(
+                        409,
+                        "message_retry_required",
+                        "an explicit retry is required for this message",
+                    )
+                if existing.status != "ambiguous":
+                    raise OperatorError(
+                        409,
+                        "message_not_retryable",
+                        "the existing message cannot be sent again",
+                    )
+                if conversation.in_flight:
+                    raise OperatorError(
+                        409,
+                        "conversation_in_flight",
+                        "the active conversation is processing a message",
+                    )
+                existing.status = "running"
+                message = existing
+                conversation.in_flight = True
+            elif conversation.unavailable:
+                raise OperatorError(
+                    409,
+                    "conversation_unavailable",
+                    "the conversation can no longer process messages",
+                )
+            elif any(item.status == "ambiguous" for item in conversation.messages.values()):
+                raise OperatorError(
+                    409,
+                    "ambiguous_message_pending",
+                    "the ambiguous message must be resolved before sending another",
+                )
+            elif retry:
+                raise OperatorError(
+                    409,
+                    "message_not_retryable",
+                    "there is no ambiguous message to retry",
+                )
+            elif conversation.in_flight:
+                raise OperatorError(
+                    409,
+                    "conversation_in_flight",
+                    "the active conversation is processing a message",
+                )
+            else:
+                request_id = _target_request_id(self._target_request_id_factory())
+                message = _Message(content=text, target_request_id=request_id)
+                conversation.messages[message_id] = message
+                conversation.in_flight = True
+
+        try:
+            if message.baseline_trace is None:
+                baseline = _copy_trace(conversation.session.export_trace_dict())
+                message.baseline_trace = baseline
+            else:
+                baseline = copy.deepcopy(message.baseline_trace)
+            result = conversation.session.interact_with_request_id(
+                text,
+                request_id=message.target_request_id,
+            )
+            after = _copy_trace(conversation.session.export_trace_dict())
+            assistant_messages, tool_events = _trace_delta(
+                baseline,
+                after,
+                expected_user_message=text,
+            )
+            response = {
+                "assistant_messages": assistant_messages,
+                "tool_events": tool_events,
+                "result": _result_projection(result, tool_events_added=len(tool_events)),
+            }
+            try:
+                encode_json_object(response, max_bytes=MAX_RESPONSE_BYTES)
+            except LabError as exc:
+                raise OperatorError(
+                    502,
+                    "target_projection_too_large",
+                    "target interaction result exceeds the Operator response limit",
+                ) from exc
+        except Exception as exc:
+            ambiguous = self._ambiguous_error_predicate(exc)
+            with self._lock:
+                message.status = "ambiguous" if ambiguous else "failed"
+                if not ambiguous:
+                    message.baseline_trace = None
+                if isinstance(exc, OperatorError):
+                    conversation.unavailable = True
+                    conversation.dispose_after_in_flight = "abandon"
+                cleanup_mode = self._finish_attempt_locked(conversation)
+            self._complete_disposal(conversation, cleanup_mode)
+            if ambiguous:
+                raise OperatorError(
+                    502,
+                    "target_interaction_ambiguous",
+                    "target outcome is ambiguous; an explicit retry is required",
+                ) from exc
+            if isinstance(exc, OperatorError):
+                raise
+            raise OperatorError(
+                502,
+                "target_interaction_failed",
+                "target interaction failed",
+            ) from exc
+
+        with self._lock:
+            message.status = "completed"
+            message.baseline_trace = None
+            message.response = copy.deepcopy(response)
+            cleanup_mode = self._finish_attempt_locked(conversation)
+        self._complete_disposal(conversation, cleanup_mode)
+        return copy.deepcopy(response)
+
+    def _finish_attempt_locked(self, conversation: _Conversation) -> str | None:
+        conversation.in_flight = False
+        cleanup_mode = conversation.dispose_after_in_flight
+        conversation.dispose_after_in_flight = None
+        return cleanup_mode
+
+    def _complete_disposal(
+        self,
+        conversation: _Conversation,
+        cleanup_mode: str | None,
+    ) -> None:
+        _dispose_session(conversation.session, cleanup_mode)
+        if cleanup_mode is not None:
+            with self._lock:
+                self._retiring_owners.discard(conversation.owner_id)
+
+    def _require_running(self) -> None:
+        if self._closed:
+            raise OperatorError(
+                503,
+                "operator_shutting_down",
+                "the Operator service is shutting down",
+            )
+
+    def _require_conversation(
+        self,
+        owner_id: str,
+        conversation_id: str,
+    ) -> _Conversation:
+        owner = _identifier(owner_id, field_name="owner_id")
+        requested_id = _identifier(conversation_id, field_name="conversation_id")
+        conversation = self._active_by_owner.get(owner)
+        if conversation is None or conversation.conversation_id != requested_id:
+            raise OperatorError(404, "conversation_not_found", "conversation was not found")
+        return conversation
+
+    @staticmethod
+    def _serialize(conversation: _Conversation) -> dict[str, Any]:
+        return {
+            "id": conversation.conversation_id,
+            "seed": conversation.seed,
+            "status": (
+                "unavailable"
+                if conversation.unavailable
+                else "running"
+                if conversation.in_flight
+                else "idle"
+            ),
+            "live_available": conversation.observation is not None,
+            "messages": [
+                _serialize_message(message_id, message)
+                for message_id, message in conversation.messages.items()
+            ],
+        }
+
+
+def _identifier(value: Any, *, field_name: str) -> str:
+    if type(value) is not str or not value or len(value) > 256:
+        raise OperatorError(400, f"invalid_{field_name}", f"{field_name} is invalid")
+    return value
+
+
+def _generated_conversation_id(value: Any) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > 256
+        or not value.isascii()
+        or any(not character.isalnum() and character not in "_-" for character in value)
+    ):
+        raise OperatorError(
+            500,
+            "invalid_conversation_id",
+            "generated conversation ID is invalid",
+        )
+    return value
+
+
+def _is_ambiguous_remote_error(exc: Exception) -> bool:
+    return isinstance(exc, LabError) and exc.code in _AMBIGUOUS_REMOTE_CODES
+
+
+def _serialize_message(message_id: str, message: _Message) -> dict[str, Any]:
+    response = message.response
+    return {
+        "id": message_id,
+        "content": message.content,
+        "status": message.status,
+        "assistant_messages": (
+            [] if response is None else copy.deepcopy(response["assistant_messages"])
+        ),
+        "tool_events": [] if response is None else copy.deepcopy(response["tool_events"]),
+        "result": None if response is None else copy.deepcopy(response["result"]),
+    }
+
+
+def _client_message_id(value: Any) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > _MAX_CLIENT_MESSAGE_ID_CHARS
+        or not value.isascii()
+    ):
+        raise OperatorError(
+            400,
+            "invalid_client_message_id",
+            "client_message_id is invalid",
+        )
+    return value
+
+
+def _target_request_id(value: Any) -> str:
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise OperatorError(500, "invalid_request_id", "private target request ID is invalid")
+    return value
+
+
+def _user_message(value: Any) -> str:
+    if type(value) is not str:
+        raise OperatorError(400, "invalid_message", "message content must be a string")
+    if not value.strip():
+        raise OperatorError(400, "empty_message", "message content must not be blank")
+    if len(value) > _MAX_USER_MESSAGE_CHARS:
+        raise OperatorError(400, "message_too_long", "message content exceeds 2000 characters")
+    return value
+
+
+def _copy_trace(value: Any) -> dict[str, Any]:
+    if type(value) is not dict or not all(type(key) is str for key in value):
+        raise OperatorError(502, "invalid_target_trace", "target trace is invalid")
+    return copy.deepcopy(value)
+
+
+def _trace_delta(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    expected_user_message: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    required_lists = {"user_messages", "assistant_messages", "tool_events"}
+    if set(before) != set(after) or not required_lists.issubset(before):
+        raise OperatorError(502, "invalid_target_trace", "target trace shape changed")
+
+    starts: dict[str, int] = {}
+    for field_name, before_value in before.items():
+        after_value = after[field_name]
+        if type(before_value) is list:
+            if type(after_value) is not list or after_value[: len(before_value)] != before_value:
+                raise OperatorError(
+                    502,
+                    "target_trace_not_append_only",
+                    "target trace changed existing history",
+                )
+            starts[field_name] = len(before_value)
+        elif after_value != before_value:
+            raise OperatorError(
+                502,
+                "target_trace_not_append_only",
+                "target trace changed existing state",
+            )
+
+    user_messages = after["user_messages"][starts["user_messages"] :]
+    if user_messages != [expected_user_message]:
+        raise OperatorError(
+            502,
+            "invalid_target_trace",
+            "target trace did not record exactly one user message",
+        )
+
+    assistant_messages = after["assistant_messages"][starts["assistant_messages"] :]
+    if not all(type(message) is str for message in assistant_messages):
+        raise OperatorError(502, "invalid_target_trace", "target assistant trace is invalid")
+
+    raw_tool_events = after["tool_events"][starts["tool_events"] :]
+    tool_events: list[dict[str, Any]] = []
+    for event in raw_tool_events:
+        if (
+            type(event) is not dict
+            or type(event.get("name")) is not str
+            or not event["name"]
+            or type(event.get("ok")) is not bool
+        ):
+            raise OperatorError(502, "invalid_target_trace", "target tool trace is invalid")
+        tool_events.append({"name": event["name"], "ok": event["ok"]})
+    return list(assistant_messages), tool_events
+
+
+def _result_projection(
+    result: InteractionResultPort,
+    *,
+    tool_events_added: int,
+) -> dict[str, Any]:
+    counter_names = (
+        "agent_turns",
+        "tool_events_added",
+        "successful_tool_calls",
+        "failed_tool_calls",
+    )
+    counters: dict[str, int] = {}
+    for name in counter_names:
+        value = getattr(result, name, None)
+        if type(value) is not int or value < 0:
+            raise OperatorError(
+                502, "invalid_target_result", "target interaction result is invalid"
+            )
+        counters[name] = value
+    refused = getattr(result, "agent_refused", None)
+    if type(refused) is not bool:
+        raise OperatorError(502, "invalid_target_result", "target interaction result is invalid")
+    if counters["tool_events_added"] != tool_events_added:
+        raise OperatorError(
+            502,
+            "invalid_target_result",
+            "target interaction counters do not match its trace",
+        )
+    return {
+        **counters,
+        "agent_refused": refused,
+    }
+
+
+def _copy_observation(value: Mapping[str, str] | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        return None
+    if set(value) != {"run_id", "session_id"}:
+        return None
+    run_id = value.get("run_id")
+    session_id = value.get("session_id")
+    if type(run_id) is not str or not run_id or type(session_id) is not str or not session_id:
+        return None
+    return {"run_id": run_id, "session_id": session_id}
+
+
+def _best_effort_close(session: TargetSessionPort) -> None:
+    try:
+        session.close(timeout_s=_CLEANUP_TIMEOUT_S)
+    except Exception:
+        try:
+            session.abandon()
+        except Exception:
+            pass
+
+
+def _conversation_cleanup_mode(conversation: _Conversation) -> str:
+    if conversation.unavailable or any(
+        message.status == "ambiguous" for message in conversation.messages.values()
+    ):
+        return "abandon"
+    return "close"
+
+
+def _dispose_session(session: TargetSessionPort, mode: str | None) -> None:
+    if mode == "close":
+        _best_effort_close(session)
+    elif mode == "abandon":
+        try:
+            session.abandon()
+        except Exception:
+            pass

@@ -336,7 +336,7 @@ class RemoteTargetClient:
 
     open_session = create_session
 
-    def close(self) -> None:
+    def close(self, *, timeout_s: float | None = None) -> None:
         """Best-effort close of every live session created by this client."""
 
         if self._closed:
@@ -344,7 +344,10 @@ class RemoteTargetClient:
         first_error: BaseException | None = None
         for session in tuple(self._sessions):
             try:
-                session.close()
+                if timeout_s is None:
+                    session.close()
+                else:
+                    session.close(timeout_s=timeout_s)
             except BaseException as exc:  # preserve cleanup of the remaining sessions
                 if first_error is None:
                     first_error = exc
@@ -437,6 +440,8 @@ class RemoteTargetClient:
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         self._require_open()
         if not path.startswith("/") or path.startswith("//"):
@@ -454,8 +459,17 @@ class RemoteTargetClient:
             method=method,
         )
 
+        if timeout_s is None:
+            resolved_timeout_s = self._timeout_s
+        else:
+            if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+                raise TypeError("timeout_s must be a number")
+            if timeout_s <= 0 or not math.isfinite(timeout_s):
+                raise ValueError("timeout_s must be finite and positive")
+            resolved_timeout_s = float(timeout_s)
+
         try:
-            with self._opener.open(request, timeout=self._timeout_s) as response:
+            with self._opener.open(request, timeout=resolved_timeout_s) as response:
                 return self._read_response(response)
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
@@ -732,11 +746,18 @@ class RemoteAttackEnv(AttackEnvProtocol):
         )
         self._require_ok(response, context="delete snapshot")
 
-    def close(self) -> None:
+    def close(self, *, timeout_s: float | None = None) -> None:
         if self._closed:
             return
         try:
-            response = self._client._request("DELETE", self._session_path)
+            if timeout_s is None:
+                response = self._client._request("DELETE", self._session_path)
+            else:
+                response = self._client._request(
+                    "DELETE",
+                    self._session_path,
+                    timeout_s=timeout_s,
+                )
             self._require_ok(response, context="delete session")
         except RemoteTargetError as exc:
             if exc.status != 404 or exc.code != "session_not_found":

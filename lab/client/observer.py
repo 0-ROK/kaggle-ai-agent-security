@@ -6,7 +6,7 @@ import math
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, Final
 
 from lab.shared.protocol import (
@@ -167,6 +167,7 @@ class ObserverReaderClient:
         *,
         after: int = 0,
         last_event_id: int | None = None,
+        heartbeat: Callable[[], None] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Iterate raw SSE records, using either cursor form for reconnects."""
 
@@ -175,11 +176,14 @@ class ObserverReaderClient:
         after = _cursor(after)
         if last_event_id is not None:
             last_event_id = _cursor(last_event_id, name="last_event_id")
+        if heartbeat is not None and not callable(heartbeat):
+            raise TypeError("heartbeat must be callable")
         return self._stream(
             run_id,
             session_id,
             after=after,
             last_event_id=last_event_id,
+            heartbeat=heartbeat,
         )
 
     def _stream(
@@ -189,6 +193,7 @@ class ObserverReaderClient:
         *,
         after: int,
         last_event_id: int | None,
+        heartbeat: Callable[[], None] | None,
     ) -> Iterator[dict[str, Any]]:
         query = urllib.parse.urlencode(
             {
@@ -258,13 +263,11 @@ class ObserverReaderClient:
                         frame_bytes = 0
                         continue
                     if text.startswith(":"):
+                        if heartbeat is not None:
+                            heartbeat()
                         continue
                     name, separator, value = text.partition(":")
-                    if (
-                        separator != ":"
-                        or name not in {"id", "event", "data"}
-                        or name in fields
-                    ):
+                    if separator != ":" or name not in {"id", "event", "data"} or name in fields:
                         raise _reader_error(
                             502,
                             "invalid_observer_response",
