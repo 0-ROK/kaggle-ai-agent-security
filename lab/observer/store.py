@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from lab.telemetry import TelemetryEvent
+from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
 
 
 class ObserverStore:
@@ -80,11 +80,25 @@ class ObserverStore:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT runs.run_id, COUNT(events.id), runs.first_occurred_at, runs.last_occurred_at
+                SELECT
+                    runs.run_id,
+                    COUNT(events.id),
+                    runs.first_occurred_at,
+                    runs.last_occurred_at,
+                    (
+                        SELECT manifest_events.event_json
+                        FROM events AS manifest_events
+                        WHERE
+                            manifest_events.run_id = runs.run_id
+                            AND manifest_events.kind = ?
+                        ORDER BY manifest_events.sequence ASC, manifest_events.id ASC
+                        LIMIT 1
+                    )
                 FROM runs LEFT JOIN events ON events.run_id = runs.run_id
                 GROUP BY runs.run_id
                 ORDER BY runs.last_occurred_at DESC, runs.run_id DESC
-                """
+                """,
+                (TARGET_MANIFEST_KIND,),
             ).fetchall()
         return [
             {
@@ -92,6 +106,7 @@ class ObserverStore:
                 "event_count": row[1],
                 "first_occurred_at": row[2],
                 "last_occurred_at": row[3],
+                "target_manifest": (None if row[4] is None else json.loads(row[4])["payload"]),
             }
             for row in rows
         ]

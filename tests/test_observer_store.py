@@ -5,7 +5,7 @@ import stat
 from pathlib import Path
 
 from lab.observer.store import ObserverStore
-from lab.telemetry import TelemetryContext, TelemetryEvent
+from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 
 def _event(
@@ -23,6 +23,27 @@ def _event(
     )
 
 
+def _manifest_event(
+    sequence: int,
+    label: str,
+    *,
+    run_id: str = "run_123",
+) -> TelemetryEvent:
+    return TelemetryEvent.create(
+        run_id=run_id,
+        sequence=sequence,
+        kind=TARGET_MANIFEST_KIND,
+        payload={
+            "schema_version": 3,
+            "opaque": {
+                "label": label,
+                "values": [sequence, None, True],
+            },
+        },
+        context=TelemetryContext(),
+    )
+
+
 def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path: Path) -> None:
     db_path = tmp_path / "observer.sqlite3"
     store = ObserverStore(db_path)
@@ -35,6 +56,7 @@ def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path:
                 "event_count": 2,
                 "first_occurred_at": store.list_runs()[0]["first_occurred_at"],
                 "last_occurred_at": store.list_runs()[0]["last_occurred_at"],
+                "target_manifest": None,
             }
         ]
         first_page = store.events_after(0, limit=1)
@@ -49,6 +71,53 @@ def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path:
     reopened = ObserverStore(db_path)
     try:
         assert [item["event"]["sequence"] for item in reopened.events_for_run("run_123")] == [1, 2]
+        assert reopened.list_runs()[0]["target_manifest"] is None
+    finally:
+        reopened.close()
+
+
+def test_store_projects_the_lowest_sequence_manifest_without_interpreting_it(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "observer.sqlite3"
+    store = ObserverStore(db_path)
+    earliest = _manifest_event(2, "earliest")
+    initially_first = _manifest_event(5, "initially-first")
+    later_conflict = _manifest_event(8, "later-conflict")
+    other_manifest = _manifest_event(1, "other-run", run_id="run_456")
+    try:
+        # Arrival order deliberately differs from producer sequence order.
+        assert store.append([_event(10, "session.created"), initially_first]) == 2
+        assert store.list_runs()[0]["target_manifest"] == initially_first.payload
+
+        assert store.append([later_conflict]) == 1
+        assert store.list_runs()[0]["target_manifest"] == initially_first.payload
+
+        assert store.append([earliest, other_manifest]) == 2
+        assert store.append([earliest]) == 0
+        store.append([_event(1, "session.created", run_id="run_legacy")])
+
+        runs = {run["run_id"]: run for run in store.list_runs()}
+        assert runs["run_123"]["target_manifest"] == earliest.payload
+        assert runs["run_123"]["event_count"] == 4
+        assert runs["run_456"]["target_manifest"] == other_manifest.payload
+        assert runs["run_456"]["event_count"] == 1
+        assert runs["run_legacy"]["target_manifest"] is None
+        assert runs["run_legacy"]["event_count"] == 1
+
+        archived = store.events_for_run("run_123")
+        assert [item["event"]["sequence"] for item in archived] == [10, 5, 8, 2]
+        assert archived[-1]["event"]["payload"] == earliest.payload
+    finally:
+        store.close()
+
+    reopened = ObserverStore(db_path)
+    try:
+        runs = {run["run_id"]: run for run in reopened.list_runs()}
+        assert runs["run_123"]["target_manifest"] == earliest.payload
+        assert runs["run_123"]["event_count"] == 4
+        assert runs["run_456"]["target_manifest"] == other_manifest.payload
+        assert runs["run_legacy"]["target_manifest"] is None
     finally:
         reopened.close()
 

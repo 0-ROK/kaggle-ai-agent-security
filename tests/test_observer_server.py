@@ -19,7 +19,7 @@ from lab.observer.server import (
     build_observer_server,
 )
 from lab.observer.store import ObserverStore
-from lab.telemetry import TelemetryEvent
+from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
@@ -131,7 +131,78 @@ def test_ingest_is_separate_from_console_session_and_persists_events(observer) -
 
     opener, _ = _login(url)
     with opener.open(f"{url}/v1/runs", timeout=2) as response:
-        assert json.load(response)["runs"][0]["run_id"] == "run_123"
+        run = json.load(response)["runs"][0]
+    assert run["run_id"] == "run_123"
+    assert run["target_manifest"] is None
+
+
+def test_manifest_is_additively_projected_for_runs_and_remains_raw_in_history_and_sse(
+    observer,
+) -> None:
+    url, _ = observer
+    manifest_payload = {
+        "schema_version": 3,
+        "model": {"id": "example/model"},
+        "backend_alias": "hf_transformers",
+        "opaque": {"nested": [1, None, True]},
+    }
+    manifest = TelemetryEvent.create(
+        run_id="run_manifest",
+        sequence=1,
+        kind=TARGET_MANIFEST_KIND,
+        payload=manifest_payload,
+    )
+    following = TelemetryEvent.create(
+        run_id="run_manifest",
+        sequence=2,
+        kind="session.created",
+        payload={"seed": 123},
+    )
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [manifest.to_dict(), following.to_dict()]},
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ) as response:
+        assert json.load(response) == {"accepted": 2}
+
+    with pytest.raises(urllib.error.HTTPError) as unauthorized:
+        _request(
+            url,
+            "/v1/runs",
+            headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+        )
+    assert unauthorized.value.code == 401
+
+    opener, _ = _login(url)
+    with opener.open(f"{url}/v1/runs", timeout=2) as response:
+        run = json.load(response)["runs"][0]
+    assert set(run) == {
+        "run_id",
+        "event_count",
+        "first_occurred_at",
+        "last_occurred_at",
+        "target_manifest",
+    }
+    assert run["run_id"] == "run_manifest"
+    assert run["event_count"] == 2
+    assert run["target_manifest"] == manifest_payload
+
+    with opener.open(f"{url}/v1/runs/run_manifest/events", timeout=2) as response:
+        history = json.load(response)
+    assert history["next_cursor"] is None
+    assert [item["event"] for item in history["events"]] == [
+        manifest.to_dict(),
+        following.to_dict(),
+    ]
+
+    with opener.open(f"{url}/v1/stream?after=0", timeout=2) as response:
+        assert response.readline().decode("utf-8") == "id: 1\n"
+        assert response.readline().decode("utf-8") == "event: telemetry\n"
+        data = response.readline().decode("utf-8")
+    streamed = json.loads(data.removeprefix("data: "))
+    assert streamed == {"id": 1, "event": manifest.to_dict()}
 
 
 def test_console_serves_static_flight_recorder_and_replays_events_over_sse(observer) -> None:
