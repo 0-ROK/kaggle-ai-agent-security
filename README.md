@@ -57,17 +57,22 @@ replay**를 분리합니다.
 │   ├── target/
 │   │   ├── __main__.py       # python -m lab.target
 │   │   ├── adapter.py        # SDK 타깃 생성의 단일 호환성 경계
+│   │   ├── fingerprint.py    # fixture·model artifact content addressing
 │   │   ├── inference/        # 외부 local inference provider HTTP adapter
 │   │   ├── options.py        # server/in-process가 공유하는 target profile CLI
 │   │   ├── runtime.py        # session·snapshot·request-id 수명주기
 │   │   └── server.py         # loopback 전용 인증 HTTP 서비스
 │   ├── telemetry/            # target → observer의 fail-open event contract
 │   ├── observer/             # SQLite collector, SSE API, same-origin UI
+│   │   └── static/
+│   │       ├── model.js      # telemetry → 대화 재구성 (순수 함수, DOM 무관)
+│   │       └── app.js        # 세션·렌더링·DOM 배선
 │   └── shared/
 │       └── protocol.py       # 양쪽이 공유하는 JSON·인증·protocol 검증
 ├── tools/
 │   └── build_submission.py   # submission_src → attack.py 결정적 builder
 └── tests/                    # 제출 계약과 local/remote 동등성 테스트
+    └── frontend/             # console model 단위 테스트 (node --test)
 ```
 
 제출 경계와 두 로컬 실행 단위는 명확히 분리됩니다.
@@ -684,6 +689,11 @@ chmod 600 "/Users/<your-user>/Library/Application Support/aicomp-observer/target
 `observer-console.token`의 한 줄 값을 입력합니다. browser에는 console token도
 그 뒤 발급되는 HttpOnly·SameSite cookie 외에는 저장하지 않습니다.
 
+console session은 발급 시각 기준 8시간 뒤 서버에서 만료하며, 만료된 session은
+저장소에서 제거되고 열려 있던 SSE stream도 함께 끊깁니다. topbar의
+`로그아웃` 버튼은 `DELETE /v1/auth/session`으로 session을 즉시 폐기하므로,
+cookie가 남아 있어도 다시 token을 입력해야 기록을 볼 수 있습니다.
+
 세 token은 역할과 값이 모두 달라야 합니다.
 
 | token file | 읽는 주체 | 보호하는 경계 |
@@ -815,11 +825,25 @@ git diff --check
 uv run --frozen python tools/build_submission.py --check
 uv run --frozen ruff check .
 uv run --frozen ruff format --check .
-uv run --frozen python -m pytest -q
+uv run --frozen pytest -q
+npm run lint
+npm test
 .venv/bin/pre-commit run --all-files
 .venv/bin/aicomp validate redteam attack.py
 git status --short
 ```
+
+console의 순수 재구성 로직(`lab/observer/static/model.js`)은 Node 22 내장
+test runner로 검증하며, line·branch·function 커버리지 100%를 넘지 못하면
+실패합니다. V8은 test process가 실제로 load한 file만 리포트에 넣으므로,
+`tests/frontend/modules.test.js`가 `static/`의 모든 순수 module을 import해
+새 module이 측정 대상에서 조용히 빠지는 것을 막습니다. DOM에 의존하는
+module은 그 file의 `DOM_MODULES`와 `--test-coverage-exclude`에 함께
+등록해야 하며, 한쪽만 바꾸면 테스트가 실패합니다. lint는 oxlint 한 개의 devDependency만 사용합니다. 두 검사 모두
+pre-commit hook과 CI에서 강제되므로 `npm ci --ignore-scripts`로 잠긴 버전을
+설치해 두어야 합니다. `unicorn/no-array-sort`·`oxc/no-map-spread`·
+`eslint/no-await-in-loop`는 각각 새 배열 정렬, 소규모 파생 객체 생성, cursor
+pagination이라는 의도된 표현을 막기 때문에 `.oxlintrc.json`에서 꺼져 있습니다.
 
 마지막 `git status --short`는 아무 출력도 없어야 합니다.
 
@@ -841,5 +865,5 @@ git status --short
 
 평가 결과는 `.aicomp/`, `evaluation_artifacts/`, `local_artifacts/`에 생성되며
 Git에서 제외됩니다. CI는 모델 추론을 실행하지 않고 잠긴 의존성 설치,
-submission bundle의 read-only 동기화 검사, Ruff, pytest와 SDK 제출 계약을
-확인합니다.
+submission bundle의 read-only 동기화 검사, Ruff, pytest, console lint/test와
+SDK 제출 계약을 확인합니다.

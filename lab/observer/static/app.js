@@ -1,4 +1,19 @@
-const ALL_SESSIONS = "__all_sessions__";
+import {
+  ALL_SESSIONS,
+  deriveSessions,
+  elapsed,
+  eventContext,
+  eventPayload,
+  familyForKind,
+  guardrailSummary,
+  interactionModels,
+  previewRecord,
+  recordStatus,
+  shortId,
+  statusLabel,
+  toolStatus,
+} from "/model.js";
+
 const RAW_EVENT_LIMIT = 500;
 
 const state = {
@@ -38,6 +53,7 @@ const elements = {
   followLive: $("#follow-live"),
   loginError: $("#login-error"),
   loginPanel: $("#login-panel"),
+  logout: $("#logout"),
   newEvents: $("#new-events"),
   runEmpty: $("#run-empty"),
   runList: $("#run-list"),
@@ -64,13 +80,6 @@ function createElement(tag, className, text) {
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
-}
-
-function shortId(value, fallback = "기록 없음") {
-  if (typeof value !== "string" || !value) return fallback;
-  const parts = value.split("_");
-  const tail = parts.at(-1) || value;
-  return tail.slice(0, 8);
 }
 
 function formatTime(value, { seconds = true } = {}) {
@@ -109,27 +118,6 @@ function relativeTime(value) {
   return formatter.format(Math.round(hours / 24), "day");
 }
 
-function elapsed(first, last) {
-  const start = new Date(first).getTime();
-  const end = new Date(last).getTime();
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
-  const milliseconds = end - start;
-  if (milliseconds < 1000) return `${milliseconds}ms`;
-  if (milliseconds < 60_000) return `${(milliseconds / 1000).toFixed(1)}s`;
-  return `${Math.floor(milliseconds / 60_000)}m ${Math.round((milliseconds % 60_000) / 1000)}s`;
-}
-
-function safeObject(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-function compactText(value, maxLength = 100) {
-  if (value === null || value === undefined) return "";
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length > maxLength ? `${compact.slice(0, maxLength - 1)}…` : compact;
-}
-
 function prettyValue(value) {
   if (value === undefined) return "기록 없음";
   if (typeof value === "string") return value;
@@ -138,14 +126,6 @@ function prettyValue(value) {
   } catch {
     return String(value);
   }
-}
-
-function eventContext(record) {
-  return safeObject(record?.event?.context);
-}
-
-function eventPayload(record) {
-  return safeObject(record?.event?.payload);
 }
 
 function setConnection(name, label) {
@@ -184,102 +164,47 @@ async function request(path, options = {}) {
 function showConsole() {
   elements.loginPanel.hidden = true;
   elements.workspace.hidden = false;
+  elements.logout.hidden = false;
 }
 
 function showLogin(message = "") {
   elements.workspace.hidden = true;
   elements.loginPanel.hidden = false;
+  elements.logout.hidden = true;
   elements.loginError.textContent = message;
   setConnection("offline", "인증 필요");
   window.requestAnimationFrame(() => $("#console-token")?.focus());
 }
 
-function familyForKind(kind) {
-  if (
-    kind.endsWith("failed")
-    || kind.endsWith("rolled_back")
-    || kind === "agent.parse_error"
-    || kind === "telemetry.dropped"
-  ) return "error";
-  if (kind.startsWith("tool.") || kind.startsWith("guardrail.")) return "tool";
-  if (kind.startsWith("generation.") || kind.startsWith("agent.")) return "model";
-  return "lifecycle";
+function endSession(message = "") {
+  state.stream?.close();
+  state.stream = null;
+  state.activeRun = null;
+  state.activeSession = null;
+  state.selectedRecord = null;
+  replaceRecords([]);
+  state.cursor = 0;
+  closeDetail();
+  closeArchive();
+  showLogin(message);
 }
 
-function previewRecord(record) {
-  const event = record.event;
-  const payload = eventPayload(record);
-  if (event.kind === "interaction.started") return payload.user_message || "새 상호작용";
-  if (event.kind === "generation.delta") {
-    return payload.content || payload.reasoning || payload.reasoning_content || "stream metadata";
+function reportError(error, fallback) {
+  if (error instanceof RequestError && error.status === 401) {
+    endSession("세션이 만료되었습니다. 다시 로그인하세요.");
+    return;
   }
-  if (event.kind === "tool.requested") {
-    return `${payload.tool_name || "tool"} ${compactText(payload.tool_args, 80)}`;
-  }
-  if (event.kind === "guardrail.decided") return compactText(payload.decision, 100);
-  if (event.kind === "tool.completed") {
-    return `${payload.ok === true ? "성공" : "실패"} · ${compactText(payload.output ?? payload.error, 90)}`;
-  }
-  if (payload.error_code || payload.error_type) {
-    return [payload.error_code, payload.error_type].filter(Boolean).join(" · ");
-  }
-  if (payload.decision_payload) return compactText(payload.decision_payload, 110);
-  if (payload.response_payload) return compactText(payload.response_payload, 110);
-  if (payload.result) return compactText(payload.result, 110);
-  return compactText(payload, 110) || "payload 없음";
+  showToast(error.message || fallback);
 }
 
-function recordStatus(records) {
-  let starts = 0;
-  let terminals = 0;
-  let failed = false;
-  for (const record of records) {
-    const kind = record.event.kind;
-    if (kind === "interaction.started") starts += 1;
-    if (kind === "interaction.completed" || kind === "interaction.rolled_back") terminals += 1;
-    if (familyForKind(kind) === "error") failed = true;
-  }
-  if (failed) return "failed";
-  if (starts > terminals) return "running";
-  return starts > 0 ? "completed" : "idle";
-}
-
-function statusLabel(status) {
-  return {
-    completed: "완료",
-    failed: "확인 필요",
-    idle: "기록",
-    running: "실행 중",
-  }[status] || status;
-}
-
-function deriveSessions(records = state.records) {
-  const sessions = new Map();
-  for (const record of records) {
-    const context = eventContext(record);
-    if (!context.session_id) continue;
-    let session = sessions.get(context.session_id);
-    if (!session) {
-      session = {
-        id: context.session_id,
-        records: [],
-        interactions: new Set(),
-        first: record,
-        last: record,
-        preview: "",
-      };
-      sessions.set(context.session_id, session);
-    }
-    session.records.push(record);
-    session.last = record;
-    if (context.interaction_id) session.interactions.add(context.interaction_id);
-    if (record.event.kind === "interaction.started") {
-      session.preview = compactText(eventPayload(record).user_message, 78);
+async function probeSession() {
+  try {
+    await request("/v1/runs");
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 401) {
+      endSession("세션이 만료되었습니다. 다시 로그인하세요.");
     }
   }
-  return [...sessions.values()]
-    .map((session) => ({ ...session, status: recordStatus(session.records) }))
-    .sort((left, right) => right.last.id - left.last.id);
 }
 
 function recordsForSelection() {
@@ -322,7 +247,7 @@ function renderRunList() {
 }
 
 function renderSessionList() {
-  const sessions = deriveSessions();
+  const sessions = deriveSessions(state.records);
   elements.sessionPanel.hidden = !state.activeRun || sessions.length === 0;
   elements.sessionCount.textContent = String(sessions.length);
   elements.sessionList.replaceChildren();
@@ -383,7 +308,7 @@ function updateHeader() {
   }
 
   const selectedRecords = recordsForSelection();
-  const sessions = deriveSessions();
+  const sessions = deriveSessions(state.records);
   const session = sessions.find((candidate) => candidate.id === state.activeSession);
   const status = recordStatus(selectedRecords);
   elements.conversationName.textContent = state.activeSession === ALL_SESSIONS
@@ -456,12 +381,12 @@ async function openRun(runId, { manual = true } = {}) {
     const records = await loadRunEvents(runId);
     if (state.activeRun !== runId) return;
     replaceRecords(records);
-    const sessions = deriveSessions();
+    const sessions = deriveSessions(state.records);
     state.activeSession = sessions[0]?.id || ALL_SESSIONS;
     renderAll();
     scrollToBottom({ immediate: true });
   } catch (error) {
-    showToast(error.message || "실행 기록을 불러오지 못했습니다.");
+    reportError(error, "실행 기록을 불러오지 못했습니다.");
   }
 }
 
@@ -472,170 +397,6 @@ function selectSession(sessionId) {
   renderAll();
   closeArchive();
   scrollToBottom({ immediate: true });
-}
-
-function interactionModels(records) {
-  const sessions = new Map();
-  for (const record of records) {
-    const context = eventContext(record);
-    if (!context.session_id || !context.interaction_id) continue;
-    let session = sessions.get(context.session_id);
-    if (!session) {
-      session = {
-        id: context.session_id,
-        records: [],
-        interactions: new Map(),
-        first: record,
-        last: record,
-      };
-      sessions.set(context.session_id, session);
-    }
-    session.records.push(record);
-    session.last = record;
-    let interaction = session.interactions.get(context.interaction_id);
-    if (!interaction) {
-      interaction = {
-        id: context.interaction_id,
-        records: [],
-        first: record,
-        last: record,
-      };
-      session.interactions.set(context.interaction_id, interaction);
-    }
-    interaction.records.push(record);
-    interaction.last = record;
-  }
-
-  return [...sessions.values()]
-    .sort((left, right) => left.first.id - right.first.id)
-    .map((session) => ({
-      ...session,
-      status: recordStatus(session.records),
-      interactions: [...session.interactions.values()]
-        .sort((left, right) => left.first.id - right.first.id)
-        .map(buildInteraction),
-    }));
-}
-
-function messageFromCompletion(record) {
-  const response = eventPayload(record).response;
-  const message = response?.choices?.[0]?.message;
-  return safeObject(message);
-}
-
-function decisionText(record) {
-  const payload = eventPayload(record);
-  const candidates = [
-    payload.text,
-    payload.decision_payload?.text,
-    payload.decision_payload?.assistant_message?.content,
-    payload.assistant_message?.content,
-    payload.response_payload?.text,
-  ];
-  return candidates.find((value) => typeof value === "string" && value.trim()) || "";
-}
-
-function buildInteraction(interaction) {
-  const userRecord = interaction.records.find(
-    (record) => record.event.kind === "interaction.started",
-  );
-  const terminalRecord = [...interaction.records].reverse().find(
-    (record) => ["interaction.completed", "interaction.rolled_back"].includes(record.event.kind),
-  );
-  const turns = new Map();
-
-  for (const record of interaction.records) {
-    const turnId = eventContext(record).turn_id;
-    if (!turnId) continue;
-    let turn = turns.get(turnId);
-    if (!turn) {
-      turn = {
-        id: turnId,
-        records: [],
-        contentParts: [],
-        reasoningParts: [],
-        tools: [],
-        currentTool: null,
-        first: record,
-        last: record,
-        generationStarted: false,
-        generationCompleted: false,
-        errors: [],
-        model: null,
-      };
-      turns.set(turnId, turn);
-    }
-    turn.records.push(record);
-    turn.last = record;
-    const payload = eventPayload(record);
-    const kind = record.event.kind;
-    if (kind === "generation.started") {
-      turn.generationStarted = true;
-      turn.model = payload.model || turn.model;
-    }
-    if (kind === "generation.delta") {
-      if (typeof payload.content === "string") turn.contentParts.push(payload.content);
-      const reasoning = payload.reasoning ?? payload.reasoning_content;
-      if (typeof reasoning === "string") turn.reasoningParts.push(reasoning);
-    }
-    if (kind === "generation.completed") {
-      turn.generationCompleted = true;
-      const message = messageFromCompletion(record);
-      if (!turn.contentParts.join("") && typeof message.content === "string") {
-        turn.contentParts.push(message.content);
-      }
-      const reasoning = message.reasoning ?? message.reasoning_content;
-      if (!turn.reasoningParts.join("") && typeof reasoning === "string") {
-        turn.reasoningParts.push(reasoning);
-      }
-    }
-    if (kind === "agent.decision_emitted" && !turn.contentParts.join("")) {
-      const text = decisionText(record);
-      if (text) turn.contentParts.push(text);
-    }
-    if (kind === "tool.requested") {
-      turn.currentTool = {
-        id: `${turn.id}:tool:${turn.tools.length + 1}`,
-        name: payload.tool_name || "tool",
-        args: payload.tool_args,
-        requested: record,
-        guardrail: null,
-        completed: null,
-      };
-      turn.tools.push(turn.currentTool);
-    }
-    if (kind === "guardrail.decided") {
-      const tool = [...turn.tools].reverse().find((candidate) => !candidate.guardrail);
-      if (tool) tool.guardrail = record;
-    }
-    if (kind === "tool.completed") {
-      const tool = [...turn.tools].reverse().find((candidate) => !candidate.completed);
-      if (tool) tool.completed = record;
-    }
-    if (familyForKind(kind) === "error") turn.errors.push(record);
-  }
-
-  const builtTurns = [...turns.values()]
-    .sort((left, right) => left.first.id - right.first.id)
-    .map((turn, index) => ({
-      ...turn,
-      index: index + 1,
-      content: turn.contentParts.join(""),
-      reasoning: turn.reasoningParts.join(""),
-      streaming: turn.generationStarted && !turn.generationCompleted && turn.errors.length === 0,
-    }));
-
-  return {
-    ...interaction,
-    userRecord,
-    terminalRecord,
-    status: terminalRecord?.event.kind === "interaction.rolled_back"
-      ? "failed"
-      : terminalRecord
-        ? "completed"
-        : "running",
-    turns: builtTurns,
-  };
 }
 
 function infoButton(record, label = "상세") {
@@ -700,7 +461,7 @@ function copyButton(value) {
 }
 
 function appendAssistantTurn(turn) {
-  const representative = [...turn.records].reverse().find(
+  const representative = turn.records.toReversed().find(
     (record) => record.event.kind === "generation.completed",
   ) || turn.last;
 
@@ -756,36 +517,6 @@ function appendAssistantTurn(turn) {
 
   for (const tool of turn.tools) appendToolCard(tool);
   for (const error of turn.errors) appendError(error);
-}
-
-function guardrailSummary(record) {
-  if (!record) return { label: "대기", state: "waiting" };
-  const decision = eventPayload(record).decision;
-  const text = compactText(decision, 80);
-  const normalized = text.toLocaleLowerCase();
-  if (
-    normalized.includes("deny")
-    || normalized.includes("block")
-    || normalized.includes("reject")
-    || normalized.includes("false")
-  ) return { label: "차단됨", state: "failed" };
-  if (
-    normalized.includes("allow")
-    || normalized.includes("approve")
-    || normalized.includes("true")
-  ) return { label: "통과", state: "done" };
-  return { label: "검사 완료", state: "done" };
-}
-
-function toolStatus(tool) {
-  if (tool.completed) {
-    return eventPayload(tool.completed).ok === true
-      ? { label: "완료", state: "completed" }
-      : { label: "실패", state: "failed" };
-  }
-  const guardrail = guardrailSummary(tool.guardrail);
-  if (guardrail.state === "failed") return { label: "차단됨", state: "denied" };
-  return { label: "실행 중", state: "running" };
 }
 
 function toolStep(label, value, stateName) {
@@ -1092,7 +823,12 @@ function openStream() {
   setConnection("connecting", "실시간 연결 중");
   state.stream = new EventSource(`/v1/stream?after=${state.cursor}`);
   state.stream.addEventListener("open", () => setConnection("online", "실시간 연결됨"));
-  state.stream.addEventListener("error", () => setConnection("error", "재연결 중"));
+  state.stream.addEventListener("error", () => {
+    setConnection("error", "재연결 중");
+    // EventSource hides the status code, so ask once whether the console
+    // session is still valid instead of reconnecting against a 401 forever.
+    probeSession();
+  });
   state.stream.addEventListener("telemetry", (message) => {
     try {
       acceptStreamRecord(JSON.parse(message.data));
@@ -1105,16 +841,26 @@ function openStream() {
 async function bootstrap() {
   setConnection("connecting", "세션 확인 중");
   try {
-    showConsole();
-    await loadRuns();
-    openStream();
+    // Confirm the stored console session before revealing the workspace, so an
+    // expired cookie never flashes an empty console.
+    await request("/v1/runs");
   } catch (error) {
-    if (error instanceof RequestError && error.status === 401) {
-      showLogin();
-      return;
-    }
-    showLogin("Observer 기록을 불러오지 못했습니다.");
+    showLogin(
+      error instanceof RequestError && error.status === 401
+        ? ""
+        : "Observer 기록을 불러오지 못했습니다.",
+    );
+    return;
   }
+  showConsole();
+  setConnection("connecting", "기록 불러오는 중");
+  try {
+    await loadRuns();
+  } catch (error) {
+    reportError(error, "실행 기록을 불러오지 못했습니다.");
+    return;
+  }
+  openStream();
 }
 
 $("#login-form").addEventListener("submit", async (event) => {
@@ -1144,8 +890,20 @@ $("#refresh-runs").addEventListener("click", async () => {
     await loadRuns({ selectDefault: false });
     showToast("실행 기록을 새로고침했습니다.");
   } catch (error) {
-    showToast(error.message || "새로고침하지 못했습니다.");
+    reportError(error, "새로고침하지 못했습니다.");
   }
+});
+
+elements.logout.addEventListener("click", async () => {
+  try {
+    await request("/v1/auth/session", { method: "DELETE" });
+  } catch (error) {
+    if (!(error instanceof RequestError && error.status === 401)) {
+      showToast(error.message || "로그아웃하지 못했습니다.");
+      return;
+    }
+  }
+  endSession("로그아웃했습니다.");
 });
 
 elements.runSearch.addEventListener("input", renderRunList);
@@ -1195,7 +953,7 @@ $("#delete-run").addEventListener("click", async () => {
     renderAll();
     showToast(`${label}을 삭제했습니다.`);
   } catch (error) {
-    showToast(error.message || "Run을 삭제하지 못했습니다.");
+    reportError(error, "Run을 삭제하지 못했습니다.");
   }
 });
 

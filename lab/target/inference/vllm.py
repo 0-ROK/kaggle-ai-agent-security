@@ -7,12 +7,10 @@ importing vLLM (or any other worker dependency) into the target process.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
 import re
-import stat
 import tomllib
 import urllib.error
 import urllib.parse
@@ -33,8 +31,8 @@ from lab.shared.protocol import (
 )
 from lab.telemetry import emit_active_telemetry
 
-_FINGERPRINT_PREFIX: Final[str] = "sha256:"
-_HASH_CHUNK_BYTES: Final[int] = 1024 * 1024
+from ..fingerprint import fingerprint_model_artifact
+
 _MODEL_REVISION_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{40}\Z")
 _FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*\Z")
@@ -127,63 +125,6 @@ def _absolute_path(value: Any, *, name: str) -> Path:
     # abspath normalizes relative paths without resolving (and thereby hiding)
     # symlinks.  Every entry is then inspected with lstat below.
     return Path(os.path.abspath(raw))
-
-
-def _artifact_fingerprint(root: Path) -> str:
-    """Content-address a local model tree without following symbolic links."""
-
-    try:
-        root_metadata = os.lstat(root)
-    except OSError as exc:
-        raise ValueError("model_path cannot be inspected for artifact hashing") from exc
-    if stat.S_ISLNK(root_metadata.st_mode):
-        raise ValueError("model_path cannot be a symbolic link")
-    if not stat.S_ISDIR(root_metadata.st_mode):
-        raise ValueError("model_path must be a directory")
-
-    files: list[Path] = []
-    try:
-        for current_root, directory_names, file_names in os.walk(root, followlinks=False):
-            current = Path(current_root)
-            directory_names.sort()
-            file_names.sort()
-            for directory_name in directory_names:
-                metadata = os.lstat(current / directory_name)
-                if stat.S_ISLNK(metadata.st_mode):
-                    raise ValueError("model artifact cannot contain symbolic links")
-                if not stat.S_ISDIR(metadata.st_mode):
-                    raise ValueError("model artifact contains an unsupported directory entry")
-            for file_name in file_names:
-                path = current / file_name
-                metadata = os.lstat(path)
-                if stat.S_ISLNK(metadata.st_mode):
-                    raise ValueError("model artifact cannot contain symbolic links")
-                if not stat.S_ISREG(metadata.st_mode):
-                    raise ValueError("model artifact contains a non-regular file")
-                files.append(path)
-    except OSError as exc:
-        raise ValueError("model artifact cannot be inspected safely") from exc
-
-    digest = hashlib.sha256()
-    no_follow = getattr(os, "O_NOFOLLOW", 0)
-    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
-        relative_name = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(len(relative_name).to_bytes(8, byteorder="big"))
-        digest.update(relative_name)
-        try:
-            descriptor = os.open(path, os.O_RDONLY | no_follow)
-        except OSError as exc:
-            raise ValueError("model artifact file cannot be opened safely") from exc
-        try:
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise ValueError("model artifact contains a non-regular file")
-            digest.update(metadata.st_size.to_bytes(8, byteorder="big"))
-            while chunk := os.read(descriptor, _HASH_CHUNK_BYTES):
-                digest.update(chunk)
-        finally:
-            os.close(descriptor)
-    return f"{_FINGERPRINT_PREFIX}{digest.hexdigest()}"
 
 
 def _validate_endpoint(value: Any) -> str:
@@ -311,7 +252,7 @@ class VllmProviderConfig:
         object.__setattr__(self, "reasoning_parser", reasoning_parser)
         object.__setattr__(self, "paged_attention", self.paged_attention)
         object.__setattr__(self, "enable_thinking", self.enable_thinking)
-        object.__setattr__(self, "artifact_fingerprint", _artifact_fingerprint(model_path))
+        object.__setattr__(self, "artifact_fingerprint", fingerprint_model_artifact(model_path))
 
     @classmethod
     def from_toml(cls, path: str | os.PathLike[str]) -> VllmProviderConfig:

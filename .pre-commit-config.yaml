@@ -17,3 +17,15 @@ repos:
         entry: uv run --frozen ruff format
         language: system
         types_or: [python, pyi]
+      - id: console-lint
+        name: Console lint (oxlint)
+        entry: npm run --silent lint
+        language: system
+        pass_filenames: false
+        files: ^(lab/observer/static/|tests/frontend/|package(-lock)?\.json$|\.oxlintrc\.json$)
+      - id: console-test
+        name: Console model tests with 100% coverage
+        entry: npm test --silent
+        language: system
+        pass_filenames: false
+        files: ^(lab/observer/static/|tests/frontend/|package(-lock)?\.json$)
