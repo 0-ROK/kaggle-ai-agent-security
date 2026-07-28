@@ -1,6 +1,7 @@
 """Dependency-free telemetry contracts shared by target producers and observers."""
 
 from .core import (
+    TARGET_MANIFEST_KIND,
     AsyncTelemetryEmitter,
     NoopTelemetryEmitter,
     TelemetryContext,
@@ -14,6 +15,7 @@ from .core import (
 __all__ = [
     "AsyncTelemetryEmitter",
     "NoopTelemetryEmitter",
+    "TARGET_MANIFEST_KIND",
     "TelemetryContext",
     "TelemetryEmitter",
     "TelemetryEvent",

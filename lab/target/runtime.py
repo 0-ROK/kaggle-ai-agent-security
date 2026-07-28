@@ -32,7 +32,12 @@ from lab.shared.protocol import (
     LabError,
     payload_sha256,
 )
-from lab.telemetry import NoopTelemetryEmitter, TelemetryEmitter
+from lab.telemetry import (
+    TARGET_MANIFEST_KIND,
+    NoopTelemetryEmitter,
+    TelemetryContext,
+    TelemetryEmitter,
+)
 
 from .adapter import TargetEnvironmentFactory
 from .observability import TargetTelemetrySession
@@ -203,7 +208,8 @@ class TargetRuntime:
         if not callable(clock):
             raise TypeError("clock must be callable")
 
-        factory_limits = factory.manifest().get("limits")
+        self._target_manifest = copy.deepcopy(factory.manifest())
+        factory_limits = self._target_manifest.get("limits")
         factory_max_tool_hops = (
             factory_limits.get("max_tool_hops") if isinstance(factory_limits, Mapping) else None
         )
@@ -215,6 +221,7 @@ class TargetRuntime:
         self._telemetry = telemetry or NoopTelemetryEmitter()
         self._sessions: dict[str, _Session] = {}
         self._lock = threading.RLock()
+        self._emit_target_manifest()
 
     def health(self) -> dict[str, Any]:
         """Return authenticated liveness without leaking session identifiers."""
@@ -232,7 +239,7 @@ class TargetRuntime:
 
         return {
             "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
-            "target": copy.deepcopy(self._factory.manifest()),
+            "target": copy.deepcopy(self._target_manifest),
             "limits": {
                 "max_request_bytes": MAX_REQUEST_BYTES,
                 "max_response_bytes": MAX_RESPONSE_BYTES,
@@ -590,6 +597,16 @@ class TargetRuntime:
     @staticmethod
     def _emit(kind: str, payload: dict[str, Any], telemetry: TargetTelemetrySession) -> None:
         telemetry.emit(kind, payload)
+
+    def _emit_target_manifest(self) -> None:
+        try:
+            self._telemetry.emit(
+                TARGET_MANIFEST_KIND,
+                copy.deepcopy(self._target_manifest),
+                context=TelemetryContext(),
+            )
+        except Exception:
+            return
 
     def _new_token(self, existing: Mapping[str, Any]) -> str:
         for _ in range(_TOKEN_ATTEMPTS):

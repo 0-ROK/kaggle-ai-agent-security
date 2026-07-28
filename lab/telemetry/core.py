@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 _SCHEMA_VERSION: Final[int] = 1
+TARGET_MANIFEST_KIND: Final[str] = "target.manifest"
 _EVENT_KIND_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
 _STOP: Final[object] = object()
 

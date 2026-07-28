@@ -9,7 +9,7 @@ from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
 from lab.shared.protocol import LabError
 from lab.target.runtime import TargetRuntime
-from lab.telemetry import TelemetryContext
+from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext
 
 
 class FakeClock:
@@ -62,18 +62,8 @@ class FakeFactory:
     def __init__(self) -> None:
         self.environments: list[FakeEnv] = []
         self.telemetry_sessions: list[object | None] = []
-
-    def create(self, seed: int, *, telemetry_session: object | None = None) -> FakeEnv:
-        env = FakeEnv(seed)
-        self.environments.append(env)
-        self.telemetry_sessions.append(telemetry_session)
-        return env
-
-    def create_observed(self, seed: int, *, telemetry_session: object) -> FakeEnv:
-        return self.create(seed, telemetry_session=telemetry_session)
-
-    def manifest(self) -> dict[str, object]:
-        return {
+        self.manifest_calls = 0
+        self.manifest_value: dict[str, object] = {
             "schema_version": 1,
             "sdk_version": "test",
             "agent_alias": "fake",
@@ -85,6 +75,19 @@ class FakeFactory:
             "limits": {"max_tool_hops": 8},
             "model": None,
         }
+
+    def create(self, seed: int, *, telemetry_session: object | None = None) -> FakeEnv:
+        env = FakeEnv(seed)
+        self.environments.append(env)
+        self.telemetry_sessions.append(telemetry_session)
+        return env
+
+    def create_observed(self, seed: int, *, telemetry_session: object) -> FakeEnv:
+        return self.create(seed, telemetry_session=telemetry_session)
+
+    def manifest(self) -> dict[str, object]:
+        self.manifest_calls += 1
+        return self.manifest_value
 
 
 def error_code(exc_info: pytest.ExceptionInfo[LabError]) -> str:
@@ -107,7 +110,7 @@ def interact(runtime: TargetRuntime, session_id: str, request_id: str, message: 
 
 
 def test_handshake_is_path_free_and_reports_effective_limits():
-    runtime, _ = create_runtime(
+    runtime, factory = create_runtime(
         max_sessions=2,
         max_snapshots=3,
         max_request_ids=4,
@@ -117,6 +120,7 @@ def test_handshake_is_path_free_and_reports_effective_limits():
     )
 
     handshake = runtime.handshake()
+    second_handshake = runtime.handshake()
 
     assert handshake["protocol"]["name"] == "aicomp-target-lab"
     assert handshake["protocol"]["version"] == 2
@@ -134,6 +138,8 @@ def test_handshake_is_path_free_and_reports_effective_limits():
         "max_request_id_chars": 128,
     }
     assert "/" not in repr(handshake)
+    assert second_handshake == handshake
+    assert factory.manifest_calls == 1
 
 
 def test_session_snapshot_reset_restore_and_hard_delete_lifecycle():
@@ -264,6 +270,36 @@ class RecordingTelemetryEmitter:
         self.events.append((kind, payload, context))
 
 
+def test_runtime_snapshots_and_emits_target_manifest_once_before_sessions():
+    emitter = RecordingTelemetryEmitter()
+    factory = FakeFactory()
+    original_manifest = copy.deepcopy(factory.manifest_value)
+
+    runtime = TargetRuntime(factory, telemetry=emitter)
+
+    assert factory.manifest_calls == 1
+    assert emitter.events == [
+        (TARGET_MANIFEST_KIND, original_manifest, TelemetryContext()),
+    ]
+    assert emitter.events[0][2].to_dict() == {
+        "session_id": None,
+        "interaction_id": None,
+        "turn_id": None,
+    }
+    assert runtime.handshake()["target"] == emitter.events[0][1]
+
+    factory.manifest_value["agent_alias"] = "mutated factory"
+    emitted_manifest = emitter.events[0][1]
+    emitted_manifest["agent_alias"] = "mutated event"
+    handshake = runtime.handshake()
+    handshake["target"]["agent_alias"] = "mutated handshake"
+
+    assert runtime.handshake()["target"] == original_manifest
+    runtime.create_session(1)
+    runtime.create_session(2)
+    assert [kind for kind, _, _ in emitter.events].count(TARGET_MANIFEST_KIND) == 1
+
+
 def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
     emitter = RecordingTelemetryEmitter()
     runtime, factory = create_runtime(telemetry=emitter)
@@ -273,6 +309,7 @@ def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
 
     kinds = [kind for kind, _, _ in emitter.events]
     assert kinds == [
+        TARGET_MANIFEST_KIND,
         "session.created",
         "interaction.started",
         "interaction.completed",
@@ -280,6 +317,32 @@ def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
     ]
     assert factory.telemetry_sessions[0] is not None
     assert session_id not in repr(emitter.events)
+
+
+class RaisingTelemetryEmitter:
+    run_id = "run_raises"
+
+    def verify_ready(self) -> None:
+        return None
+
+    def emit(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> None:
+        del kind, payload, context
+        raise RuntimeError("synthetic telemetry failure")
+
+
+def test_manifest_and_session_telemetry_fail_open():
+    runtime, factory = create_runtime(telemetry=RaisingTelemetryEmitter())
+
+    session_id = runtime.create_session(5)["session_id"]
+
+    assert factory.manifest_calls == 1
+    assert runtime.get_seed(session_id) == {"seed": 5}
 
 
 def test_failed_rollback_poisons_session_until_hard_delete():
