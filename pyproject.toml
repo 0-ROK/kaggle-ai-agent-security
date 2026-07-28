@@ -1,7 +1,7 @@
 [project]
 name = "kaggle-ai-agent-security"
 version = "0.1.0"
-description = "Minimal Kaggle AI Agent Security competition submission"
+description = "Local AI agent security lab and Kaggle submission tooling"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
