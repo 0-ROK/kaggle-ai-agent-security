@@ -112,8 +112,14 @@ class FakeTargetClient:
 
 
 class FakeReader:
-    def __init__(self, records: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        records: list[dict[str, Any]] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
         self.records = [] if records is None else copy.deepcopy(records)
+        self.error = error
         self.calls: list[dict[str, Any]] = []
 
     def stream(
@@ -134,6 +140,8 @@ class FakeReader:
                 "heartbeat": heartbeat,
             }
         )
+        if self.error is not None:
+            raise self.error
         yield from copy.deepcopy(self.records)
 
 
@@ -653,6 +661,42 @@ def test_sse_degrades_safely_without_reader_or_observation(
             assert response.readline().decode() == "event: live-status\n"
             status = json.loads(response.readline().decode().removeprefix("data: "))
         assert status == {"state": "unavailable", "label": label}
+
+
+def test_reader_failure_does_not_block_authoritative_message_completion() -> None:
+    reader = FakeReader(error=RuntimeError("private observer outage"))
+    with running_operator(reader=reader) as (url, server, _):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/messages",
+            method="POST",
+            body={"client_message_id": "observer-down", "content": "still run"},
+        ) as response:
+            completed = json.load(response)
+        assert completed["assistant_messages"] == ["safe assistant response"]
+
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/stream",
+        ) as response:
+            assert response.readline().decode() == "event: live-status\n"
+            status = json.loads(response.readline().decode().removeprefix("data: "))
+        assert status == {"state": "unavailable", "label": "관측 중단"}
 
 
 def test_logout_and_expiry_release_owned_target_sessions() -> None:
