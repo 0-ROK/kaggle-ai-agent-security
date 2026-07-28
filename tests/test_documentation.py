@@ -88,6 +88,10 @@ def _iec_size(value: int) -> str:
     return f"{value} bytes"
 
 
+def _normalize_prose(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
 def test_readme_quickstart_is_immediately_actionable() -> None:
     readme = _read(README)
     headings = re.findall(r"^## (.+)$", readme, flags=re.MULTILINE)
@@ -222,6 +226,7 @@ def test_security_limits_token_fallback_and_idle_ttl_are_exact() -> None:
 
 def test_startup_order_failure_modes_and_historical_boundary_are_explicit() -> None:
     local_guide = _read(LOCAL_GUIDE)
+    normalized_guide = _normalize_prose(local_guide)
     manual = _section(local_guide, "수동 실행: 첫 실행")
     assert manual.index("### 1. Observer") < manual.index("### 2. deterministic Target")
     assert manual.index("### 2. deterministic Target") < manual.index("### 3. Operator")
@@ -231,8 +236,8 @@ def test_startup_order_failure_modes_and_historical_boundary_are_explicit() -> N
     assert "status 1" in local_guide
     assert "status 0" in local_guide
     assert "Observer만 종료되면" in local_guide
-    assert "Observer는 ingest와\nreader role bearer" in local_guide
-    assert "Operator는 credential 없이 exact `Host`의 정적 root" in local_guide
+    assert "Observer는 ingest와 reader role bearer" in normalized_guide
+    assert "Operator는 credential 없이 exact `Host`의 정적 root" in normalized_guide
 
     qualification = _read(QUALIFICATION)
     assert "역사적 snapshot" in qualification
@@ -241,17 +246,27 @@ def test_startup_order_failure_modes_and_historical_boundary_are_explicit() -> N
 
 
 def test_stale_operating_claims_do_not_reappear() -> None:
-    combined = "\n".join(_read(path) for path in (README, LOCAL_GUIDE, VLLM_GUIDE))
-    for stale in (
-        "Target을 먼저 시작하고 live signal",
-        "4 MiB response와 request",
-        "`max_num_seqs = 1`(필요할 때만 2)",
-        "legacy HF alias",
-        "하루 5회",
-        "immutable-v3",
-        "internet-disabled",
-    ):
-        assert stale not in combined
+    combined = _normalize_prose(
+        "\n".join(_read(path) for path in (README, LOCAL_GUIDE, VLLM_GUIDE))
+    )
+    stale_patterns = (
+        r"Target.{0,20}(?:먼저|우선).{0,40}live signal",
+        r"4\s*MiB\s+(?:response|응답)\s*(?:와|및|/)\s*(?:request|요청)",
+        r"`?max_num_seqs\s*=\s*1`?.{0,20}(?:필요할 때만|필요한 경우).{0,10}2",
+        r"legacy\s+HF\s+alias",
+        r"(?:하루|일일)\s*5\s*회",
+        r"\bimmutable-v3\b",
+        r"\binternet-disabled\b",
+    )
+    for stale_pattern in stale_patterns:
+        assert (
+            re.search(
+                stale_pattern,
+                combined,
+                flags=re.IGNORECASE,
+            )
+            is None
+        ), stale_pattern
 
 
 def test_markdown_fences_and_vllm_toml_examples_are_valid() -> None:
