@@ -15,7 +15,9 @@ uv sync --locked
 ```
 
 기본 구성은 `sandbox + deterministic`이며 다음 순서로 자식 process를 시작하고
-인증된 health check를 통과할 때까지 기다립니다.
+각 경계에 맞는 readiness check를 통과할 때까지 기다립니다. Observer는 ingest와
+reader role bearer로 두 health endpoint를, Target은 bearer로 health와 handshake를
+확인합니다. Operator는 credential 없이 exact `Host`의 정적 root만 확인합니다.
 
 1. Observer: `127.0.0.1:8766`
 2. Target: `127.0.0.1:8765`
@@ -23,8 +25,9 @@ uv sync --locked
 
 Operator 화면은 [http://localhost:8767](http://localhost:8767), Observer
 archive 화면은 [http://127.0.0.1:8766](http://127.0.0.1:8766)에서 엽니다.
-`localhost`와 `127.0.0.1`은 각 서비스가 검증하는 정확한 host이므로 서로 바꾸지
-않습니다.
+Operator는 `localhost:<port>` Host와 mutation의 Origin을 정확히 검증합니다.
+Observer는 loopback에 bind하며, Operator cookie와 Observer cookie의 host를
+분리하기 위해 문서와 launcher는 Observer URL에 `127.0.0.1`을 사용합니다.
 
 기본 state directory는 다음과 같습니다.
 
@@ -40,14 +43,15 @@ archive 화면은 [http://127.0.0.1:8766](http://127.0.0.1:8766)에서 엽니다
 └── operator.token
 ```
 
-directory는 current-user 소유 `0700`, token·config·database 파일은 `0600`입니다.
-Operator 로그인에는 `operator.token`, Observer archive 로그인에는
+directory는 current-user 소유 `0700`, lock·token·config·database 파일은
+`0600`입니다. Operator 로그인에는 `operator.token`, Observer archive 로그인에는
 `observer-console.token`의 한 줄 값을 사용합니다. 다른 role token을 browser에
 입력하지 않습니다.
 
-포그라운드 log는 `[observer]`, `[target]`, `[operator]` prefix로 합쳐집니다.
-종료할 때는 launcher terminal에서 `Ctrl+C`를 한 번 누릅니다. launcher는
-Operator → Target → Observer 순으로 정리하고 정상 종료 시 status 0을 반환합니다.
+포그라운드 log는 child별 `[observer]`, `[target]`, `[operator]`와 supervisor의
+`[stack]` prefix로 합쳐집니다. 종료할 때는 launcher terminal에서 `Ctrl+C`를 한
+번 누릅니다. launcher는 Operator → Target → Observer 순으로 정리하고 정상 종료
+시 status 0을 반환합니다.
 
 자주 사용하는 option은 다음과 같습니다.
 
@@ -213,6 +217,13 @@ marker가 없는 사용자 파일은 덮어쓰지 않습니다. state path에 �
 있어도 launcher가 TOML string을 escape하지만, 수동으로 작성할 때는 반드시
 유효한 TOML absolute path인지 확인합니다.
 
+수동 구성에서 만든 marker 없는 `target-observer.toml`이 같은 state directory에
+있으면 통합 실행기는 시작을 거절합니다. 수동 설정을 보존할지 먼저 확인한 뒤
+백업하거나 다른 이름으로 옮기고 통합 실행기를 다시 실행하면, 기존 token과
+database는 유지한 채 launcher 소유 config만 새로 만듭니다. credential 파일을
+함께 삭제할 필요는 없습니다. 새 token 생성 중 극히 드문 값 충돌이 발생하면
+통합 실행기는 새로 만든 충돌 파일만 제거하고 제한된 횟수 안에서 다시 생성합니다.
+
 ## 장애와 종료 의미
 
 - startup 중 child가 종료되거나 단계별 timeout이 지나면 아직 실행 중인 child를
@@ -235,7 +246,8 @@ Observer를 의도적으로 제외한 completion-only Operator는 수동 실행�
 
 ## 인증과 브라우저 경계
 
-여섯 credential은 역할별로 분리합니다.
+통합 deterministic stack의 다섯 credential은 역할별로 분리합니다. vLLM을
+사용하면 외부 worker token이 하나 더 필요합니다.
 
 | token file | 읽는 주체 | 보호하는 경계 |
 |---|---|---|
@@ -246,16 +258,25 @@ Observer를 의도적으로 제외한 completion-only Operator는 수동 실행�
 | `observer-reader.token` | Operator Gateway → Observer | 지정 run/session GET·SSE |
 | `operator.token` | 사람 → Operator login | fresh Target session 대화 |
 
-Observer의 세 값과 Operator가 읽는 target·reader·operator 값은 각각 서로
-달라야 합니다. Target/reader bearer와 raw Target session ID는 browser나 정적
-asset, JSON response, log에 넣지 않습니다.
+통합 실행기는 Observer의 세 role token과 Target·Operator token, 총 다섯 값을
+모두 pairwise distinct로 검증합니다. 수동 구성에서도 같은 분리를 유지하고,
+vLLM worker token도 다른 역할에 재사용하지 마십시오. Target/reader bearer와 raw
+Target session ID는 browser나 정적 asset, JSON response, log에 넣지 않습니다.
+통합 실행기가 관리하는 다섯 credential 값은 child argv나 환경변수에도 넣지
+않고, child에는 protected file path만 전달합니다. ambient
+`AICOMP_TARGET_TOKEN`과 credential 값을 포함한 환경변수는 child 환경에서
+제거하며, 합쳐진 log에서도 값을 redaction합니다. 외부 vLLM worker의 별도 API
+key 환경변수는 이 다섯 stack credential과 다른 worker 경계입니다.
 
 Operator login token은 HttpOnly·SameSite=Strict host-only cookie로 교환되고
-8시간 뒤 만료됩니다. Observer console도 별도 cookie와 8시간 session을 사용하며,
-명시적 로그아웃은 session과 열려 있던 SSE stream을 즉시 폐기합니다. HTTP
-cookie는 port로 격리되지 않으므로 같은 사용자 계정에서 신뢰하지 않는
-`localhost` HTTP service를 함께 실행하지 않습니다. 필요하면 별도 OS 사용자나
-VM을 사용합니다.
+8시간 뒤 만료됩니다. Observer console도 별도 cookie와 8시간 session을
+사용합니다. 명시적 로그아웃은 session과 Target 대화 상태를 즉시 폐기하며, 열려
+있던 SSE stream은 정상 Observer 연결에서는 다음 event 또는 10초 간격
+heartbeat에서 소유권 상실을 확인하고 닫힙니다. Observer 연결 자체가 끊긴
+상태라면 기본 30초 reader timeout까지 감지가 늦어질 수 있습니다. HTTP cookie는
+port로 격리되지 않으므로 같은 사용자 계정에서 신뢰하지 않는 `localhost` 또는
+`127.0.0.1` HTTP service를 같은 host 이름으로 함께 실행하지 않습니다. 필요하면
+별도 OS 사용자나 VM을 사용합니다.
 
 Operator 화면은 EventSource 오류, page restore, focus와 visible 전환 때 기존
 conversation API로 session을 제한적으로 다시 확인합니다. 인증된 요청의 401만

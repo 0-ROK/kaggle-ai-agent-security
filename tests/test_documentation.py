@@ -1,0 +1,296 @@
+"""Regression checks that keep operating documentation aligned with code."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from lab.shared.protocol import (
+    DEFAULT_SESSION_IDLE_TTL_S,
+    MAX_INGEST_BYTES,
+    MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
+    TOKEN_ENV_VAR,
+)
+from lab.target import adapter as target_adapter
+from tools import vllm_metal_worker
+
+ROOT = Path(__file__).resolve().parents[1]
+README = ROOT / "README.md"
+LOCAL_GUIDE = ROOT / "docs" / "local-operator-stack.md"
+VLLM_GUIDE = ROOT / "docs" / "vllm-metal.md"
+QUALIFICATION = ROOT / "docs" / "qualification" / "2026-07-27-vllm-metal.md"
+DOCUMENTS = (README, *sorted((ROOT / "docs").rglob("*.md")))
+_MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _section(document: str, heading: str) -> str:
+    marker = f"## {heading}"
+    start = document.index(marker)
+    next_heading = document.find("\n## ", start + len(marker))
+    return document[start:] if next_heading < 0 else document[start:next_heading]
+
+
+def _parse_fences(text: str) -> tuple[list[str], list[tuple[str, str]]]:
+    outside: list[str] = []
+    blocks: list[tuple[str, str]] = []
+    fence_character: str | None = None
+    fence_length = 0
+    fence_info = ""
+    body: list[str] = []
+    for line in text.splitlines():
+        match = _FENCE.match(line)
+        if fence_character is None:
+            if match is None:
+                outside.append(line)
+                continue
+            delimiter, fence_info = match.groups()
+            fence_character = delimiter[0]
+            fence_length = len(delimiter)
+            fence_info = fence_info.strip()
+            body = []
+            continue
+        if match is not None:
+            delimiter, suffix = match.groups()
+        else:
+            delimiter, suffix = "", ""
+        closes = (
+            delimiter.startswith(fence_character)
+            and len(delimiter) >= fence_length
+            and not suffix.strip()
+        )
+        if closes:
+            blocks.append((fence_info, "\n".join(body)))
+            fence_character = None
+            fence_length = 0
+            fence_info = ""
+            body = []
+        else:
+            body.append(line)
+    assert fence_character is None, "Markdown contains an unclosed code fence"
+    return outside, blocks
+
+
+def _iec_size(value: int) -> str:
+    if value % (1024 * 1024) == 0:
+        return f"{value // (1024 * 1024)} MiB"
+    if value % 1024 == 0:
+        return f"{value // 1024} KiB"
+    return f"{value} bytes"
+
+
+def test_readme_quickstart_is_immediately_actionable() -> None:
+    readme = _read(README)
+    headings = re.findall(r"^## (.+)$", readme, flags=re.MULTILINE)
+    requirements_index = headings.index("요구 사항과 설치")
+    assert headings[requirements_index + 1] == "빠른 시작: deterministic Operator 전체 stack"
+
+    section = _section(readme, "빠른 시작: deterministic Operator 전체 stack")
+    for required in (
+        "uv sync --locked",
+        ".venv/bin/python -m lab.operator_stack --open-browser",
+        "http://localhost:8767",
+        "http://127.0.0.1:8766",
+        "aicomp-operator-stack/operator.token",
+        "aicomp-operator-stack/observer-console.token",
+        "모델 없음 → Deterministic rules",
+        "Ctrl+C",
+    ):
+        assert required in section
+    bash_blocks = [body for info, body in _parse_fences(section)[1] if info == "bash"]
+    assert any(
+        "uv sync --locked" in body
+        and ".venv/bin/python -m lab.operator_stack --open-browser" in body
+        for body in bash_blocks
+    )
+
+
+def test_operator_stack_help_matches_documented_public_surface() -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "lab.operator_stack", "--help"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    for option in (
+        "--state-dir",
+        "--agent",
+        "--env",
+        "--provider-config",
+        "--allow-experimental",
+        "--target-port",
+        "--observer-port",
+        "--operator-port",
+        "--startup-timeout-s",
+        "--open-browser",
+    ):
+        assert option in completed.stdout
+
+
+def test_backend_aliases_and_support_levels_are_current() -> None:
+    support_labels = {
+        "supported": "지원",
+        "experimental": "실험적",
+    }
+    assert set(target_adapter.TargetEnvironmentFactory.aliases) == {
+        "deterministic",
+        "gpt_oss_hf",
+        "gemma_4_hf",
+        "gpt_oss_vllm",
+        "gemma_4_vllm",
+    }
+
+    backend_section = _section(_read(README), "타깃 backend")
+    documented = dict(
+        re.findall(
+            r"^\| `([^`]+)` \| (지원|실험적) \|",
+            backend_section,
+            flags=re.MULTILINE,
+        )
+    )
+    expected = {
+        alias: support_labels[support_level]
+        for alias, (_, support_level) in target_adapter._ALIAS_METADATA.items()
+    }
+    assert documented == expected
+    for removed in ("gpt_oss", "gemma", "gemma_4", "auto", "openai"):
+        assert removed not in target_adapter.TargetEnvironmentFactory.aliases
+        assert f"`{removed}`" in backend_section
+
+    local_guide = _read(LOCAL_GUIDE)
+    assert "`deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`만 받습니다" in local_guide
+
+
+def test_runtime_pins_and_worker_limits_are_documented_from_code() -> None:
+    guide = _read(VLLM_GUIDE)
+    pinned = vllm_metal_worker.PINNED_RUNTIME
+    runtime_section = _section(guide, "고정 runtime")
+    expected_rows = {
+        "vLLM-Metal tag": pinned.metal_tag,
+        "vLLM-Metal revision": pinned.metal_revision,
+        "vLLM tag": pinned.vllm_tag,
+        "vLLM revision": pinned.vllm_revision,
+        "installed `vllm-metal`": pinned.vllm_metal_version,
+        "installed `vllm`": pinned.vllm_version,
+        "Transformers": pinned.transformers_version,
+        "provider `runtime_version`": pinned.runtime_version,
+    }
+    for label, expected in expected_rows.items():
+        match = re.search(
+            rf"^\| {re.escape(label)} \| `([^`]+)` \|$",
+            runtime_section,
+            flags=re.MULTILINE,
+        )
+        assert match is not None, label
+        assert match.group(1) == expected
+    assert vllm_metal_worker.FRESH_RELEASE_CUTOFF in runtime_section
+
+    assert "max_num_seqs = 1" in guide
+    assert "max_num_seqs = 2`로 올리는 구성은 지원하지 않습니다" in guide
+    assert "`gpu_memory_utilization = 0.8`을 **정확히** 요구합니다" in guide
+    assert "--allow-fresh-pinned-runtime`은 deprecated option이 아닙니다" in guide
+
+
+def test_security_limits_token_fallback_and_idle_ttl_are_exact() -> None:
+    readme = _read(README)
+    local_guide = _read(LOCAL_GUIDE)
+    safety = _section(readme, "안전 경계")
+    assert f"{_iec_size(MAX_REQUEST_BYTES)} control request" in safety
+    assert f"{_iec_size(MAX_RESPONSE_BYTES)} response" in safety
+    assert f"Observer ingest의 event batch 한도는 별도로 {_iec_size(MAX_INGEST_BYTES)}" in (safety)
+    assert TOKEN_ENV_VAR in readme
+    assert TOKEN_ENV_VAR in local_guide
+    assert "credential 값은 child argv나 환경변수에도 넣지" in local_guide
+    idle_ttl = f"{DEFAULT_SESSION_IDLE_TTL_S:,.0f}초"
+    assert f"기본 idle TTL은 {idle_ttl}" in readme
+    assert f"기본 idle TTL은 {idle_ttl}" in local_guide
+    assert "Node.js 22.12+" in readme
+    assert "npm ci --ignore-scripts" in readme
+
+
+def test_startup_order_failure_modes_and_historical_boundary_are_explicit() -> None:
+    local_guide = _read(LOCAL_GUIDE)
+    manual = _section(local_guide, "수동 실행: 첫 실행")
+    assert manual.index("### 1. Observer") < manual.index("### 2. deterministic Target")
+    assert manual.index("### 2. deterministic Target") < manual.index("### 3. Operator")
+    assert "Observer → Target → Operator" in local_guide
+    assert "Operator → Target → Observer" in local_guide
+    assert "status 2" in local_guide
+    assert "status 1" in local_guide
+    assert "status 0" in local_guide
+    assert "Observer만 종료되면" in local_guide
+    assert "Observer는 ingest와\nreader role bearer" in local_guide
+    assert "Operator는 credential 없이 exact `Host`의 정적 root" in local_guide
+
+    qualification = _read(QUALIFICATION)
+    assert "역사적 snapshot" in qualification
+    assert "원본 machine-readable report와 전체 log는 Git에 포함되어 있지 않" in (qualification)
+    assert "현재 runtime 지원 계약" in qualification
+
+
+def test_stale_operating_claims_do_not_reappear() -> None:
+    combined = "\n".join(_read(path) for path in (README, LOCAL_GUIDE, VLLM_GUIDE))
+    for stale in (
+        "Target을 먼저 시작하고 live signal",
+        "4 MiB response와 request",
+        "`max_num_seqs = 1`(필요할 때만 2)",
+        "legacy HF alias",
+        "하루 5회",
+        "immutable-v3",
+        "internet-disabled",
+    ):
+        assert stale not in combined
+
+
+def test_markdown_fences_and_vllm_toml_examples_are_valid() -> None:
+    toml_documents: list[dict[str, object]] = []
+    for document in DOCUMENTS:
+        text = _read(document)
+        _, blocks = _parse_fences(text)
+        for info, body in blocks:
+            if info == "toml":
+                toml_documents.append(tomllib.loads(body))
+
+    provider_examples = [
+        document["vllm"] for document in toml_documents if isinstance(document.get("vllm"), dict)
+    ]
+    assert provider_examples
+    assert any(
+        provider["max_model_len"] == 8192
+        and provider["max_num_seqs"] == 1
+        and provider["gpu_memory_utilization"] == 0.8
+        for provider in provider_examples
+    )
+
+
+def test_all_local_markdown_links_resolve_inside_the_repository() -> None:
+    for document in DOCUMENTS:
+        prose = "\n".join(_parse_fences(_read(document))[0])
+        for match in _MARKDOWN_LINK.finditer(prose):
+            raw_destination = match.group(1).strip()
+            if not raw_destination:
+                continue
+            destination = (
+                raw_destination[1 : raw_destination.index(">")]
+                if raw_destination.startswith("<") and ">" in raw_destination
+                else raw_destination.split(maxsplit=1)[0]
+            )
+            parsed = urlsplit(destination)
+            if parsed.scheme or parsed.netloc or (not parsed.path and parsed.fragment):
+                continue
+            relative_path = unquote(parsed.path).strip("<>")
+            target = (document.parent / relative_path).resolve()
+            target.relative_to(ROOT)
+            assert target.is_file(), f"{document.relative_to(ROOT)} -> {relative_path}"
