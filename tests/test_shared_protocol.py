@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import threading
 
 import pytest
 
@@ -314,6 +315,26 @@ def test_resolve_token_rejects_symlink(tmp_path) -> None:
     with pytest.raises(LabError) as exc_info:
         protocol.resolve_token(link, environ={})
     assert exc_info.value.code in {"token_file_unavailable", "token_file_unsafe"}
+
+
+def test_resolve_token_rejects_fifo_without_waiting_for_a_writer(tmp_path) -> None:
+    token_pipe = tmp_path / "token.pipe"
+    os.mkfifo(token_pipe, mode=0o600)
+    errors: list[LabError] = []
+
+    def resolve() -> None:
+        try:
+            protocol.resolve_token(token_pipe, environ={})
+        except LabError as exc:
+            errors.append(exc)
+
+    reader = threading.Thread(target=resolve, daemon=True)
+    reader.start()
+    reader.join(timeout=0.5)
+
+    assert reader.is_alive() is False
+    assert len(errors) == 1
+    assert errors[0].code == "token_file_unsafe"
 
 
 def test_create_token_file_is_explicit_exclusive_and_mode_0600(
