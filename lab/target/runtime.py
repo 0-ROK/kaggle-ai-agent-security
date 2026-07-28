@@ -290,7 +290,11 @@ class TargetRuntime:
                 last_accessed_at=now,
             )
             self._emit("session.created", {"seed": actual_seed}, telemetry_session)
-            return {"session_id": session_id, "seed": actual_seed}
+            return {
+                "session_id": session_id,
+                "seed": actual_seed,
+                "observation": telemetry_session.observation,
+            }
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         with self._lock:

@@ -252,6 +252,7 @@ def test_failed_interaction_rolls_back_before_returning_an_error():
 
 
 class RecordingTelemetryEmitter:
+    enabled = True
     run_id = "run_test"
 
     def __init__(self) -> None:
@@ -300,6 +301,26 @@ def test_runtime_snapshots_and_emits_target_manifest_once_before_sessions():
     assert [kind for kind, _, _ in emitter.events].count(TARGET_MANIFEST_KIND) == 1
 
 
+def test_session_creation_returns_only_safe_observation_correlation():
+    emitter = RecordingTelemetryEmitter()
+    runtime, _ = create_runtime(telemetry=emitter)
+
+    created = runtime.create_session(5)
+
+    assert created["observation"] == {
+        "run_id": "run_test",
+        "session_id": emitter.events[1][2].session_id,
+    }
+    assert created["observation"]["session_id"] != created["session_id"]
+    assert created["session_id"] not in repr(emitter.events)
+
+
+def test_session_creation_reports_null_observation_when_telemetry_is_disabled():
+    runtime, _ = create_runtime()
+
+    assert runtime.create_session(5)["observation"] is None
+
+
 def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
     emitter = RecordingTelemetryEmitter()
     runtime, factory = create_runtime(telemetry=emitter)
@@ -320,6 +341,7 @@ def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
 
 
 class RaisingTelemetryEmitter:
+    enabled = True
     run_id = "run_raises"
 
     def verify_ready(self) -> None:

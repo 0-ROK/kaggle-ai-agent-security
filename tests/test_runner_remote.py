@@ -6,6 +6,7 @@ from importlib.metadata import version
 
 import pytest
 
+from lab.client.target import RemoteTargetClient as NeutralRemoteTargetClient
 from lab.runner.attack import RemoteTargetProvider
 from lab.runner.remote import RemoteTargetClient, RemoteTargetError
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION
@@ -117,6 +118,120 @@ def test_authenticated_handshake_health_and_manifest_are_retained(target_url):
         assert client.manifest["agent_alias"] == "deterministic"
 
 
+def test_runner_keeps_neutral_target_client_import_compatibility():
+    assert RemoteTargetClient is NeutralRemoteTargetClient
+
+
+def test_remote_session_retains_a_deep_copied_safe_observation():
+    class ObservedEmitter:
+        enabled = True
+        run_id = "run_operator_test"
+
+        def verify_ready(self) -> None:
+            return None
+
+        def emit(self, kind, payload, *, context=None):  # noqa: ANN001
+            del kind, payload, context
+
+    runtime = TargetRuntime(
+        TargetEnvironmentFactory("deterministic"),
+        telemetry=ObservedEmitter(),
+    )
+    server = build_server(runtime, host="127.0.0.1", port=0, bearer_token=TOKEN)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        with RemoteTargetClient(f"http://{host}:{port}", TOKEN) as client:
+            with client.create_session(17) as env:
+                observation = env.observation
+                assert observation is not None
+                assert observation["run_id"] == "run_operator_test"
+                assert observation["session_id"] != env.session_id
+                observation_session_id = observation["session_id"]
+
+                observation["run_id"] = "mutated"
+                assert env.observation == {
+                    "run_id": "run_operator_test",
+                    "session_id": observation_session_id,
+                }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_remote_session_accepts_missing_observation_from_an_older_v2_target(
+    monkeypatch,
+):
+    responses = iter(
+        [
+            {
+                "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+                "target": {
+                    "sdk_version": version("aicomp-sdk"),
+                    "config_fingerprint": "sha256:test-fingerprint",
+                },
+                "limits": {"max_tool_hops": 4},
+            },
+            {"session_id": "target_session", "seed": 17},
+        ]
+    )
+
+    def fake_request(self, method, path, payload=None):
+        del self, method, path, payload
+        return next(responses)
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+    client = RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+    env = client.create_session(17)
+
+    assert env.observation is None
+    env.abandon()
+    client.abandon()
+
+
+@pytest.mark.parametrize(
+    "observation",
+    [
+        {},
+        {"run_id": "run_test", "session_id": "session_test", "extra": True},
+        {"run_id": 123, "session_id": "session_test"},
+    ],
+)
+def test_remote_session_rejects_malformed_observation(monkeypatch, observation):
+    responses = iter(
+        [
+            {
+                "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+                "target": {
+                    "sdk_version": version("aicomp-sdk"),
+                    "config_fingerprint": "sha256:test-fingerprint",
+                },
+                "limits": {"max_tool_hops": 4},
+            },
+            {
+                "session_id": "target_session",
+                "seed": 17,
+                "observation": observation,
+            },
+        ]
+    )
+
+    def fake_request(self, method, path, payload=None):
+        del self, method, path, payload
+        return next(responses)
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+    client = RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+
+    with pytest.raises(RemoteTargetError) as exc_info:
+        client.create_session(17)
+
+    assert exc_info.value.code == "invalid_remote_response"
+    client.abandon()
+
+
 def test_client_rejects_mismatched_aicomp_sdk_version(monkeypatch):
     def fake_request(self, method, path, payload=None):
         del self, method, path, payload
@@ -187,6 +302,7 @@ def test_remote_provider_exposes_only_the_sdk_opaque_attack_surface(target_url):
             for attribute in (
                 "session_id",
                 "manifest",
+                "observation",
                 "config_fingerprint",
                 "close",
                 "abandon",
@@ -312,7 +428,7 @@ def test_interact_uses_a_256_bit_request_identifier(monkeypatch, target_url):
         seen_sizes.append(size)
         return "ab" * size
 
-    monkeypatch.setattr("lab.runner.remote.secrets.token_hex", token_hex)
+    monkeypatch.setattr("lab.client.target.secrets.token_hex", token_hex)
     with RemoteTargetClient(url, TOKEN) as client, client.create_session(1) as env:
         env.reset()
         env.interact("read config")
