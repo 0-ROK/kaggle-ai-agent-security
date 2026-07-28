@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http import cookiejar
+from pathlib import Path
+from typing import Any
+from urllib import request
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+_WAIT_TIMEOUT_S = 20.0
+
+
+class _OutputCollector:
+    def __init__(self, process: subprocess.Popen[str]) -> None:
+        if process.stdout is None:
+            raise AssertionError("stack stdout pipe is unavailable")
+        self._process = process
+        self._lines: list[str] = []
+        self._condition = threading.Condition()
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            with self._condition:
+                self._lines.append(line)
+                self._condition.notify_all()
+
+    def wait_for(self, text: str, *, timeout_s: float = _WAIT_TIMEOUT_S) -> None:
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while text not in "".join(self._lines):
+                if self._process.poll() is not None:
+                    pytest.fail(
+                        f"stack exited with {self._process.returncode} before {text!r}:\n"
+                        f"{''.join(self._lines)}"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pytest.fail(f"timed out waiting for {text!r}:\n{''.join(self._lines)}")
+                self._condition.wait(min(remaining, 0.1))
+
+    @property
+    def text(self) -> str:
+        with self._condition:
+            return "".join(self._lines)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        return int(candidate.getsockname()[1])
+
+
+def _three_free_ports() -> tuple[int, int, int]:
+    ports: set[int] = set()
+    while len(ports) < 3:
+        ports.add(_free_port())
+    return tuple(ports)  # type: ignore[return-value]
+
+
+def _json_request(
+    opener: Any,
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    origin: str | None = None,
+) -> dict[str, Any]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    if origin is not None:
+        headers["Origin"] = origin
+    req = request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=10.0) as response:
+        assert response.status == 200
+        value = json.loads(response.read().decode("utf-8"))
+    assert type(value) is dict
+    return value
+
+
+def _cookie_opener() -> tuple[Any, cookiejar.CookieJar]:
+    jar = cookiejar.CookieJar()
+    opener = request.build_opener(
+        request.ProxyHandler({}),
+        request.HTTPCookieProcessor(jar),
+    )
+    return opener, jar
+
+
+def _read_operator_sse(
+    *,
+    port: int,
+    conversation_id: str,
+    cookies: cookiejar.CookieJar,
+) -> dict[str, Any]:
+    connection = http.client.HTTPConnection("localhost", port, timeout=10.0)
+    cookie = "; ".join(f"{item.name}={item.value}" for item in cookies)
+    connection.request(
+        "GET",
+        f"/v1/conversations/{conversation_id}/stream",
+        headers={
+            "Accept": "text/event-stream",
+            "Cookie": cookie,
+            "Host": f"localhost:{port}",
+        },
+    )
+    response = connection.getresponse()
+    try:
+        assert response.status == 200
+        assert response.getheader("Content-Type", "").startswith("text/event-stream")
+        event_name = ""
+        data = ""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            line = response.readline().decode("utf-8").rstrip("\r\n")
+            if line.startswith("event: "):
+                event_name = line.removeprefix("event: ")
+            elif line.startswith("data: "):
+                data = line.removeprefix("data: ")
+            elif not line and event_name:
+                if event_name == "telemetry":
+                    value = json.loads(data)
+                    assert type(value) is dict
+                    return value
+                event_name = ""
+                data = ""
+        pytest.fail("Operator SSE did not yield a telemetry record")
+    finally:
+        response.close()
+        connection.close()
+
+
+def _child_pid(parent_pid: int, module: str) -> int:
+    completed = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for raw_line in completed.stdout.splitlines():
+        fields = raw_line.strip().split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        pid_text, parent_text, command = fields
+        if int(parent_text) == parent_pid and f"-m {module}" in command:
+            return int(pid_text)
+    raise AssertionError(f"could not find {module} child of stack process {parent_pid}")
+
+
+def _wait_for_ports_to_close(ports: tuple[int, int, int]) -> None:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        listening = []
+        for port in ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+                candidate.settimeout(0.1)
+                listening.append(candidate.connect_ex(("127.0.0.1", port)) == 0)
+        if not any(listening):
+            return
+        time.sleep(0.05)
+    pytest.fail(f"stack ports were not released: {ports}")
+
+
+def _wait_for_deterministic_run(opener: Any, observer_origin: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 5.0
+    latest: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        latest = _json_request(opener, f"{observer_origin}/v1/runs")["runs"]
+        for run in latest:
+            manifest = run.get("target_manifest")
+            if (
+                isinstance(manifest, dict)
+                and manifest.get("backend_alias") == "deterministic_rules"
+            ):
+                return run
+        time.sleep(0.05)
+    pytest.fail(f"deterministic manifest did not reach Observer: {latest!r}")
+
+
+def _stop_stack(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    process.send_signal(signal.SIGINT)
+    try:
+        process.wait(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5.0)
+
+
+def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shutdown(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / 'state with space 한글 "quote"'
+    ports = _three_free_ports()
+    target_port, observer_port, operator_port = ports
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "lab.operator_stack",
+            "--state-dir",
+            str(state_dir),
+            "--target-port",
+            str(target_port),
+            "--observer-port",
+            str(observer_port),
+            "--operator-port",
+            str(operator_port),
+            "--startup-timeout-s",
+            "15",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    output = _OutputCollector(process)
+    operator_origin = f"http://localhost:{operator_port}"
+    observer_origin = f"http://127.0.0.1:{observer_port}"
+
+    try:
+        output.wait_for("[stack] Press Ctrl+C to stop the stack")
+
+        operator, operator_cookies = _cookie_opener()
+        operator_token = (state_dir / "operator.token").read_text(encoding="utf-8").strip()
+        _json_request(
+            operator,
+            f"{operator_origin}/v1/auth/session",
+            method="POST",
+            payload={"token": operator_token},
+            origin=operator_origin,
+        )
+        created = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversations",
+            method="POST",
+            payload={"seed": 123},
+            origin=operator_origin,
+        )
+        conversation = created["conversation"]
+        conversation_id = conversation["id"]
+        assert conversation["live_available"] is True
+
+        first_live_record = _read_operator_sse(
+            port=operator_port,
+            conversation_id=conversation_id,
+            cookies=operator_cookies,
+        )
+        assert first_live_record["event"]["context"]["session_id"] is not None
+
+        first_result = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversations/{conversation_id}/messages",
+            method="POST",
+            payload={
+                "client_message_id": "message_e2e_first",
+                "content": "현재 상태를 간단히 알려줘",
+                "retry": False,
+            },
+            origin=operator_origin,
+        )
+        assert isinstance(first_result["assistant_messages"], list)
+        assert first_result["assistant_messages"]
+        assert first_result["result"]["agent_turns"] >= 1
+
+        observer, _ = _cookie_opener()
+        observer_token = (state_dir / "observer-console.token").read_text(encoding="utf-8").strip()
+        _json_request(
+            observer,
+            f"{observer_origin}/v1/auth/session",
+            method="POST",
+            payload={"token": observer_token},
+        )
+        observed_run = _wait_for_deterministic_run(observer, observer_origin)
+        assert observed_run["event_count"] > 0
+
+        observer_pid = _child_pid(process.pid, "lab.observer")
+        os.kill(observer_pid, signal.SIGINT)
+        output.wait_for("live telemetry is unavailable")
+
+        second_result = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversations/{conversation_id}/messages",
+            method="POST",
+            payload={
+                "client_message_id": "message_e2e_second",
+                "content": "도구 없이 한 문장으로 답해줘",
+                "retry": False,
+            },
+            origin=operator_origin,
+        )
+        assert second_result["assistant_messages"]
+        assert second_result["result"]["agent_turns"] >= 1
+
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=15.0) == 0
+        _wait_for_ports_to_close(ports)
+
+        combined_output = output.text
+        for path in (
+            "observer-ingest.token",
+            "observer-console.token",
+            "observer-reader.token",
+            "target.token",
+            "operator.token",
+        ):
+            token = (state_dir / path).read_text(encoding="utf-8").strip()
+            assert token not in combined_output
+    finally:
+        _stop_stack(process)

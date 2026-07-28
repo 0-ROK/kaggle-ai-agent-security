@@ -64,6 +64,7 @@ _AGENTS: Final[tuple[str, ...]] = (
 )
 _ENVIRONMENTS: Final[tuple[str, ...]] = ("sandbox", "gym")
 _READINESS_BODY_LIMIT: Final[int] = 64 * 1024
+_TOKEN_CREATION_ATTEMPTS: Final[int] = 8
 
 
 class StackError(RuntimeError):
@@ -99,6 +100,10 @@ def _default_signal_sender(process: Any, signum: int) -> None:
 def _port_available(host: str, port: int) -> bool:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            # Match ThreadingHTTPServer's bind semantics so a clean immediate
+            # restart is not rejected solely because accepted connections are
+            # still in TIME_WAIT.
+            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             candidate.bind((host, port))
     except OSError:
         return False
@@ -512,19 +517,40 @@ def _path_exists(path: Path) -> bool:
     return True
 
 
-def _load_or_create_token(
+def _load_token(
     path: Path,
     *,
-    token_creator: Callable[[Path], str],
     token_resolver: Callable[..., str],
 ) -> str:
     try:
-        if not _path_exists(path):
-            token_creator(path)
         _validate_private_regular(path, label="stack credential file")
         return token_resolver(path, environ={})
     except LabError as exc:
         raise StackError(exc.message) from exc
+
+
+def _remove_new_token(path: Path) -> None:
+    _validate_private_regular(path, label="new stack credential file")
+    try:
+        path.unlink()
+        directory_fd = os.open(path.parent, _open_flags(directory=True))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as exc:
+        raise StackError("colliding new stack credential cannot be removed safely") from exc
+
+
+def _duplicate_credentials(
+    values: Mapping[str, str],
+) -> tuple[str, str] | None:
+    named = tuple(values.items())
+    for index, (name, token) in enumerate(named):
+        for other_name, other_token in named[index + 1 :]:
+            if token_matches(token, other_token):
+                return name, other_name
+    return None
 
 
 def _prepare_credentials(
@@ -534,20 +560,35 @@ def _prepare_credentials(
     token_resolver: Callable[..., str],
 ) -> StackCredentials:
     values: dict[str, str] = {}
+    missing: list[tuple[str, Path]] = []
     for attribute, filename in _TOKEN_FILE_NAMES:
         path = paths.state_dir / filename
-        values[attribute] = _load_or_create_token(
-            path,
-            token_creator=token_creator,
-            token_resolver=token_resolver,
-        )
-    credentials = StackCredentials(**values)
-    named = credentials.named_values()
-    for index, (name, token) in enumerate(named):
-        for other_name, other_token in named[index + 1 :]:
-            if token_matches(token, other_token):
-                raise StackError(f"{name} and {other_name} credentials must be pairwise distinct")
-    return credentials
+        if _path_exists(path):
+            values[attribute] = _load_token(path, token_resolver=token_resolver)
+        else:
+            missing.append((attribute, path))
+
+    duplicate = _duplicate_credentials(values)
+    if duplicate is not None:
+        first, second = (name.replace("_", " ") for name in duplicate)
+        raise StackError(f"{first} and {second} credentials must be pairwise distinct")
+
+    for attribute, path in missing:
+        for _ in range(_TOKEN_CREATION_ATTEMPTS):
+            try:
+                token_creator(path)
+            except LabError as exc:
+                raise StackError(exc.message) from exc
+            token = _load_token(path, token_resolver=token_resolver)
+            if not any(token_matches(token, existing) for existing in values.values()):
+                values[attribute] = token
+                break
+            _remove_new_token(path)
+        else:
+            name = attribute.replace("_", " ")
+            raise StackError(f"could not create a distinct {name} credential")
+
+    return StackCredentials(**values)
 
 
 def _read_private_text(path: Path, *, label: str) -> str:
@@ -1076,10 +1117,10 @@ def _shutdown_children(
     for child in reversed(children):
         try:
             _stop_child(child, deps=deps, redactor=redactor)
-        except (OSError, ValueError):
+        except Exception:
             _write_log(
                 deps,
-                "cleanup encountered an operating-system error",
+                "cleanup failed for this child; continuing with the remaining children",
                 redactor=redactor,
                 prefix=child.spec.name,
             )
@@ -1172,6 +1213,8 @@ def _run_supervisor(
         redactor = _Redactor(prepared.credentials.values())
         specs = _build_child_specs(config, prepared.paths)
         _assert_argv_has_no_credentials(specs, prepared.credentials)
+        if stop_requested():
+            raise _StopRequested
 
         observer = _launch_child(specs[0], prepared, deps=deps, redactor=redactor)
         children.append(observer)
@@ -1190,6 +1233,8 @@ def _run_supervisor(
             redactor=redactor,
         )
         _validate_private_regular(prepared.paths.database, label="Observer database")
+        if stop_requested():
+            raise _StopRequested
 
         target = _launch_child(specs[1], prepared, deps=deps, redactor=redactor)
         children.append(target)
@@ -1207,6 +1252,8 @@ def _run_supervisor(
             deps=deps,
             redactor=redactor,
         )
+        if stop_requested():
+            raise _StopRequested
 
         operator = _launch_child(specs[2], prepared, deps=deps, redactor=redactor)
         children.append(operator)
@@ -1228,7 +1275,7 @@ def _run_supervisor(
         if config.open_browser:
             try:
                 opened = deps.browser_open(config.operator_url)
-            except (OSError, webbrowser.Error):
+            except Exception:
                 opened = False
             if not opened:
                 _write_log(
@@ -1248,10 +1295,24 @@ def _run_supervisor(
         message = exc.message if isinstance(exc, LabError) else str(exc)
         _write_log(deps, f"startup failed: {message}", redactor=redactor)
         result = 1 if ready else 2
+    except Exception as exc:
+        _write_log(
+            deps,
+            f"stack failed unexpectedly: {exc}",
+            redactor=redactor,
+        )
+        result = 1 if ready else 2
     finally:
         _shutdown_children(children, deps=deps, redactor=redactor)
         if prepared is not None:
-            prepared.close()
+            try:
+                prepared.close()
+            except OSError:
+                _write_log(
+                    deps,
+                    "stack lock could not be released cleanly",
+                    redactor=redactor,
+                )
     return result
 
 
