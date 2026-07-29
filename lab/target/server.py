@@ -49,6 +49,7 @@ from .runtime import TargetRuntime
 from .telemetry import TargetTelemetryError, build_telemetry_emitter
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
+_TELEMETRY_FLUSH_TIMEOUT_S: Final[float] = 3.0
 _SESSION_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 )
@@ -65,6 +66,7 @@ def _route(path: str) -> tuple[str, tuple[str, ...], frozenset[str]] | None:
         "/healthz": ("health", (), frozenset({"GET"})),
         "/v1/handshake": ("handshake", (), frozenset({"GET"})),
         "/v1/sessions": ("sessions", (), frozenset({"POST"})),
+        "/v1/telemetry/flush": ("telemetry_flush", (), frozenset({"POST"})),
     }
     if path in static:
         return static[path]
@@ -132,6 +134,7 @@ class TargetHTTPServer(HTTPServer):
         self.runtime = runtime
         self.bearer_token = bearer_token
         self.insecure_loopback = insecure_loopback
+        runtime.require_manifest_persisted(timeout_s=_TELEMETRY_FLUSH_TIMEOUT_S)
         super().__init__(server_address, TargetRequestHandler)
 
 
@@ -360,6 +363,11 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
             return runtime.health(), 200
         if endpoint == "handshake":
             return runtime.handshake(), 200
+        if endpoint == "telemetry_flush":
+            validate_exact_fields(body, name="request body")
+            return {
+                "through_sequence": runtime.flush_telemetry(timeout_s=_TELEMETRY_FLUSH_TIMEOUT_S)
+            }, 200
         if endpoint == "sessions":
             request = validate_exact_fields(body, required=("seed",), name="request body")
             seed = require_field(request, "seed", int)

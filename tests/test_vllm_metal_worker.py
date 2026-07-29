@@ -371,6 +371,28 @@ def test_runtime_manifest_rejects_stale_or_malformed_provenance(
         vllm_metal_worker.load_runtime_manifest(runtime_root)
 
 
+def test_runtime_manifest_rejects_data_beyond_the_bounded_document(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    manifest_path = vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        installed_distributions_sha256=INSTALLED_DIGEST,
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+    )
+    payload = manifest_path.read_bytes()
+    manifest_path.write_bytes(payload + b" " * (16_384 - len(payload)) + b"x")
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="size limit"):
+        vllm_metal_worker.load_runtime_manifest(runtime_root)
+
+
 def test_dependency_freeze_digest_is_order_and_local_path_independent(tmp_path: Path) -> None:
     worker_python = tmp_path / "worker-python"
     outputs = iter(

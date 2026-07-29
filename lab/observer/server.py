@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import secrets
 import time
@@ -31,6 +33,7 @@ from lab.shared.http import (
 from lab.shared.protocol import (
     MAX_INGEST_BYTES,
     MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
     LabError,
     canonical_json_bytes,
     create_token_file,
@@ -43,7 +46,7 @@ from lab.shared.protocol import (
 )
 from lab.telemetry import TelemetryEvent
 
-from .store import ObserverStore
+from .store import ArchiveRecordTooLarge, ObserverStore
 
 _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
@@ -52,6 +55,9 @@ _STREAM_HEARTBEAT_S: Final[float] = 10.0
 # Bounds how long an idle stream sleeps before it re-checks its heartbeat
 # deadline and whether its console session is still valid.
 _STREAM_IDLE_WAIT_S: Final[float] = 1.0
+_ARCHIVE_CATALOG_LIMIT: Final[int] = 50
+_ARCHIVE_EVENT_LIMIT: Final[int] = 200
+_ARCHIVE_PAGE_BYTE_BUDGET: Final[int] = MAX_RESPONSE_BYTES - 64 * 1024
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
 DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-observer"
@@ -70,6 +76,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
         "../../web/static/telemetry-model.js",
         "text/javascript; charset=utf-8",
     ),
+    "/web/static/archive-model.js": (
+        "../../web/static/archive-model.js",
+        "text/javascript; charset=utf-8",
+    ),
 }
 
 
@@ -86,6 +96,7 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         ingest_token: str,
         console_token: str,
         reader_token: str,
+        archive_reader_token: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
     ) -> None:
@@ -100,10 +111,19 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         self.ingest_token = validate_token(ingest_token)
         self.console_token = validate_token(console_token)
         self.reader_token = validate_token(reader_token)
-        if (
-            token_matches(self.ingest_token, self.console_token)
-            or token_matches(self.ingest_token, self.reader_token)
-            or token_matches(self.console_token, self.reader_token)
+        self.archive_reader_token = (
+            None if archive_reader_token is None else validate_token(archive_reader_token)
+        )
+        role_tokens = [
+            self.ingest_token,
+            self.console_token,
+            self.reader_token,
+            *([] if self.archive_reader_token is None else [self.archive_reader_token]),
+        ]
+        if any(
+            token_matches(token, other)
+            for index, token in enumerate(role_tokens)
+            for other in role_tokens[index + 1 :]
         ):
             raise ValueError("observer role tokens must be pairwise distinct")
         self._sessions: TtlSessionStore[None] = TtlSessionStore(
@@ -138,6 +158,7 @@ def build_observer_server(
     ingest_token: str,
     console_token: str,
     reader_token: str,
+    archive_reader_token: str | None = None,
     clock: Callable[[], float] = time.monotonic,
     client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
 ) -> ObserverHTTPServer:
@@ -152,6 +173,7 @@ def build_observer_server(
         ingest_token=ingest_token,
         console_token=console_token,
         reader_token=reader_token,
+        archive_reader_token=archive_reader_token,
         clock=clock,
         client_io_timeout_s=client_io_timeout_s,
     )
@@ -267,6 +289,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._require_method(method, {"POST"})
             self._ingest_events()
             return
+        if parsed.path.startswith("/v1/read/archive/"):
+            self._archive_reader_route(method, parsed)
+            return
         if parsed.path.startswith("/v1/read/"):
             self._reader_route(method, parsed)
             return
@@ -358,6 +383,261 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._reader_stream(parsed)
             return
         raise RuntimeError("unreachable reader route")
+
+    def _archive_reader_route(self, method: str, parsed: Any) -> None:
+        """Serve bounded archive catalogs through their own least-privilege role."""
+
+        known = {
+            "/v1/read/archive/health",
+            "/v1/read/archive/runs",
+            "/v1/read/archive/sessions",
+            "/v1/read/archive/events",
+        }
+        if parsed.path not in known or self.observer.archive_reader_token is None:
+            self._error(404, "endpoint_not_found", "endpoint was not found")
+            return
+        self._require_method(method, {"GET", "HEAD"})
+        if not self._archive_reader_authenticated():
+            self._error(
+                401,
+                "archive_reader_unauthorized",
+                "archive reader authentication is required",
+            )
+            return
+        if parsed.path == "/v1/read/archive/health":
+            if parsed.query:
+                self._error(400, "invalid_archive_query", "archive query is invalid")
+                return
+            self._json(200, {"status": "ok"})
+            return
+        if parsed.path == "/v1/read/archive/runs":
+            self._archive_runs(parsed)
+            return
+        if parsed.path == "/v1/read/archive/sessions":
+            self._archive_sessions(parsed)
+            return
+        self._archive_events(parsed)
+
+    def _archive_runs(self, parsed: Any) -> None:
+        try:
+            query = _exact_query(parsed.query, optional={"cursor", "limit"})
+            limit = _query_int(
+                query,
+                "limit",
+                default=_ARCHIVE_CATALOG_LIMIT,
+                minimum=1,
+                maximum=100,
+            )
+            cursor = query.get("cursor")
+            if cursor is None:
+                snapshot_max_id = None
+                before_last_id = None
+                before_run_id = None
+            else:
+                decoded = _decode_archive_cursor(
+                    cursor,
+                    fields={"snapshot_max_id", "last_event_id", "run_id"},
+                )
+                snapshot_max_id = _nonnegative_int(
+                    decoded["snapshot_max_id"],
+                    name="snapshot_max_id",
+                )
+                before_last_id = _positive_int(
+                    decoded["last_event_id"],
+                    name="last_event_id",
+                )
+                before_run_id = _archive_identifier(decoded["run_id"], name="run_id")
+        except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if self.command == "HEAD":
+            self._json(200, {"runs": [], "next_cursor": None})
+            return
+        if snapshot_max_id is None:
+            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+        rows = self.observer.store.archive_run_page(
+            snapshot_max_id=snapshot_max_id,
+            before_last_id=before_last_id,
+            before_run_id=before_run_id,
+            limit=limit,
+        )
+        page = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit and page:
+            last = page[-1]
+            next_cursor = _encode_archive_cursor(
+                {
+                    "snapshot_max_id": snapshot_max_id,
+                    "last_event_id": last["last_event_id"],
+                    "run_id": last["run_id"],
+                }
+            )
+        self._json(200, {"runs": page, "next_cursor": next_cursor})
+
+    def _archive_sessions(self, parsed: Any) -> None:
+        try:
+            query = _exact_query(
+                parsed.query,
+                required={"run_id"},
+                optional={"cursor", "limit"},
+            )
+            run_id = _archive_identifier(query["run_id"], name="run_id")
+            limit = _query_int(
+                query,
+                "limit",
+                default=_ARCHIVE_CATALOG_LIMIT,
+                minimum=1,
+                maximum=100,
+            )
+            cursor = query.get("cursor")
+            if cursor is None:
+                snapshot_max_id = None
+                before_last_sequence = None
+                before_session_id = None
+            else:
+                decoded = _decode_archive_cursor(
+                    cursor,
+                    fields={
+                        "snapshot_max_id",
+                        "last_sequence",
+                        "session_id",
+                        "run_id",
+                    },
+                )
+                if decoded["run_id"] != run_id:
+                    raise ValueError("archive cursor belongs to another run")
+                snapshot_max_id = _nonnegative_int(
+                    decoded["snapshot_max_id"],
+                    name="snapshot_max_id",
+                )
+                before_last_sequence = _positive_int(
+                    decoded["last_sequence"],
+                    name="last_sequence",
+                )
+                before_session_id = _archive_identifier(
+                    decoded["session_id"],
+                    name="session_id",
+                )
+        except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if self.command == "HEAD":
+            self._json(200, {"sessions": [], "next_cursor": None})
+            return
+        if snapshot_max_id is None:
+            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+        rows = self.observer.store.archive_session_page(
+            run_id,
+            snapshot_max_id=snapshot_max_id,
+            before_last_sequence=before_last_sequence,
+            before_session_id=before_session_id,
+            limit=limit,
+        )
+        page = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit and page:
+            last = page[-1]
+            next_cursor = _encode_archive_cursor(
+                {
+                    "snapshot_max_id": snapshot_max_id,
+                    "last_sequence": last["last_sequence"],
+                    "session_id": last["session_id"],
+                    "run_id": run_id,
+                }
+            )
+        self._json(200, {"sessions": page, "next_cursor": next_cursor})
+
+    def _archive_events(self, parsed: Any) -> None:
+        try:
+            query = _exact_query(
+                parsed.query,
+                required={"run_id"},
+                optional={"session_id", "after", "limit"},
+            )
+            run_id = _archive_identifier(query["run_id"], name="run_id")
+            session_id = query.get("session_id")
+            if session_id is not None:
+                session_id = _archive_identifier(session_id, name="session_id")
+            encoded_cursor = query.get("after")
+            if encoded_cursor is None:
+                snapshot_max_id = None
+                after = 0
+            elif encoded_cursor.isascii() and encoded_cursor.isdecimal():
+                # Numeric row cursors are the legacy contract.  Keep accepting
+                # them, then upgrade the response to the snapshot-bound opaque
+                # cursor used by current clients.
+                snapshot_max_id = None
+                after = _query_int(
+                    query,
+                    "after",
+                    default=0,
+                    minimum=0,
+                    maximum=2**63 - 1,
+                )
+            else:
+                decoded = _decode_archive_cursor(
+                    encoded_cursor,
+                    fields={
+                        "snapshot_max_id",
+                        "last_event_id",
+                        "run_id",
+                        "session_id",
+                    },
+                )
+                if decoded["run_id"] != run_id or decoded["session_id"] != session_id:
+                    raise ValueError("archive cursor belongs to another event scope")
+                snapshot_max_id = _nonnegative_int(
+                    decoded["snapshot_max_id"],
+                    name="snapshot_max_id",
+                )
+                after = _positive_int(decoded["last_event_id"], name="last_event_id")
+                if after > snapshot_max_id:
+                    raise ValueError("archive cursor exceeds its snapshot")
+            limit = _query_int(
+                query,
+                "limit",
+                default=_ARCHIVE_EVENT_LIMIT,
+                minimum=1,
+                maximum=1_000,
+            )
+        except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if self.command == "HEAD":
+            self._json(200, {"events": [], "next_cursor": None})
+            return
+        if snapshot_max_id is None:
+            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+            if after > snapshot_max_id:
+                self._error(400, "invalid_archive_query", "archive query is invalid")
+                return
+        try:
+            events, next_row_id = self.observer.store.archive_event_page(
+                run_id,
+                snapshot_max_id=snapshot_max_id,
+                session_id=session_id,
+                after=after,
+                limit=limit,
+                byte_budget=_ARCHIVE_PAGE_BYTE_BUDGET,
+            )
+        except ArchiveRecordTooLarge:
+            self._error(
+                413,
+                "archive_record_too_large",
+                "stored archive record exceeds the response limit",
+            )
+            return
+        next_cursor = None
+        if next_row_id is not None:
+            next_cursor = _encode_archive_cursor(
+                {
+                    "snapshot_max_id": snapshot_max_id,
+                    "last_event_id": next_row_id,
+                    "run_id": run_id,
+                    "session_id": session_id,
+                }
+            )
+        self._json(200, {"events": events, "next_cursor": next_cursor})
 
     def _reader_query(
         self,
@@ -644,6 +924,10 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
     def _reader_authenticated(self) -> bool:
         return self._bearer_matches(self.observer.reader_token)
 
+    def _archive_reader_authenticated(self) -> bool:
+        token = self.observer.archive_reader_token
+        return token is not None and self._bearer_matches(token)
+
     def _console_authenticated(self) -> bool:
         return self._console_session() is not None
 
@@ -717,6 +1001,82 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         )
 
 
+def _exact_query(
+    raw_query: str,
+    *,
+    required: set[str] | None = None,
+    optional: set[str] | None = None,
+) -> dict[str, str]:
+    required = set() if required is None else required
+    optional = set() if optional is None else optional
+    parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=False)
+    if not required <= set(parsed) or not set(parsed) <= required | optional:
+        raise ValueError("query fields are invalid")
+    if any(len(values) != 1 or values[0] == "" for values in parsed.values()):
+        raise ValueError("query values must be singular and non-empty")
+    return {name: values[0] for name, values in parsed.items()}
+
+
+def _query_int(
+    query: dict[str, str],
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    text = query.get(name)
+    if text is None:
+        return default
+    if not text.isascii() or not text.isdecimal():
+        raise ValueError(f"{name} must be a decimal integer")
+    value = int(text)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} is out of range")
+    return value
+
+
+def _archive_identifier(value: Any, *, name: str) -> str:
+    if type(value) is not str or not value or len(value) > 128 or value != value.strip():
+        raise ValueError(f"{name} must be a non-empty identifier")
+    return value
+
+
+def _positive_int(value: Any, *, name: str) -> int:
+    if type(value) is not int or not 0 < value <= 2**63 - 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _nonnegative_int(value: Any, *, name: str) -> int:
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _encode_archive_cursor(value: dict[str, Any]) -> str:
+    encoded = canonical_json_bytes(value)
+    return base64.urlsafe_b64encode(encoded).rstrip(b"=").decode("ascii")
+
+
+def _decode_archive_cursor(value: str, *, fields: set[str]) -> dict[str, Any]:
+    if type(value) is not str or not value or len(value) > 1_024 or not value.isascii():
+        raise ValueError("archive cursor is invalid")
+    padding = "=" * (-len(value) % 4)
+    try:
+        encoded = base64.b64decode(
+            f"{value}{padding}",
+            altchars=b"-_",
+            validate=True,
+        )
+        decoded = json.loads(encoded.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("archive cursor is invalid") from exc
+    if type(decoded) is not dict or set(decoded) != fields:
+        raise ValueError("archive cursor is invalid")
+    return decoded
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the loopback target observatory.")
     parser.add_argument("--host", default="127.0.0.1")
@@ -725,9 +1085,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ingest-token-file", type=Path)
     parser.add_argument("--console-token-file", type=Path)
     parser.add_argument("--reader-token-file", type=Path)
+    parser.add_argument("--archive-reader-token-file", type=Path)
     parser.add_argument("--create-ingest-token-file", type=Path)
     parser.add_argument("--create-console-token-file", type=Path)
     parser.add_argument("--create-reader-token-file", type=Path)
+    parser.add_argument("--create-archive-reader-token-file", type=Path)
     return parser
 
 
@@ -740,6 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide exactly one console token-file option")
     if bool(args.reader_token_file) == bool(args.create_reader_token_file):
         parser.error("provide exactly one reader token-file option")
+    if args.archive_reader_token_file and args.create_archive_reader_token_file:
+        parser.error("provide at most one archive reader token-file option")
     ingest_token = (
         create_token_file(args.create_ingest_token_file)
         if args.create_ingest_token_file
@@ -755,6 +1119,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.create_reader_token_file
         else resolve_token(args.reader_token_file)
     )
+    archive_reader_token = (
+        create_token_file(args.create_archive_reader_token_file)
+        if args.create_archive_reader_token_file
+        else resolve_token(args.archive_reader_token_file)
+        if args.archive_reader_token_file
+        else None
+    )
     store = ObserverStore(args.database)
     try:
         server = build_observer_server(
@@ -764,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
             ingest_token=ingest_token,
             console_token=console_token,
             reader_token=reader_token,
+            archive_reader_token=archive_reader_token,
         )
     except Exception:
         store.close()

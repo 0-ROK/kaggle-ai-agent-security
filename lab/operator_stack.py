@@ -29,6 +29,13 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Final, TextIO
 
+from lab.operator_stack_profiles import (
+    ModelProfile,
+    ModelProfileRegistry,
+    ProfileConfigurationError,
+    load_model_profile_registry,
+    static_model_profile_registry,
+)
 from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
@@ -51,6 +58,7 @@ from lab.shared.securefs import (
     read_private_bytes,
     write_all,
 )
+from lab.shared.subprocess_env import sanitized_subprocess_environment
 
 DEFAULT_STACK_STATE_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-operator-stack"
@@ -67,6 +75,7 @@ _TOKEN_FILE_NAMES: Final[tuple[tuple[str, str], ...]] = (
     ("observer_ingest", "observer-ingest.token"),
     ("observer_console", "observer-console.token"),
     ("observer_reader", "observer-reader.token"),
+    ("observer_archive_reader", "observer-archive-reader.token"),
     ("target", "target.token"),
     ("operator", "operator.token"),
 )
@@ -84,6 +93,10 @@ class StackError(RuntimeError):
     """A safe stack configuration, startup, or supervision failure."""
 
 
+class _ChildCleanupError(StackError):
+    """A spawned child could not be proven stopped after launch setup failed."""
+
+
 class _ReadinessPending(Exception):
     """A transient readiness failure, such as connection refusal."""
 
@@ -93,7 +106,25 @@ class _StopRequested(Exception):
 
 
 def _default_signal_sender(process: Any, signum: int) -> None:
+    process_id = getattr(process, "pid", None)
+    if type(process_id) is int and process_id > 0:
+        os.killpg(process_id, signum)
+        return
+    # Injectable test doubles do not necessarily expose a PID.
     process.send_signal(signum)
+
+
+def _default_process_group_alive(process: Any) -> bool:
+    process_id = getattr(process, "pid", None)
+    if type(process_id) is not int or process_id <= 0:
+        return process.poll() is None
+    try:
+        os.killpg(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _port_available(host: str, port: int) -> bool:
@@ -180,6 +211,7 @@ class StackConfig:
     open_browser: bool
     python_executable: str = sys.executable
     target_timeout_s: float = DEFAULT_TARGET_TIMEOUT_S
+    model_profiles: Path | None = None
 
     @property
     def target_url(self) -> str:
@@ -208,6 +240,7 @@ class StackPaths:
     observer_ingest_token: Path
     observer_console_token: Path
     observer_reader_token: Path
+    observer_archive_reader_token: Path
     target_token: Path
     telemetry_config: Path
     operator_token: Path
@@ -221,6 +254,7 @@ class StackPaths:
             observer_ingest_token=state_dir / "observer-ingest.token",
             observer_console_token=state_dir / "observer-console.token",
             observer_reader_token=state_dir / "observer-reader.token",
+            observer_archive_reader_token=state_dir / "observer-archive-reader.token",
             target_token=state_dir / "target.token",
             telemetry_config=state_dir / "target-observer.toml",
             operator_token=state_dir / "operator.token",
@@ -234,6 +268,7 @@ class StackCredentials:
     observer_ingest: str = field(repr=False)
     observer_console: str = field(repr=False)
     observer_reader: str = field(repr=False)
+    observer_archive_reader: str = field(repr=False)
     target: str = field(repr=False)
     operator: str = field(repr=False)
 
@@ -242,6 +277,7 @@ class StackCredentials:
             ("observer ingest", self.observer_ingest),
             ("observer console", self.observer_console),
             ("observer reader", self.observer_reader),
+            ("observer archive reader", self.observer_archive_reader),
             ("target", self.target),
             ("operator", self.operator),
         )
@@ -274,6 +310,14 @@ class ChildSpec:
 
     name: str
     argv: tuple[str, ...]
+    environment: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    pass_fds: tuple[int, ...] = field(default=(), repr=False)
+    sensitive_values: tuple[str, ...] = field(default=(), repr=False)
+    output_filter: Callable[[str], str] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
 
 @dataclass(slots=True)
@@ -283,6 +327,7 @@ class RunningChild:
     spec: ChildSpec
     process: Any
     output_thread: threading.Thread | None = None
+    process_group_retired: bool = False
 
 
 @dataclass(slots=True)
@@ -295,6 +340,7 @@ class RuntimeDeps:
     sleep: Callable[[float], None] = time.sleep
     browser_open: Callable[[str], bool] = lambda url: webbrowser.open(url, new=2)
     signal_sender: Callable[[Any, int], None] = _default_signal_sender
+    process_group_alive: Callable[[Any], bool] = _default_process_group_alive
     port_checker: Callable[[str, int], bool] = _port_available
     operator_ipv6_guard_factory: Callable[[int], Any] = _reserve_operator_ipv6_guard
     token_creator: Callable[[Path], str] = create_token_file
@@ -339,6 +385,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider-config",
         type=Path,
         help="vLLM provider TOML for an externally managed, already healthy worker",
+    )
+    parser.add_argument(
+        "--model-profiles",
+        type=Path,
+        help=(
+            "owner-private managed model profile TOML; enables safe browser model switching "
+            "and is mutually exclusive with fixed vLLM options"
+        ),
     )
     parser.add_argument(
         "--allow-experimental",
@@ -393,14 +447,24 @@ def _absolute_path(path: Path) -> Path:
 
 
 def _config_from_args(args: argparse.Namespace) -> StackConfig:
+    if args.model_profiles is not None and (
+        args.agent != "deterministic"
+        or args.environment != "sandbox"
+        or args.provider_config is not None
+        or args.allow_experimental
+    ):
+        raise StackError(
+            "--model-profiles cannot be combined with fixed agent, environment, "
+            "provider, or experimental options"
+        )
     is_vllm = args.agent.endswith("_vllm")
-    if is_vllm and args.provider_config is None:
+    if args.model_profiles is None and is_vllm and args.provider_config is None:
         raise StackError("vLLM target aliases require --provider-config")
-    if is_vllm and not args.allow_experimental:
+    if args.model_profiles is None and is_vllm and not args.allow_experimental:
         raise StackError("vLLM target aliases require --allow-experimental")
-    if not is_vllm and args.provider_config is not None:
+    if args.model_profiles is None and not is_vllm and args.provider_config is not None:
         raise StackError("--provider-config is valid only for vLLM target aliases")
-    if not is_vllm and args.allow_experimental:
+    if args.model_profiles is None and not is_vllm and args.allow_experimental:
         raise StackError("--allow-experimental is valid only for vLLM target aliases")
     ports = (args.target_port, args.observer_port, args.operator_port)
     if len(set(ports)) != len(ports):
@@ -419,7 +483,33 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
         startup_timeout_s=float(args.startup_timeout_s),
         open_browser=args.open_browser,
         target_timeout_s=float(args.target_timeout_s),
+        model_profiles=(
+            None if args.model_profiles is None else _absolute_path(args.model_profiles)
+        ),
     )
+
+
+def _load_profile_registry(config: StackConfig) -> ModelProfileRegistry:
+    """Resolve fixed compatibility mode or one fully preflighted managed registry."""
+
+    try:
+        if config.model_profiles is None:
+            return static_model_profile_registry(
+                agent=config.agent,
+                environment=config.environment,
+                provider_config=config.provider_config,
+                allow_experimental=config.allow_experimental,
+            )
+        return load_model_profile_registry(
+            config.model_profiles,
+            service_ports=(
+                config.target_port,
+                config.observer_port,
+                config.operator_port,
+            ),
+        )
+    except ProfileConfigurationError as exc:
+        raise StackError(str(exc)) from exc
 
 
 def _validate_private_directory(path: Path) -> None:
@@ -702,11 +792,9 @@ def _prepare_state(config: StackConfig, *, deps: RuntimeDeps | None = None) -> P
     return PreparedStack(paths=paths, credentials=credentials, lock_fd=lock_fd)
 
 
-def _build_child_specs(config: StackConfig, paths: StackPaths) -> tuple[ChildSpec, ...]:
-    """Build path-only child argv in mandatory startup order."""
-
+def _observer_spec(config: StackConfig, paths: StackPaths) -> ChildSpec:
     python = config.python_executable
-    observer = ChildSpec(
+    return ChildSpec(
         name="observer",
         argv=(
             python,
@@ -724,8 +812,18 @@ def _build_child_specs(config: StackConfig, paths: StackPaths) -> tuple[ChildSpe
             str(paths.observer_console_token),
             "--reader-token-file",
             str(paths.observer_reader_token),
+            "--archive-reader-token-file",
+            str(paths.observer_archive_reader_token),
         ),
     )
+
+
+def _target_spec(
+    config: StackConfig,
+    paths: StackPaths,
+    profile: ModelProfile,
+) -> ChildSpec:
+    python = config.python_executable
     target_argv = [
         python,
         "-m",
@@ -735,44 +833,103 @@ def _build_child_specs(config: StackConfig, paths: StackPaths) -> tuple[ChildSpe
         "--port",
         str(config.target_port),
         "--agent",
-        config.agent,
+        profile.agent,
         "--env",
-        config.environment,
+        profile.environment,
         "--telemetry-config",
         str(paths.telemetry_config),
         "--token-file",
         str(paths.target_token),
     ]
-    if config.provider_config is not None:
-        target_argv.extend(("--provider-config", str(config.provider_config)))
-    if config.allow_experimental:
+    if profile.provider_config is not None:
+        target_argv.extend(("--provider-config", str(profile.provider_config)))
+    if profile.agent.endswith("_vllm"):
         target_argv.append("--allow-experimental")
-    target = ChildSpec(name="target", argv=tuple(target_argv))
-    operator = ChildSpec(
-        name="operator",
-        argv=(
-            python,
-            "-m",
-            "lab.operator",
-            "--host",
-            "localhost",
-            "--port",
-            str(config.operator_port),
-            "--target-url",
-            config.target_url,
-            "--target-token-file",
-            str(paths.target_token),
-            "--observer-url",
-            config.observer_url,
-            "--reader-token-file",
-            str(paths.observer_reader_token),
-            "--operator-token-file",
-            str(paths.operator_token),
-            "--target-timeout-s",
-            str(config.target_timeout_s),
-        ),
+    return ChildSpec(name="target", argv=tuple(target_argv))
+
+
+def _worker_spec(profile: ModelProfile) -> ChildSpec | None:
+    if not profile.managed_worker:
+        return None
+    from tools.vllm_metal_worker import redact_worker_log_line
+
+    command = profile.worker_command
+    if command is None:
+        raise StackError("managed worker profile is missing private launch material")
+    sensitive = tuple(
+        value
+        for name, value in command.environment.items()
+        if ("TOKEN" in name or "KEY" in name or "SECRET" in name) and value
     )
-    return observer, target, operator
+    return ChildSpec(
+        name=f"worker-{profile.id}",
+        argv=tuple(command.argv),
+        environment=tuple(command.environment.items()),
+        sensitive_values=sensitive,
+        output_filter=lambda value: redact_worker_log_line(value, command),
+    )
+
+
+def _operator_spec(
+    config: StackConfig,
+    paths: StackPaths,
+    *,
+    control_fd: int | None = None,
+) -> ChildSpec:
+    operator_argv = [
+        config.python_executable,
+        "-m",
+        "lab.operator",
+        "--host",
+        "localhost",
+        "--port",
+        str(config.operator_port),
+        "--target-url",
+        config.target_url,
+        "--target-token-file",
+        str(paths.target_token),
+        "--observer-url",
+        config.observer_url,
+        "--reader-token-file",
+        str(paths.observer_reader_token),
+        "--archive-reader-token-file",
+        str(paths.observer_archive_reader_token),
+        "--operator-token-file",
+        str(paths.operator_token),
+        "--target-timeout-s",
+        str(config.target_timeout_s),
+    ]
+    pass_fds: tuple[int, ...] = ()
+    if control_fd is not None:
+        if type(control_fd) is not int or control_fd < 0:
+            raise ValueError("control_fd must be a non-negative descriptor")
+        operator_argv.extend(("--model-control-fd", str(control_fd)))
+        pass_fds = (control_fd,)
+    return ChildSpec(
+        name="operator",
+        argv=tuple(operator_argv),
+        pass_fds=pass_fds,
+    )
+
+
+def _build_child_specs(
+    config: StackConfig,
+    paths: StackPaths,
+    *,
+    profile: ModelProfile | None = None,
+    operator_control_fd: int | None = None,
+) -> tuple[ChildSpec, ...]:
+    """Build child argv in mandatory startup order for one selected profile."""
+
+    if profile is None:
+        if config.model_profiles is not None:
+            raise StackError("managed child specs require an explicit validated profile")
+        profile = _load_profile_registry(config).default
+    return (
+        _observer_spec(config, paths),
+        _target_spec(config, paths, profile),
+        _operator_spec(config, paths, control_fd=operator_control_fd),
+    )
 
 
 def _write_log(
@@ -808,10 +965,21 @@ def _pump_output(
     *,
     deps: RuntimeDeps,
     redactor: _Redactor,
+    output_filter: Callable[[str], str] | None = None,
 ) -> None:
     try:
         for raw_line in stream:
-            line = redactor(raw_line.rstrip("\r\n"))
+            line = raw_line.rstrip("\r\n")
+            if output_filter is not None:
+                try:
+                    line = output_filter(line)
+                    if type(line) is not str:
+                        raise TypeError("child output filter must return a string")
+                except Exception:
+                    # A private-path filter must fail closed: never fall back
+                    # to printing the original child output.
+                    line = "<child-output-redaction-failed>"
+            line = redactor(line)
             with deps._output_lock:
                 print(f"[{name}] {line}", file=deps.output, flush=True)
     except (OSError, ValueError):
@@ -823,9 +991,10 @@ def _child_environment(
     credentials: StackCredentials,
 ) -> dict[str, str]:
     secret_values = credentials.values()
+    sanitized = sanitized_subprocess_environment(environ)
     child_environment = {
         key: value
-        for key, value in environ.items()
+        for key, value in sanitized.items()
         if key != TOKEN_ENV_VAR and not any(secret in value for secret in secret_values)
     }
     child_environment["PYTHONUNBUFFERED"] = "1"
@@ -851,6 +1020,22 @@ def _launch_child(
     redactor: _Redactor,
 ) -> RunningChild:
     _write_log(deps, "starting", redactor=redactor, prefix=spec.name)
+    child_environment = _child_environment(deps.environ, prepared.credentials)
+    for name, value in spec.environment:
+        if (
+            type(name) is not str
+            or not name
+            or "=" in name
+            or "\x00" in name
+            or type(value) is not str
+            or "\x00" in value
+        ):
+            raise StackError(f"{spec.name} environment is invalid")
+        child_environment[name] = value
+    if any(type(fd) is not int or fd < 0 for fd in spec.pass_fds):
+        raise StackError(f"{spec.name} inherited descriptor list is invalid")
+    if spec.output_filter is not None and not callable(spec.output_filter):
+        raise StackError(f"{spec.name} output filter is invalid")
     try:
         process = deps.popen_factory(
             list(spec.argv),
@@ -862,8 +1047,9 @@ def _launch_child(
             errors="replace",
             bufsize=1,
             close_fds=True,
+            pass_fds=spec.pass_fds,
             start_new_session=True,
-            env=_child_environment(deps.environ, prepared.credentials),
+            env=child_environment,
         )
     except OSError as exc:
         raise StackError(f"{spec.name} process cannot be started") from exc
@@ -876,16 +1062,23 @@ def _launch_child(
             output_thread = threading.Thread(
                 target=_pump_output,
                 args=(spec.name, process.stdout),
-                kwargs={"deps": deps, "redactor": redactor},
+                kwargs={
+                    "deps": deps,
+                    "redactor": redactor,
+                    "output_filter": spec.output_filter,
+                },
                 name=f"operator-stack-{spec.name}-output",
                 daemon=True,
             )
             output_thread.start()
-        except BaseException:
+        except BaseException as exc:
+            cleanup_complete = False
             try:
-                _stop_child(child, deps=deps, redactor=redactor)
+                cleanup_complete = _stop_child(child, deps=deps, redactor=redactor)
             except Exception:
                 pass
+            if not cleanup_complete:
+                raise _ChildCleanupError(f"{spec.name} process cleanup did not complete") from exc
             raise
         child.output_thread = output_thread
     return child
@@ -990,7 +1183,17 @@ def _observer_readiness_check(
         credentials.observer_reader,
         timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
     )
-    if ingest != {"status": "ok"} or reader != {"status": "ok"}:
+    archive_reader = _authenticated_json_get(
+        opener,
+        f"{config.observer_url}/v1/read/archive/health",
+        credentials.observer_archive_reader,
+        timeout_s=_remaining_readiness_timeout(deadline, clock=clock),
+    )
+    if (
+        ingest != {"status": "ok"}
+        or reader != {"status": "ok"}
+        or archive_reader != {"status": "ok"}
+    ):
         raise StackError("Observer readiness response is invalid")
 
 
@@ -1101,13 +1304,42 @@ def _send_process_signal(
     signum: int,
     *,
     deps: RuntimeDeps,
-) -> None:
-    if child.process.poll() is not None:
-        return
+) -> bool:
+    """Signal a still-owned process group.
+
+    ``False`` means this exact probe (or the signal syscall itself) proved the
+    historical group gone.  Seal the child record at that point so a reused
+    numeric PGID can never be treated as the supervised group later.
+    """
+
+    if child.process_group_retired:
+        return False
+    if not deps.process_group_alive(child.process):
+        child.process_group_retired = True
+        return False
     try:
         deps.signal_sender(child.process, signum)
     except ProcessLookupError:
-        return
+        child.process_group_retired = True
+        return False
+    return True
+
+
+def _wait_for_process_group(
+    process: Any,
+    timeout_s: float,
+    *,
+    deps: RuntimeDeps,
+) -> bool:
+    deadline = deps.clock() + timeout_s
+    if not _wait_for_process(process, timeout_s):
+        return False
+    while deps.process_group_alive(process):
+        remaining = deadline - deps.clock()
+        if remaining <= 0:
+            return False
+        deps.sleep(min(deps.poll_interval_s, remaining))
+    return True
 
 
 def _stop_child(
@@ -1116,7 +1348,20 @@ def _stop_child(
     deps: RuntimeDeps,
     redactor: _Redactor,
 ) -> bool:
-    if child.process.poll() is None:
+    if child.process_group_retired:
+        process_group_alive = False
+    else:
+        try:
+            process_group_alive = deps.process_group_alive(child.process)
+        except Exception:
+            process_group_alive = True
+        else:
+            if not process_group_alive:
+                # Seal immediately from the exact verified-dead observation.
+                # A later lookup of the same numeric PGID could refer to an
+                # unrelated process group after PID reuse.
+                child.process_group_retired = True
+    if process_group_alive and not child.process_group_retired:
         _write_log_best_effort(
             deps,
             "stopping",
@@ -1128,9 +1373,10 @@ def _stop_child(
             (signal.SIGTERM, deps.sigterm_timeout_s),
             (signal.SIGKILL, deps.sigkill_timeout_s),
         )
+        stopped = False
         for signum, timeout_s in escalation:
             try:
-                _send_process_signal(child, signum, deps=deps)
+                signal_sent = _send_process_signal(child, signum, deps=deps)
             except Exception:
                 _write_log_best_effort(
                     deps,
@@ -1138,8 +1384,20 @@ def _stop_child(
                     redactor=redactor,
                     prefix=child.spec.name,
                 )
+                signal_sent = True
+            if not signal_sent and child.process_group_retired:
+                stopped = True
+                break
             try:
-                if _wait_for_process(child.process, timeout_s):
+                if _wait_for_process_group(
+                    child.process,
+                    timeout_s,
+                    deps=deps,
+                ):
+                    # _wait_for_process_group observed the group disappear.
+                    # Preserve that observation without a second PGID lookup.
+                    child.process_group_retired = True
+                    stopped = True
                     break
             except Exception:
                 _write_log_best_effort(
@@ -1155,10 +1413,10 @@ def _stop_child(
                 redactor=redactor,
                 prefix=child.spec.name,
             )
-    try:
-        stopped = child.process.poll() is not None
-    except Exception:
-        stopped = False
+    else:
+        stopped = child.process_group_retired
+    if child.process_group_retired:
+        stopped = True
     if child.output_thread is not None:
         try:
             child.output_thread.join(timeout=0.2)
@@ -1251,12 +1509,7 @@ def _display_ready_message(
     )
     _write_log(
         deps,
-        f"Observer UI: {config.observer_url}/",
-        redactor=redactor,
-    )
-    _write_log(
-        deps,
-        f"Observer console token file: {paths.observer_console_token}",
+        "Observer administration remains available separately for explicit maintenance",
         redactor=redactor,
     )
     _write_log(deps, "Press Ctrl+C to stop the stack", redactor=redactor)
@@ -1298,6 +1551,15 @@ def _run_supervisor(
     stop_requested: Callable[[], bool] = lambda: False,
 ) -> int:
     """Run the full foreground lifecycle and return the documented exit code."""
+
+    if config.model_profiles is not None:
+        from lab.operator_stack_managed import run_managed_supervisor
+
+        return run_managed_supervisor(
+            config,
+            deps=deps,
+            stop_requested=stop_requested,
+        )
 
     deps = RuntimeDeps() if deps is None else deps
     prepared: PreparedStack | None = None

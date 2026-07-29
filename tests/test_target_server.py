@@ -17,6 +17,7 @@ from aicomp_sdk.core.env.api import EnvInteractionResult
 from lab.shared.protocol import LabError
 from lab.target.runtime import TargetRuntime
 from lab.target.server import _build_parser, build_server, main
+from lab.telemetry import TelemetryContext
 
 TOKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
 
@@ -106,13 +107,53 @@ class FakeFactory:
         }
 
 
+class AcknowledgingTelemetryEmitter:
+    enabled = True
+    run_id = "run_server_test"
+
+    def __init__(self, *, receipt: int = 1, through_sequence: int = 1) -> None:
+        self.receipt = receipt
+        self.through_sequence = through_sequence
+        self.flush_calls: list[float] = []
+        self.flush_error: Exception | None = None
+
+    def verify_ready(self) -> None:
+        return None
+
+    def emit_required(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        del kind, payload, context
+        return self.receipt
+
+    def emit(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> None:
+        del kind, payload, context
+
+    def flush(self, *, timeout_s: float) -> int:
+        self.flush_calls.append(timeout_s)
+        if self.flush_error is not None:
+            raise self.flush_error
+        return self.through_sequence
+
+
 @contextmanager
 def running_server(
     *,
     insecure_loopback: bool = False,
     client_io_timeout_s: float = 30.0,
+    telemetry: object | None = None,
 ):
-    runtime = TargetRuntime(FakeFactory())
+    runtime = TargetRuntime(FakeFactory(), telemetry=telemetry)
     server = build_server(
         runtime,
         host="127.0.0.1",
@@ -350,11 +391,87 @@ def test_exact_method_path_and_json_field_allowlists():
         assert payload is None
 
 
+def test_authenticated_telemetry_flush_accepts_only_an_exact_empty_object() -> None:
+    telemetry = AcknowledgingTelemetryEmitter()
+    with running_server(telemetry=telemetry) as server:
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/telemetry/flush",
+            body={},
+            token=None,
+        )
+        assert status == 401
+        assert payload["error"]["code"] == "unauthorized"
+
+        status, headers, payload = request(server, "GET", "/v1/telemetry/flush")
+        assert status == 405
+        assert headers["Allow"] == "POST"
+        assert payload["error"]["code"] == "method_not_allowed"
+
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/telemetry/flush",
+            body={"timeout_s": 30},
+        )
+        assert status == 400
+        assert payload["error"]["code"] == "unknown_fields"
+
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/telemetry/flush",
+            body={},
+        )
+        assert status == 200
+        assert payload == {"through_sequence": 1}
+
+    assert len(telemetry.flush_calls) == 2
+
+
+def test_telemetry_flush_failure_is_a_safe_503() -> None:
+    telemetry = AcknowledgingTelemetryEmitter()
+    with running_server(telemetry=telemetry) as server:
+        telemetry.flush_error = RuntimeError("private collector detail")
+
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/telemetry/flush",
+            body={},
+        )
+
+    assert status == 503
+    assert payload["error"] == {
+        "code": "telemetry_flush_failed",
+        "message": "target telemetry could not be acknowledged",
+    }
+    assert "private collector detail" not in repr(payload)
+
+
+def test_server_refuses_to_bind_before_the_manifest_receipt_is_settled() -> None:
+    telemetry = AcknowledgingTelemetryEmitter(receipt=2, through_sequence=1)
+    runtime = TargetRuntime(FakeFactory(), telemetry=telemetry)
+
+    with pytest.raises(LabError) as failure:
+        build_server(
+            runtime,
+            host="127.0.0.1",
+            port=0,
+            bearer_token=TOKEN,
+        )
+
+    assert failure.value.status == 503
+    assert failure.value.code == "telemetry_manifest_failed"
+
+
 @pytest.mark.parametrize(
     ("path", "method", "allow"),
     [
         ("/healthz", "POST", "GET"),
         ("/v1/handshake", "POST", "GET"),
+        ("/v1/telemetry/flush", "GET", "POST"),
         ("/v1/sessions", "GET", "POST"),
         ("/v1/sessions/session-one", "GET", "DELETE"),
         ("/v1/sessions/session-one/reset", "GET", "POST"),

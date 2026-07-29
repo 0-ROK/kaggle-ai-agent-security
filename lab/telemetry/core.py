@@ -9,10 +9,12 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
-import queue
+import math
 import re
 import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -22,7 +24,6 @@ from typing import Any, Final, Protocol
 _SCHEMA_VERSION: Final[int] = 1
 TARGET_MANIFEST_KIND: Final[str] = "target.manifest"
 _EVENT_KIND_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
-_STOP: Final[object] = object()
 
 
 def require_identifier(value: str | None, *, name: str, allow_none: bool = False) -> str | None:
@@ -185,6 +186,10 @@ class TelemetryTransport(Protocol):
         """Deliver one ordered batch to the collector."""
 
 
+class TelemetryFlushError(RuntimeError):
+    """Raised when a bounded persistence barrier cannot establish a watermark."""
+
+
 class TelemetryEmitter(Protocol):
     """Narrow target-side telemetry port."""
 
@@ -207,6 +212,22 @@ class TelemetryEmitter(Protocol):
         context: TelemetryContext | None = None,
     ) -> None:
         """Queue an event without synchronously performing external I/O."""
+
+
+class AcknowledgedTelemetryEmitter(TelemetryEmitter, Protocol):
+    """Telemetry port supporting explicit fail-closed lifecycle barriers."""
+
+    def emit_required(
+        self,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        """Queue one required event and return its exact producer sequence."""
+
+    def flush(self, *, timeout_s: float) -> int:
+        """Return the settled producer-sequence watermark or raise."""
 
 
 _ACTIVE_TELEMETRY: ContextVar[tuple[TelemetryEmitter, TelemetryContext] | None] = ContextVar(
@@ -260,6 +281,25 @@ class NoopTelemetryEmitter:
     ) -> None:
         del kind, payload, context
 
+    def emit_required(
+        self,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        del kind, payload, context
+        return 0
+
+    def flush(self, *, timeout_s: float) -> int:
+        _validate_flush_timeout(timeout_s)
+        return 0
+
+
+@dataclass(slots=True)
+class _PendingGap:
+    event: TelemetryEvent
+
 
 class AsyncTelemetryEmitter:
     """Queue telemetry without allowing observer failures to affect the target."""
@@ -285,13 +325,20 @@ class AsyncTelemetryEmitter:
         if not hasattr(transport, "verify_ready") or not hasattr(transport, "publish"):
             raise TypeError("transport must implement the telemetry transport contract")
         self._transport = transport
-        self._queue: queue.Queue[TelemetryEvent | object] = queue.Queue(maxsize=queue_capacity)
+        self._queue_capacity = queue_capacity
+        self._pending: deque[TelemetryEvent | _PendingGap] = deque()
         self._batch_size = batch_size
         self._run_id = run_id or f"run_{uuid.uuid4().hex}"
         require_identifier(self._run_id, name="run_id")
-        self._lock = threading.Lock()
+        self._changed = threading.Condition()
         self._next_sequence = 1
-        self._dropped_events = 0
+        self._pending_dropped_events = 0
+        self._scheduled_gap: _PendingGap | None = None
+        self._settled_watermark = 0
+        self._flush_cutoff = 0
+        self._gap_failure_generation = 0
+        self._required_sequences: set[int] = set()
+        self._failed_required_sequences: set[int] = set()
         self._closed = False
         self._worker = threading.Thread(
             target=self._run,
@@ -306,8 +353,9 @@ class AsyncTelemetryEmitter:
 
     @property
     def dropped_events(self) -> int:
-        with self._lock:
-            return self._dropped_events
+        with self._changed:
+            scheduled = 0 if self._scheduled_gap is None else _gap_count(self._scheduled_gap.event)
+            return self._pending_dropped_events + scheduled
 
     def verify_ready(self) -> None:
         self._transport.verify_ready()
@@ -320,7 +368,7 @@ class AsyncTelemetryEmitter:
         context: TelemetryContext | None = None,
     ) -> None:
         try:
-            with self._lock:
+            with self._changed:
                 if self._closed:
                     return
                 event = TelemetryEvent.create(
@@ -331,74 +379,193 @@ class AsyncTelemetryEmitter:
                     context=context,
                 )
                 self._next_sequence += 1
-                try:
-                    self._queue.put_nowait(event)
-                except queue.Full:
-                    self._dropped_events += 1
+                if len(self._pending) >= self._queue_capacity:
+                    self._pending_dropped_events += 1
+                else:
+                    self._pending.append(event)
+                    self._changed.notify()
         except Exception:
             # Observability is deliberately fail-open.  Invalid diagnostic data
             # must never alter the target agent's execution.
             return
 
+    def emit_required(
+        self,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        """Queue a lifecycle-critical event without swallowing validation failure."""
+
+        with self._changed:
+            if self._closed:
+                raise TelemetryFlushError("telemetry emitter is closed")
+            if len(self._pending) >= self._queue_capacity:
+                raise TelemetryFlushError("telemetry queue is full")
+            sequence = self._next_sequence
+            event = TelemetryEvent.create(
+                run_id=self._run_id,
+                sequence=sequence,
+                kind=kind,
+                payload=payload,
+                context=context,
+            )
+            self._next_sequence += 1
+            self._pending.append(event)
+            self._required_sequences.add(sequence)
+            self._changed.notify()
+            return sequence
+
+    def flush(self, *, timeout_s: float) -> int:
+        """Wait until every event at the captured cutoff is acked or gap-covered."""
+
+        timeout = _validate_flush_timeout(timeout_s)
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            if self._closed:
+                raise TelemetryFlushError("telemetry emitter is closed")
+            cutoff = self._next_sequence - 1
+            if any(sequence <= cutoff for sequence in self._failed_required_sequences):
+                self._flush_cutoff = max(self._flush_cutoff, cutoff)
+                self._schedule_gap_locked()
+                self._changed.notify()
+                raise TelemetryFlushError("required telemetry acknowledgement failed")
+            if self._settled_watermark >= cutoff:
+                return self._settled_watermark
+            self._flush_cutoff = max(self._flush_cutoff, cutoff)
+            failure_generation = self._gap_failure_generation
+            self._schedule_gap_locked()
+            self._changed.notify()
+            while self._settled_watermark < cutoff:
+                if any(sequence <= cutoff for sequence in self._failed_required_sequences):
+                    raise TelemetryFlushError("required telemetry acknowledgement failed")
+                if self._gap_failure_generation != failure_generation:
+                    raise TelemetryFlushError("telemetry gap acknowledgement failed")
+                if self._closed:
+                    raise TelemetryFlushError("telemetry emitter is closed")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TelemetryFlushError("telemetry flush timed out")
+                self._changed.wait(remaining)
+            return self._settled_watermark
+
     def close(self) -> None:
-        with self._lock:
+        with self._changed:
             if self._closed:
                 return
             self._closed = True
-        try:
-            self._queue.put_nowait(_STOP)
-        except queue.Full:
-            # The daemon will complete after it drains its current batch.
-            return
+            self._schedule_gap_locked()
+            self._changed.notify()
         self._worker.join(timeout=2)
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is _STOP:
-                return
-            if not isinstance(item, TelemetryEvent):
-                continue
-            batch = [item]
-            while len(batch) < self._batch_size:
-                try:
-                    candidate = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if candidate is _STOP:
-                    self._publish(batch)
+            with self._changed:
+                self._changed.wait_for(lambda: bool(self._pending) or self._closed)
+                if not self._pending:
                     return
-                if isinstance(candidate, TelemetryEvent):
-                    batch.append(candidate)
-            self._publish(batch)
+                item = self._pending.popleft()
+                gap = item if isinstance(item, _PendingGap) else None
+                if gap is not None:
+                    batch = [gap.event]
+                else:
+                    if not isinstance(item, TelemetryEvent):
+                        raise RuntimeError("telemetry queue item is invalid")
+                    batch = [item]
+                    while (
+                        len(batch) < self._batch_size
+                        and self._pending
+                        and isinstance(self._pending[0], TelemetryEvent)
+                    ):
+                        candidate = self._pending.popleft()
+                        if isinstance(candidate, TelemetryEvent):
+                            batch.append(candidate)
+            self._publish(batch, gap=gap)
 
-    def _publish(self, events: Sequence[TelemetryEvent]) -> None:
+    def _publish(
+        self,
+        events: Sequence[TelemetryEvent],
+        *,
+        gap: _PendingGap | None,
+    ) -> None:
         try:
             self._transport.publish(events)
         except Exception:
-            with self._lock:
-                self._dropped_events += len(events)
+            with self._changed:
+                if gap is None:
+                    failed_required = {
+                        event.sequence
+                        for event in events
+                        if event.sequence in self._required_sequences
+                    }
+                    self._required_sequences.difference_update(failed_required)
+                    self._failed_required_sequences.update(failed_required)
+                    self._record_failed_events_locked(events)
+                    if self._flush_cutoff > self._settled_watermark or self._closed:
+                        self._schedule_gap_locked()
+                else:
+                    self._scheduled_gap = None
+                    self._pending_dropped_events += _gap_count(gap.event) + 1
+                    self._gap_failure_generation += 1
+                self._changed.notify_all()
             return
-        gap = self._take_gap_event()
-        if gap is None:
-            return
-        try:
-            self._transport.publish([gap])
-        except Exception:
-            with self._lock:
-                self._dropped_events += gap.payload["count"]
+        with self._changed:
+            if gap is None:
+                self._required_sequences.difference_update(event.sequence for event in events)
+                if self._scheduled_gap is None and self._pending_dropped_events == 0:
+                    self._settled_watermark = max(
+                        self._settled_watermark,
+                        events[-1].sequence,
+                    )
+                self._schedule_gap_locked()
+            else:
+                self._scheduled_gap = None
+                self._settled_watermark = max(
+                    self._settled_watermark,
+                    gap.event.sequence,
+                )
+                self._schedule_gap_locked()
+            self._changed.notify_all()
 
-    def _take_gap_event(self) -> TelemetryEvent | None:
-        with self._lock:
-            if self._dropped_events == 0:
-                return None
-            count = self._dropped_events
-            self._dropped_events = 0
-            event = TelemetryEvent.create(
+    def _record_failed_events_locked(self, events: Sequence[TelemetryEvent]) -> None:
+        scheduled = self._scheduled_gap
+        if scheduled is not None and events[-1].sequence < scheduled.event.sequence:
+            scheduled.event.payload["count"] = _gap_count(scheduled.event) + len(events)
+            return
+        self._pending_dropped_events += len(events)
+
+    def _schedule_gap_locked(self) -> None:
+        if self._scheduled_gap is not None or self._pending_dropped_events == 0:
+            return
+        gap = _PendingGap(
+            TelemetryEvent.create(
                 run_id=self._run_id,
                 sequence=self._next_sequence,
                 kind="telemetry.dropped",
-                payload={"count": count},
+                payload={"count": self._pending_dropped_events},
             )
-            self._next_sequence += 1
-            return event
+        )
+        self._next_sequence += 1
+        self._pending_dropped_events = 0
+        self._scheduled_gap = gap
+        self._pending.append(gap)
+        self._changed.notify()
+
+
+def _gap_count(event: TelemetryEvent) -> int:
+    count = event.payload.get("count")
+    if type(count) is not int or count <= 0:
+        raise RuntimeError("telemetry gap payload is invalid")
+    return count
+
+
+def _validate_flush_timeout(timeout_s: float) -> float:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError("timeout_s must be finite and positive")
+    return float(timeout_s)

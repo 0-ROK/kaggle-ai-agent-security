@@ -8,6 +8,7 @@ import json
 import math
 import re
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -16,8 +17,10 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
-from lab.client.observer import ObserverReaderClient
+from lab.client.observer import ObserverArchiveClient, ObserverReaderClient, ObserverReaderError
 from lab.client.target import RemoteTargetClient
+from lab.operator.model_control import ModelTransitionController
+from lab.operator_stack_control import ControlClient
 from lab.shared.http import (
     DEFAULT_CLIENT_IO_TIMEOUT_S,
     MethodNotAllowed,
@@ -67,6 +70,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
         "../../web/static/telemetry-model.js",
         "text/javascript; charset=utf-8",
     ),
+    "/web/static/archive-model.js": (
+        "../../web/static/archive-model.js",
+        "text/javascript; charset=utf-8",
+    ),
 }
 _RETRYABLE_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {"message_retry_required", "target_interaction_ambiguous"}
@@ -100,6 +107,8 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         operator_token: str,
         target_manifest: Mapping[str, Any],
         reader_client: ObserverReaderClient | None = None,
+        archive_client: ObserverArchiveClient | None = None,
+        model_controller: ModelTransitionController | None = None,
         clock: Callable[[], float] = time.monotonic,
         owner_id_factory: Callable[[], str] | None = None,
         client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
@@ -122,6 +131,8 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         self.service = service
         self.operator_token = validate_token(operator_token)
         self.reader_client = reader_client
+        self.archive_client = archive_client
+        self.model_controller = model_controller
         self.target_manifest = copy.deepcopy(dict(target_manifest))
         # Validate that the manifest is safe to project before opening a socket.
         canonical_json_bytes(self.target_manifest)
@@ -146,8 +157,11 @@ class OperatorHTTPServer(ThreadingHTTPServer):
 
     @property
     def capabilities(self) -> dict[str, Any]:
+        manifest = self.service.target_manifest()
+        if manifest is None:
+            manifest = copy.deepcopy(self.target_manifest)
         return {
-            "target": {"manifest": copy.deepcopy(self.target_manifest)},
+            "target": {"manifest": manifest},
             "live": {"configured": self.reader_client is not None},
             "message": {"max_chars": MAX_USER_MESSAGE_CHARS},
         }
@@ -217,6 +231,11 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             self._active_stream_tokens.clear()
         if not self._service_shutdown:
             self._service_shutdown = True
+            if self.model_controller is not None:
+                try:
+                    self.model_controller.close()
+                except Exception:
+                    pass
             self._best_effort_lifecycle("shutdown")
         super().server_close()
 
@@ -227,6 +246,8 @@ def build_operator_server(
     operator_token: str,
     target_manifest: Mapping[str, Any],
     reader_client: ObserverReaderClient | None = None,
+    archive_client: ObserverArchiveClient | None = None,
+    model_controller: ModelTransitionController | None = None,
     host: str = "localhost",
     port: int = 8767,
     clock: Callable[[], float] = time.monotonic,
@@ -243,6 +264,8 @@ def build_operator_server(
         operator_token=operator_token,
         target_manifest=target_manifest,
         reader_client=reader_client,
+        archive_client=archive_client,
+        model_controller=model_controller,
         clock=clock,
         owner_id_factory=owner_id_factory,
         client_io_timeout_s=client_io_timeout_s,
@@ -366,6 +389,21 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self._require_get(method, parsed)
             self._json(200, self.operator.capabilities)
             return
+        if parsed.path == "/v1/model-control":
+            self._model_control(method, parsed)
+            return
+        if parsed.path == "/v1/model-control/transitions":
+            self._model_transition(method, parsed)
+            return
+        if parsed.path == "/v1/archive/runs":
+            self._archive_runs(method, parsed)
+            return
+        if parsed.path == "/v1/archive/sessions":
+            self._archive_sessions(method, parsed)
+            return
+        if parsed.path == "/v1/archive/events":
+            self._archive_events(method, parsed)
+            return
         if parsed.path == "/v1/conversation":
             self._require_get(method, parsed)
             self._json(
@@ -382,6 +420,151 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self._conversation_route(method, parsed, presented_session, owner_id)
             return
         raise OperatorError(404, "endpoint_not_found", "endpoint was not found")
+
+    def _model_control(self, method: str, parsed: Any) -> None:
+        self._require_get(method, parsed)
+        if method == "HEAD":
+            self._json(200, {})
+            return
+        controller = self.operator.model_controller
+        if controller is None:
+            self._json(
+                200,
+                {
+                    "configured": False,
+                    "profiles": [],
+                    "active": {
+                        "profile_id": "static",
+                        "manifest": self.operator.capabilities["target"]["manifest"],
+                        "generation": 0,
+                        "switched_at": None,
+                    },
+                    "transition": None,
+                    "operations": [],
+                    "target_available": self.operator.service.target_available(),
+                    "revision": 0,
+                },
+            )
+            return
+        self._json(200, controller.snapshot())
+
+    def _model_transition(self, method: str, parsed: Any) -> None:
+        if method != "POST":
+            raise MethodNotAllowed(["POST"])
+        if parsed.query:
+            raise OperatorError(
+                400,
+                "invalid_model_transition_query",
+                "model transition query is invalid",
+            )
+        controller = self.operator.model_controller
+        if controller is None:
+            raise OperatorError(
+                503,
+                "model_control_unavailable",
+                "model control is unavailable",
+            )
+        body = self._read_json()
+        request = validate_exact_fields(
+            body,
+            required=(
+                "profile_id",
+                "client_request_id",
+                "retire_active_conversations",
+            ),
+            name="model transition payload",
+        )
+        profile_id = require_field(request, "profile_id", str)
+        client_request_id = require_field(request, "client_request_id", str)
+        retire = require_field(request, "retire_active_conversations", bool)
+        result = controller.request_transition(
+            profile_id,
+            client_request_id,
+            retire,
+        )
+        self._json(202, result)
+
+    def _archive_runs(self, method: str, parsed: Any) -> None:
+        self._require_archive_get(method)
+        archive = self._archive_client()
+        query = _operator_exact_query(parsed.query, optional={"cursor", "limit"})
+        cursor = query.get("cursor")
+        limit = _operator_query_int(query, "limit", default=50, minimum=1, maximum=100)
+        if method == "HEAD":
+            self._json(200, {"runs": [], "next_cursor": None})
+            return
+        self._json(200, _archive_call(lambda: archive.runs(cursor=cursor, limit=limit)))
+
+    def _archive_sessions(self, method: str, parsed: Any) -> None:
+        self._require_archive_get(method)
+        archive = self._archive_client()
+        query = _operator_exact_query(
+            parsed.query,
+            required={"run_id"},
+            optional={"cursor", "limit"},
+        )
+        run_id = _archive_scope(query["run_id"], name="run_id")
+        cursor = query.get("cursor")
+        limit = _operator_query_int(query, "limit", default=50, minimum=1, maximum=100)
+        if method == "HEAD":
+            self._json(200, {"sessions": [], "next_cursor": None})
+            return
+        self._json(
+            200,
+            _archive_call(
+                lambda: archive.sessions(
+                    run_id,
+                    cursor=cursor,
+                    limit=limit,
+                )
+            ),
+        )
+
+    def _archive_events(self, method: str, parsed: Any) -> None:
+        self._require_archive_get(method)
+        archive = self._archive_client()
+        query = _operator_exact_query(
+            parsed.query,
+            required={"run_id"},
+            optional={"session_id", "after", "limit"},
+        )
+        run_id = _archive_scope(query["run_id"], name="run_id")
+        session_id = query.get("session_id")
+        if session_id is not None:
+            session_id = _archive_scope(session_id, name="session_id")
+        after = _operator_archive_event_cursor(query)
+        limit = _operator_query_int(
+            query,
+            "limit",
+            default=200,
+            minimum=1,
+            maximum=1_000,
+        )
+        if method == "HEAD":
+            self._json(200, {"events": [], "next_cursor": None})
+            return
+        self._json(
+            200,
+            _archive_call(
+                lambda: archive.archive_events(
+                    run_id,
+                    session_id=session_id,
+                    after=after,
+                    limit=limit,
+                )
+            ),
+        )
+
+    def _archive_client(self) -> ObserverArchiveClient:
+        client = self.operator.archive_client
+        if client is None:
+            raise OperatorError(404, "endpoint_not_found", "endpoint was not found")
+        return client
+
+    @staticmethod
+    def _require_archive_get(method: str) -> None:
+        if method not in {"GET", "HEAD"}:
+            raise MethodNotAllowed(["GET", "HEAD"])
 
     def _login(self, parsed: Any) -> None:
         if parsed.query:
@@ -751,6 +934,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-token-file", type=Path, required=True)
     parser.add_argument("--observer-url")
     parser.add_argument("--reader-token-file", type=Path)
+    parser.add_argument("--archive-reader-token-file", type=Path)
+    parser.add_argument(
+        "--model-control-fd",
+        type=_model_control_fd_argument,
+        help="inherited private supervisor control socket descriptor",
+    )
     parser.add_argument("--operator-token-file", type=Path)
     parser.add_argument("--create-operator-token-file", type=Path)
     parser.add_argument(
@@ -763,6 +952,36 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     return parser
+
+
+def _model_control_fd_argument(value: str) -> int:
+    try:
+        descriptor = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("model control descriptor must be an integer") from exc
+    if descriptor <= 2:
+        raise argparse.ArgumentTypeError("model control descriptor must not use a standard stream")
+    return descriptor
+
+
+def _model_control_socket(descriptor: int) -> socket.socket:
+    if type(descriptor) is not int or descriptor <= 2:
+        raise ValueError("model control descriptor is invalid")
+    try:
+        transport = socket.socket(fileno=descriptor)
+    except OSError as exc:
+        raise ValueError("model control descriptor is unavailable") from exc
+    try:
+        if transport.family != socket.AF_UNIX:
+            raise ValueError("model control descriptor must be an AF_UNIX socket")
+        if transport.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+            raise ValueError("model control descriptor must be a stream socket")
+        transport.getpeername()
+        transport.set_inheritable(False)
+    except BaseException:
+        transport.close()
+        raise
+    return transport
 
 
 def _distinct_credentials(*tokens: str) -> None:
@@ -784,16 +1003,99 @@ def _best_effort_target_close(client: RemoteTargetClient | None) -> None:
             pass
 
 
+def _operator_exact_query(
+    raw_query: str,
+    *,
+    required: set[str] | None = None,
+    optional: set[str] | None = None,
+) -> dict[str, str]:
+    required = set() if required is None else required
+    optional = set() if optional is None else optional
+    query = parse_qs(raw_query, keep_blank_values=True, strict_parsing=False)
+    if not required <= set(query) or not set(query) <= required | optional:
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    if any(len(values) != 1 or values[0] == "" for values in query.values()):
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    return {name: values[0] for name, values in query.items()}
+
+
+def _operator_query_int(
+    query: dict[str, str],
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    text = query.get(name)
+    if text is None:
+        return default
+    if not text.isascii() or not text.isdecimal():
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    value = int(text)
+    if not minimum <= value <= maximum:
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    return value
+
+
+def _operator_archive_event_cursor(query: dict[str, str]) -> int | str:
+    value = query.get("after")
+    if value is None:
+        return 0
+    if not value:
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    if value.isascii() and value.isdecimal():
+        parsed = int(value)
+        if parsed <= 2**63 - 1:
+            return parsed
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    if len(value) > 1_024 or not value.isascii():
+        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+    return value
+
+
+def _archive_scope(value: Any, *, name: str) -> str:
+    if type(value) is not str or not value or len(value) > 128 or value != value.strip():
+        raise OperatorError(400, "invalid_archive_query", f"{name} is invalid")
+    return value
+
+
+def _archive_call(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return call()
+    except ObserverReaderError as exc:
+        if exc.status == 504:
+            raise OperatorError(
+                504,
+                "archive_timeout",
+                "archive request timed out",
+            ) from exc
+        raise OperatorError(
+            502,
+            "archive_unavailable",
+            "archive is temporarily unavailable",
+        ) from exc
+    except (OSError, TypeError, ValueError) as exc:
+        raise OperatorError(
+            502,
+            "archive_unavailable",
+            "archive is temporarily unavailable",
+        ) from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if bool(args.operator_token_file) == bool(args.create_operator_token_file):
         parser.error("provide exactly one operator token-file option")
-    if bool(args.observer_url) != bool(args.reader_token_file):
-        parser.error("observer URL and reader token file must be provided together")
+    observer_tokens = (args.reader_token_file, args.archive_reader_token_file)
+    if bool(args.observer_url) != any(token is not None for token in observer_tokens):
+        parser.error("observer URL requires at least one Observer reader token file")
 
     target_client: RemoteTargetClient | None = None
     service: OperatorService | None = None
+    control_client: ControlClient | None = None
+    model_controller: ModelTransitionController | None = None
     try:
         target_token = resolve_token(args.target_token_file)
         operator_token = (
@@ -804,10 +1106,16 @@ def main(argv: list[str] | None = None) -> int:
         reader_token = (
             resolve_token(args.reader_token_file) if args.reader_token_file is not None else None
         )
+        archive_reader_token = (
+            resolve_token(args.archive_reader_token_file)
+            if args.archive_reader_token_file is not None
+            else None
+        )
         _distinct_credentials(
             target_token,
             operator_token,
             *(() if reader_token is None else (reader_token,)),
+            *(() if archive_reader_token is None else (archive_reader_token,)),
         )
 
         # Construction performs the authenticated Target handshake before the
@@ -820,16 +1128,40 @@ def main(argv: list[str] | None = None) -> int:
         reader_client = (
             None if reader_token is None else ObserverReaderClient(args.observer_url, reader_token)
         )
-        service = OperatorService(target_client)
+        archive_client = (
+            None
+            if archive_reader_token is None
+            else ObserverArchiveClient(args.observer_url, archive_reader_token)
+        )
+        target_manifest = target_client.manifest
+        service = OperatorService(target_client, target_manifest=target_manifest)
+        if args.model_control_fd is not None:
+            control_client = ControlClient(_model_control_socket(args.model_control_fd))
+            model_controller = ModelTransitionController(
+                service,
+                control_client,
+                target_client,
+                lambda: RemoteTargetClient(
+                    args.target_url,
+                    target_token,
+                    timeout_s=args.target_timeout_s,
+                ),
+            )
         server = build_operator_server(
             service,
             host=args.host,
             port=args.port,
             operator_token=operator_token,
-            target_manifest=target_client.manifest,
+            target_manifest=target_manifest,
             reader_client=reader_client,
+            archive_client=archive_client,
+            model_controller=model_controller,
         )
     except (LabError, OSError, TypeError, ValueError) as exc:
+        if model_controller is not None:
+            model_controller.close()
+        elif control_client is not None:
+            control_client.close()
         if service is not None:
             service.shutdown()
         _best_effort_target_close(target_client)

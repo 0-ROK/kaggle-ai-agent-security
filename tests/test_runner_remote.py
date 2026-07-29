@@ -136,6 +136,40 @@ def test_authenticated_handshake_health_and_manifest_are_retained(target_url):
         assert client.manifest["agent_alias"] == "deterministic"
 
 
+def test_client_telemetry_flush_uses_exact_body_and_validates_watermark(monkeypatch):
+    responses = iter(
+        [
+            {
+                "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+                "target": {
+                    "sdk_version": version("aicomp-sdk"),
+                    "config_fingerprint": "sha256:test-fingerprint",
+                },
+                "limits": {"max_tool_hops": 4},
+            },
+            {"through_sequence": 17},
+        ]
+    )
+    requests = []
+
+    def fake_request(self, method, path, payload=None, *, timeout_s=None):
+        del self
+        requests.append((method, path, payload, timeout_s))
+        return next(responses)
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+    client = RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+
+    assert client.flush_telemetry(timeout_s=4.5) == 17
+    assert requests[-1] == ("POST", "/v1/telemetry/flush", {}, 4.5)
+
+    client._request = lambda *args, **kwargs: {"through_sequence": True}
+    with pytest.raises(RemoteTargetError) as invalid:
+        client.flush_telemetry()
+    assert invalid.value.code == "invalid_remote_response"
+    client.abandon()
+
+
 def test_runner_keeps_neutral_target_client_import_compatibility():
     assert RemoteTargetClient is NeutralRemoteTargetClient
 

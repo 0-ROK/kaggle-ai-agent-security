@@ -43,6 +43,14 @@ async function consoleModules(root) {
   return (await readdir(root.url)).filter((name) => name.endsWith(".js"));
 }
 
+function sourceBetween(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  assert.notEqual(start, -1, `${startMarker} is missing`);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+  assert.notEqual(end, -1, `${endMarker} is missing after ${startMarker}`);
+  return source.slice(start, end);
+}
+
 describe("console module census", () => {
   it("imports every pure module so the coverage gate can measure it", async () => {
     for (const root of STATIC_ROOTS) {
@@ -142,5 +150,62 @@ describe("console module census", () => {
     assert.match(controller, /window\.addEventListener\("focus", probeAuthentication\)/);
     assert.match(controller, /document\.addEventListener\("visibilitychange",/);
     assert.match(controller, /document\.visibilityState === "visible"/);
+  });
+
+  it("guards every Operator session workflow against a stale authentication epoch", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+    const guardedFunctions = [
+      ["async function loadRuns(", "function selectRun("],
+      ["async function loadSessions(", "function selectSession("],
+      ["async function loadEvents(", "function resetArchiveAndReload("],
+      ["async function loadModelControl(", "function openModelDialog("],
+      ["async function requestModelSwitch(", "async function loadConsole("],
+      ["async function loadConsole(", "async function createConversation("],
+      ["async function createConversation(", "function newClientMessageId("],
+      ["async function sendCurrentMessage(", "function messageMaxChars("],
+    ];
+
+    assert.match(
+      controller,
+      /createAuthProbe,[\s\S]*createEpochCapture,[\s\S]*createSingleFlight,[\s\S]*from "\/auth-probe\.js"/,
+    );
+    for (const [start, end] of guardedFunctions) {
+      const workflow = sourceBetween(controller, start, end);
+      assert.match(workflow, /const authEpochCurrent = captureAuthEpoch\(\);/, start);
+      assert.match(workflow, /authEpochCurrent\(\)/, start);
+    }
+
+    const login = sourceBetween(
+      controller,
+      'elements.loginForm.addEventListener("submit", async (event) => {',
+      'elements.logout.addEventListener("click", async () => {',
+    );
+    const logout = sourceBetween(
+      controller,
+      'elements.logout.addEventListener("click", async () => {',
+      'elements.activeMode.addEventListener("click",',
+    );
+    for (const workflow of [login, logout]) {
+      const begin = workflow.indexOf("authSessionMutation.begin()");
+      const advance = workflow.indexOf("advanceAuthEpoch();");
+      const request = workflow.indexOf("await request(");
+      assert.ok(
+        begin !== -1 && begin < advance && advance < request,
+        "auth mutation serialization and epoch advancement must precede the session request",
+      );
+      assert.match(workflow, /if \(authMutation === null\) return;/);
+      assert.match(workflow, /authSessionMutation\.end\(authMutation\)/);
+      assert.match(workflow, /const authEpochCurrent = captureAuthEpoch\(\);/);
+      assert.match(workflow, /if \(!authEpochCurrent\(\)\) return;/);
+    }
+    assert.match(
+      sourceBetween(
+        controller,
+        'elements.copyDetail.addEventListener("click", async () => {',
+        'window.addEventListener("pageshow",',
+      ),
+      /if \(!authEpochCurrent\(\)\) return;/,
+    );
   });
 });

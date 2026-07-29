@@ -20,6 +20,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lab.shared.protocol import resolve_token
+from lab.shared.securefs import read_private_bytes
+from lab.shared.subprocess_env import sanitized_subprocess_environment
 from lab.target.inference import VllmProviderConfig, load_vllm_provider_config
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?<!\S)/[^\s'\"`]+")
@@ -302,24 +304,12 @@ def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int | Non
     """Read and validate the immutable private runtime provenance record."""
 
     path = Path(runtime_root) / "runtime" / "worker-runtime.json"
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise WorkerProvisionError("worker runtime manifest is unavailable") from exc
-    try:
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-        ):
-            raise WorkerProvisionError(
-                "worker runtime manifest must be a current-user mode-0600 file"
-            )
-        payload = os.read(descriptor, 16_384)
-    finally:
-        os.close(descriptor)
+    payload = read_private_bytes(
+        path,
+        max_bytes=16_384,
+        error=WorkerProvisionError,
+        label="worker runtime manifest",
+    )
     try:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -969,42 +959,10 @@ def _canonical_freeze_line(value: str) -> str:
 
 
 def _sanitized_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
-    allowed_names = {
-        "CFLAGS",
-        "CPATH",
-        "CPPFLAGS",
-        "CPLUS_INCLUDE_PATH",
-        "CXXFLAGS",
-        "CURL_CA_BUNDLE",
-        "DEVELOPER_DIR",
-        "HOME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "LDFLAGS",
-        "LIBRARY_PATH",
-        "MACOSX_DEPLOYMENT_TARGET",
-        "PATH",
-        "REQUESTS_CA_BUNDLE",
-        "SDKROOT",
-        "SSL_CERT_DIR",
-        "SSL_CERT_FILE",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "UV_CACHE_DIR",
-        "UV_PYTHON_INSTALL_DIR",
-        "UV_TOOL_DIR",
-    }
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if name in allowed_names and isinstance(value, str)
-    }
-    environment["PYTHONNOUSERSITE"] = "1"
-    if overrides:
-        environment.update(overrides)
-    return environment
+    return sanitized_subprocess_environment(
+        os.environ,
+        overrides=overrides,
+    )
 
 
 def _runtime_probe_command(worker_python: Path) -> tuple[str, ...]:

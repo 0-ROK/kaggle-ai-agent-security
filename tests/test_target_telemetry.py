@@ -11,10 +11,12 @@ import pytest
 from lab.observer.server import build_observer_server
 from lab.observer.store import ObserverStore
 from lab.target.telemetry import (
+    HttpObserverTransport,
     TargetTelemetryError,
     build_telemetry_emitter,
     load_telemetry_config,
 )
+from lab.telemetry import TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
@@ -125,6 +127,26 @@ def test_target_emitter_delivers_only_to_authenticated_observer(tmp_path: Path) 
         server.server_close()
         thread.join(timeout=2)
         store.close()
+
+
+def test_observer_transport_rejects_a_partial_fresh_batch_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = object.__new__(HttpObserverTransport)
+    monkeypatch.setattr(
+        transport,
+        "_request",
+        lambda method, path, payload: {"accepted": 0},
+    )
+    event = TelemetryEvent.create(
+        run_id="run_ack",
+        sequence=1,
+        kind="target.manifest",
+        payload={"agent_alias": "test"},
+    )
+
+    with pytest.raises(TargetTelemetryError, match="ingest response is invalid"):
+        transport.publish([event])
 
 
 class _RedirectingCollector(http.server.BaseHTTPRequestHandler):

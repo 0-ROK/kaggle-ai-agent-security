@@ -98,7 +98,7 @@ class HttpObserverTransport:
             {"events": [event.to_dict() for event in events]},
         )
         accepted = response.get("accepted") if isinstance(response, Mapping) else None
-        if type(accepted) is not int or not 0 <= accepted <= len(events):
+        if type(accepted) is not int or accepted != len(events):
             raise TargetTelemetryError("observer ingest response is invalid")
 
     def _request(

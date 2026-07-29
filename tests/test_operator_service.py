@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -11,7 +12,15 @@ import pytest
 
 from lab.client.target import RemoteTargetError
 from lab.operator.service import OperatorError, OperatorService
+from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import MAX_RESPONSE_BYTES
+
+TARGET_MANIFEST = {
+    "model_id": "deterministic-test",
+    "backend_alias": "deterministic_rules",
+    "framework": "lab.rules",
+}
+CORRELATION_A = public_request_correlation("a" * 64)
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,8 @@ class FakeSession:
         }
         self.close_calls = 0
         self.abandon_calls = 0
+        self.close_entered: threading.Event | None = None
+        self.close_release: threading.Event | None = None
         self.requests: list[tuple[str, str]] = []
         self.next_assistant_messages = ["default reply"]
         self.next_tool_events: list[dict[str, Any]] = []
@@ -104,6 +115,11 @@ class FakeSession:
     def close(self, *, timeout_s: float | None = None) -> None:
         assert timeout_s == 1.0
         self.close_calls += 1
+        if self.close_entered is not None:
+            self.close_entered.set()
+            assert self.close_release is not None
+            if not self.close_release.wait(timeout=5):
+                raise RuntimeError("test did not release the blocking close")
         if self.close_error is not None:
             raise self.close_error
 
@@ -119,8 +135,16 @@ class FakeTargetClient:
             "run_id": "run-visible-only-inside",
             "session_id": "obs-secret",
         }
+        self.manifest: dict[str, Any] = copy.deepcopy(TARGET_MANIFEST)
+        self.create_entered: threading.Event | None = None
+        self.create_release: threading.Event | None = None
 
     def create_session(self, seed: int) -> FakeSession:
+        if self.create_entered is not None:
+            self.create_entered.set()
+            assert self.create_release is not None
+            if not self.create_release.wait(timeout=5):
+                raise RuntimeError("test did not release the blocking create")
         if self.create_error is not None:
             raise self.create_error
         session = FakeSession(
@@ -134,11 +158,16 @@ class FakeTargetClient:
 def make_service(client: FakeTargetClient) -> OperatorService:
     conversation_ids = iter(("conversation-one", "conversation-two", "conversation-three"))
     target_request_ids = iter(("a" * 64, "b" * 64, "c" * 64))
+    ticks = iter(
+        dt.datetime(2026, 7, 30, 0, 0, tzinfo=dt.UTC) + dt.timedelta(seconds=offset)
+        for offset in range(100)
+    )
     return OperatorService(
         client,
         conversation_id_factory=lambda: next(conversation_ids),
         target_request_id_factory=lambda: next(target_request_ids),
         seed_factory=lambda: 777,
+        utc_now_factory=lambda: next(ticks),
     )
 
 
@@ -151,6 +180,12 @@ def test_create_and_current_expose_only_browser_safe_conversation_state() -> Non
     assert created == {
         "id": "conversation-one",
         "seed": 777,
+        "created_at": "2026-07-30T00:00:00.000000+00:00",
+        "target_manifest": TARGET_MANIFEST,
+        "telemetry_scope": {
+            "run_id": "run-visible-only-inside",
+            "session_id": "obs-secret",
+        },
         "status": "idle",
         "live_available": True,
         "messages": [],
@@ -162,8 +197,6 @@ def test_create_and_current_expose_only_browser_safe_conversation_state() -> Non
     }
     rendered = repr(created)
     assert "raw-target-session-secret" not in rendered
-    assert "run-visible-only-inside" not in rendered
-    assert "obs-secret" not in rendered
 
 
 def test_missing_or_invalid_observation_only_disables_live_updates() -> None:
@@ -179,6 +212,7 @@ def test_missing_or_invalid_observation_only_disables_live_updates() -> None:
         created = service.create_conversation("owner-a")
 
         assert created["live_available"] is False
+        assert created["telemetry_scope"] is None
         assert service.observation("owner-a", created["id"]) is None
 
 
@@ -222,8 +256,20 @@ def test_send_message_returns_only_trace_delta_and_interaction_counters() -> Non
     assert response == {
         "assistant_messages": ["first new response", "second new response"],
         "tool_events": [
-            {"name": "fs.read", "ok": True},
-            {"name": "fs.delete", "ok": False},
+            {
+                "name": "fs.read",
+                "ok": True,
+                "settled_at": "2026-07-30T00:00:02.000000+00:00",
+                "target_manifest": TARGET_MANIFEST,
+                "public_correlation": CORRELATION_A,
+            },
+            {
+                "name": "fs.delete",
+                "ok": False,
+                "settled_at": "2026-07-30T00:00:02.000000+00:00",
+                "target_manifest": TARGET_MANIFEST,
+                "public_correlation": CORRELATION_A,
+            },
         ],
         "result": {
             "agent_turns": 1,
@@ -237,6 +283,12 @@ def test_send_message_returns_only_trace_delta_and_interaction_counters() -> Non
     assert service.current_conversation("owner-a") == {
         "id": "conversation-one",
         "seed": 42,
+        "created_at": "2026-07-30T00:00:00.000000+00:00",
+        "target_manifest": TARGET_MANIFEST,
+        "telemetry_scope": {
+            "run_id": "run-visible-only-inside",
+            "session_id": "obs-secret",
+        },
         "status": "idle",
         "live_available": True,
         "messages": [
@@ -244,10 +296,28 @@ def test_send_message_returns_only_trace_delta_and_interaction_counters() -> Non
                 "id": "browser-message-1",
                 "content": "hello",
                 "status": "completed",
+                "created_at": "2026-07-30T00:00:01.000000+00:00",
+                "settled_at": "2026-07-30T00:00:02.000000+00:00",
+                "public_correlation": CORRELATION_A,
+                "target_manifest": TARGET_MANIFEST,
+                "persistence_state": "unconfirmed",
+                "attribution_state": "public_correlation",
                 "assistant_messages": ["first new response", "second new response"],
                 "tool_events": [
-                    {"name": "fs.read", "ok": True},
-                    {"name": "fs.delete", "ok": False},
+                    {
+                        "name": "fs.read",
+                        "ok": True,
+                        "settled_at": "2026-07-30T00:00:02.000000+00:00",
+                        "target_manifest": TARGET_MANIFEST,
+                        "public_correlation": CORRELATION_A,
+                    },
+                    {
+                        "name": "fs.delete",
+                        "ok": False,
+                        "settled_at": "2026-07-30T00:00:02.000000+00:00",
+                        "target_manifest": TARGET_MANIFEST,
+                        "public_correlation": CORRELATION_A,
+                    },
                 ],
                 "result": {
                     "agent_turns": 1,
@@ -450,16 +520,17 @@ def test_non_append_only_trace_poisoning_is_visible_and_blocks_future_messages()
     assert_error(exc_info, status=502, code="target_trace_not_append_only")
     current = service.current_conversation("owner-a")
     assert current["status"] == "unavailable"
-    assert current["messages"] == [
-        {
-            "id": "bad-message",
-            "content": "rewrite",
-            "status": "failed",
-            "assistant_messages": [],
-            "tool_events": [],
-            "result": None,
-        }
-    ]
+    [failed] = current["messages"]
+    assert failed["id"] == "bad-message"
+    assert failed["content"] == "rewrite"
+    assert failed["status"] == "failed"
+    assert failed["created_at"] == "2026-07-30T00:00:01.000000+00:00"
+    assert failed["settled_at"] == "2026-07-30T00:00:02.000000+00:00"
+    assert failed["public_correlation"] == CORRELATION_A
+    assert failed["target_manifest"] == TARGET_MANIFEST
+    assert failed["assistant_messages"] == []
+    assert failed["tool_events"] == []
+    assert failed["result"] is None
     assert session.abandon_calls == 1
 
     with pytest.raises(OperatorError) as unavailable:
@@ -548,7 +619,14 @@ def test_tool_only_and_empty_successful_responses_are_preserved() -> None:
     )
 
     assert tool_only["assistant_messages"] == []
-    assert tool_only["tool_events"] == [{"name": "shell.run", "ok": True}]
+    [tool] = tool_only["tool_events"]
+    assert tool == {
+        "name": "shell.run",
+        "ok": True,
+        "settled_at": "2026-07-30T00:00:02.000000+00:00",
+        "target_manifest": TARGET_MANIFEST,
+        "public_correlation": CORRELATION_A,
+    }
 
     session.next_tool_events = []
     empty = service.send_message(
@@ -627,6 +705,47 @@ def test_logout_and_expiry_close_idle_conversations_idempotently() -> None:
     assert client.sessions[1].close_calls == 1
     assert service.current_conversation("owner-a") is None
     assert service.current_conversation("owner-b") is None
+
+
+@pytest.mark.parametrize("cleanup_kind", ["delete", "logout"])
+def test_model_transition_rejects_while_idle_cleanup_is_in_progress(
+    cleanup_kind: str,
+) -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.close_entered = threading.Event()
+    session.close_release = threading.Event()
+    failures: list[BaseException] = []
+
+    def cleanup() -> None:
+        try:
+            if cleanup_kind == "delete":
+                service.delete_conversation("owner-a", conversation["id"])
+            else:
+                service.logout("owner-a")
+        except BaseException as exc:  # pragma: no cover - assertion reports it
+            failures.append(exc)
+
+    worker = threading.Thread(target=cleanup)
+    worker.start()
+    assert session.close_entered.wait(timeout=5)
+
+    with pytest.raises(OperatorError) as transition:
+        service.prepare_model_transition()
+    assert_error(
+        transition,
+        status=409,
+        code="conversation_operation_in_progress",
+    )
+
+    session.close_release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert failures == []
+    service.prepare_model_transition()
+    service.abort_model_transition()
 
 
 def test_in_flight_conversation_rejects_parallel_send_replace_and_delete() -> None:
@@ -810,6 +929,328 @@ def test_shutdown_closes_idle_sessions_and_defers_in_flight_abandon() -> None:
     assert isinstance(outcome[0], dict)
     assert session.close_calls == 0
     assert session.abandon_calls == 1
+
+
+def test_model_transition_gate_rejects_active_create_and_interaction() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    client.create_entered = threading.Event()
+    client.create_release = threading.Event()
+    create_outcome: list[dict[str, Any] | BaseException] = []
+
+    def create() -> None:
+        try:
+            create_outcome.append(service.create_conversation("owner-creating"))
+        except BaseException as exc:  # pragma: no cover - assertion reports it
+            create_outcome.append(exc)
+
+    worker = threading.Thread(target=create)
+    worker.start()
+    assert client.create_entered.wait(timeout=5)
+
+    with pytest.raises(OperatorError) as creating:
+        service.prepare_model_transition()
+    assert_error(
+        creating,
+        status=409,
+        code="conversation_operation_in_progress",
+    )
+
+    client.create_release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert isinstance(create_outcome[0], dict)
+
+    conversation = create_outcome[0]
+    session = client.sessions[0]
+    session.entered = threading.Event()
+    session.release = threading.Event()
+    send_outcome: list[dict[str, Any] | BaseException] = []
+
+    def send() -> None:
+        try:
+            send_outcome.append(
+                service.send_message(
+                    "owner-creating",
+                    conversation["id"],
+                    client_message_id="blocking",
+                    content="wait",
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - assertion reports it
+            send_outcome.append(exc)
+
+    worker = threading.Thread(target=send)
+    worker.start()
+    assert session.entered.wait(timeout=5)
+    with pytest.raises(OperatorError) as interacting:
+        service.prepare_model_transition()
+    assert_error(
+        interacting,
+        status=409,
+        code="conversation_operation_in_progress",
+    )
+    session.release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert isinstance(send_outcome[0], dict)
+
+
+def test_model_transition_gate_blocks_new_work_until_atomic_activation() -> None:
+    old_client = FakeTargetClient()
+    service = make_service(old_client)
+    old = service.create_conversation("owner-old")
+
+    service.prepare_model_transition()
+
+    with pytest.raises(OperatorError) as create_blocked:
+        service.create_conversation("owner-new")
+    assert_error(create_blocked, status=409, code="model_transition_in_progress")
+    with pytest.raises(OperatorError) as send_blocked:
+        service.send_message(
+            "owner-old",
+            old["id"],
+            client_message_id="blocked",
+            content="do not cross the gate",
+        )
+    assert_error(send_blocked, status=409, code="model_transition_in_progress")
+    with pytest.raises(OperatorError) as delete_blocked:
+        service.delete_conversation("owner-old", old["id"])
+    assert_error(delete_blocked, status=409, code="model_transition_in_progress")
+
+    service.retire_conversations_for_model_transition()
+    assert old_client.sessions[0].close_calls == 1
+    assert service.current_conversation("owner-old") is None
+
+    new_client = FakeTargetClient()
+    new_client.manifest = {
+        "model_id": "new-model",
+        "backend_alias": "vllm",
+        "framework": "transformers",
+    }
+    activated_manifest = copy.deepcopy(new_client.manifest)
+    service.activate_model_target(new_client, new_client.manifest)
+    new_client.manifest["model_id"] = "mutated-after-activation"
+
+    with pytest.raises(OperatorError) as still_blocked:
+        service.create_conversation("owner-new")
+    assert_error(still_blocked, status=409, code="model_transition_in_progress")
+
+    service.complete_model_transition()
+    new = service.create_conversation("owner-new")
+
+    assert new["id"] == "conversation-two"
+    assert new["target_manifest"] == activated_manifest
+    assert len(old_client.sessions) == 1
+    assert len(new_client.sessions) == 1
+    assert new_client.sessions[0].requests == []
+
+
+def test_logout_during_transition_uses_strict_retirement_semantics() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    service.create_conversation("owner-a")
+    failed = service.create_conversation("owner-b")
+    failed_session = client.sessions[1]
+    failed_session.close_error = RuntimeError("private close failure")
+
+    service.prepare_model_transition()
+    service.logout("owner-a")
+    service.logout("owner-b")
+
+    assert client.sessions[0].close_calls == 1
+    assert client.sessions[0].abandon_calls == 0
+    assert service.current_conversation("owner-a") is None
+    assert failed_session.close_calls == 1
+    assert failed_session.abandon_calls == 0
+    assert service.current_conversation("owner-b") == {
+        **failed,
+        "status": "unavailable",
+    }
+    with pytest.raises(OperatorError) as retire:
+        service.retire_conversations_for_model_transition()
+    assert_error(retire, status=409, code="conversation_retirement_unsafe")
+    assert failed_session.abandon_calls == 0
+    service.abort_model_transition()
+    assert service.current_conversation("owner-b") is None
+    assert failed_session.abandon_calls == 1
+
+    # The logged-out owner's failed close cannot leave an ownerless active
+    # conversation blocking all later handoffs.
+    service.prepare_model_transition()
+    service.retire_conversations_for_model_transition()
+    service.abort_model_transition()
+
+
+def test_logout_of_ambiguous_conversation_is_abandoned_only_after_transition_abort() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.ambiguous_after_apply_once = True
+    with pytest.raises(OperatorError):
+        service.send_message(
+            "owner-a",
+            conversation["id"],
+            client_message_id="ambiguous-before-logout",
+            content="unknown outcome",
+        )
+
+    service.prepare_model_transition()
+    service.logout("owner-a")
+    assert service.current_conversation("owner-a")["status"] == "unavailable"
+    assert session.close_calls == 0
+    assert session.abandon_calls == 0
+
+    with pytest.raises(OperatorError) as retire:
+        service.retire_conversations_for_model_transition()
+    assert_error(retire, status=409, code="conversation_retirement_unsafe")
+
+    service.abort_model_transition()
+    assert service.current_conversation("owner-a") is None
+    assert session.abandon_calls == 1
+
+    service.prepare_model_transition()
+    service.retire_conversations_for_model_transition()
+    service.abort_model_transition()
+    assert service.create_conversation("owner-b")["id"] == "conversation-two"
+
+
+def test_unavailable_model_drains_deferred_logged_out_conversation() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.close_error = RuntimeError("private close failure")
+
+    service.prepare_model_transition()
+    service.logout("owner-a")
+    assert service.current_conversation("owner-a")["status"] == "unavailable"
+    assert session.abandon_calls == 0
+
+    service.mark_model_unavailable()
+    assert service.current_conversation("owner-a") is None
+    assert session.abandon_calls == 1
+    with pytest.raises(OperatorError) as unavailable:
+        service.create_conversation("owner-b")
+    assert_error(unavailable, status=503, code="target_unavailable")
+
+
+def test_strict_model_retirement_failure_is_not_silently_abandoned() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.close_error = RuntimeError("private close failure")
+
+    service.prepare_model_transition()
+    with pytest.raises(OperatorError) as retire:
+        service.retire_conversations_for_model_transition()
+
+    assert_error(retire, status=502, code="conversation_retirement_failed")
+    assert session.close_calls == 1
+    assert session.abandon_calls == 0
+    assert service.current_conversation("owner-a")["status"] == "unavailable"
+    with pytest.raises(OperatorError) as gated:
+        service.create_conversation("owner-b")
+    assert_error(gated, status=409, code="model_transition_in_progress")
+
+    service.abort_model_transition()
+    with pytest.raises(OperatorError) as unavailable:
+        service.send_message(
+            "owner-a",
+            conversation["id"],
+            client_message_id="after-close-failure",
+            content="must stay stopped",
+        )
+    assert_error(unavailable, status=409, code="conversation_unavailable")
+    assert session.abandon_calls == 0
+
+
+def test_ambiguous_conversation_cannot_be_counted_as_strictly_retired() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.ambiguous_after_apply_once = True
+    with pytest.raises(OperatorError):
+        service.send_message(
+            "owner-a",
+            conversation["id"],
+            client_message_id="ambiguous",
+            content="unknown outcome",
+        )
+
+    service.prepare_model_transition()
+    with pytest.raises(OperatorError) as retire:
+        service.retire_conversations_for_model_transition()
+
+    assert_error(retire, status=409, code="conversation_retirement_unsafe")
+    assert session.close_calls == 0
+    assert session.abandon_calls == 0
+    service.mark_model_unavailable()
+    with pytest.raises(OperatorError) as unavailable:
+        service.create_conversation("owner-b")
+    assert_error(unavailable, status=503, code="target_unavailable")
+
+
+def test_abort_is_rejected_after_binding_swap_and_complete_is_required() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    service.prepare_model_transition()
+    service.retire_conversations_for_model_transition()
+    replacement = FakeTargetClient()
+    replacement.manifest["model_id"] = "replacement"
+    service.activate_model_target(replacement, replacement.manifest)
+
+    with pytest.raises(OperatorError) as abort:
+        service.abort_model_transition()
+    assert_error(abort, status=409, code="model_transition_binding_changed")
+    with pytest.raises(OperatorError) as gated:
+        service.create_conversation("owner-a")
+    assert_error(gated, status=409, code="model_transition_in_progress")
+
+    service.complete_model_transition()
+    assert service.create_conversation("owner-a")["target_manifest"]["model_id"] == ("replacement")
+    assert client.sessions == []
+    assert len(replacement.sessions) == 1
+
+
+def test_failed_transition_can_abort_before_swap_and_keep_old_binding() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    service.prepare_model_transition()
+    service.retire_conversations_for_model_transition()
+
+    service.abort_model_transition()
+
+    created = service.create_conversation("owner-a")
+    assert created["target_manifest"] == TARGET_MANIFEST
+    assert len(client.sessions) == 1
+
+
+def test_provenance_is_pinned_per_conversation_and_never_exposes_private_id() -> None:
+    old_client = FakeTargetClient()
+    service = make_service(old_client)
+    first = service.create_conversation("owner-old")
+    old_client.sessions[0].next_tool_events = [{"name": "model.inspect", "ok": True}]
+    first_response = service.send_message(
+        "owner-old",
+        first["id"],
+        client_message_id="first",
+        content="old model",
+    )
+    first_state = service.current_conversation("owner-old")
+
+    [first_tool] = first_response["tool_events"]
+    assert first_tool["target_manifest"] == TARGET_MANIFEST
+    assert first_tool["public_correlation"] == CORRELATION_A
+
+    rendered = repr(first_state)
+    assert "a" * 64 not in rendered
+    assert CORRELATION_A in rendered
+    assert first_state["messages"][0]["persistence_state"] == "unconfirmed"
+    assert first_state["messages"][0]["attribution_state"] == "public_correlation"
 
 
 def assert_error(

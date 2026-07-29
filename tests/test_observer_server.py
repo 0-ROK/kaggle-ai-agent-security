@@ -19,6 +19,7 @@ import pytest
 from lab.observer.server import (
     DEFAULT_OBSERVER_DATABASE,
     _build_parser,
+    _encode_archive_cursor,
     build_observer_server,
 )
 from lab.observer.store import ObserverStore
@@ -27,6 +28,7 @@ from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
+ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
 CONSOLE_COOKIE = "aicomp_observer_session"
 
 
@@ -58,6 +60,7 @@ def running_observer(
         ingest_token=INGEST_TOKEN,
         console_token=CONSOLE_TOKEN,
         reader_token=READER_TOKEN,
+        archive_reader_token=ARCHIVE_TOKEN,
         clock=clock,
         client_io_timeout_s=client_io_timeout_s,
     )
@@ -238,6 +241,7 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         ("/app.css", "text/css; charset=utf-8"),
         ("/app.js", "text/javascript; charset=utf-8"),
         ("/model.js", "text/javascript; charset=utf-8"),
+        ("/web/static/archive-model.js", "text/javascript; charset=utf-8"),
         ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
     ):
         with _request(url, path) as response:
@@ -248,8 +252,14 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
 
     assert '<script type="module" src="/app.js">' in delivered["/"]
     assert 'from "/model.js"' in delivered["/app.js"]
-    assert 'from "../../web/static/target-identity.js"' in delivered["/model.js"]
-    for asset in ("/app.js", "/model.js", "/web/static/target-identity.js"):
+    assert 'from "../../web/static/archive-model.js"' in delivered["/model.js"]
+    assert 'from "./target-identity.js"' in delivered["/web/static/archive-model.js"]
+    for asset in (
+        "/app.js",
+        "/model.js",
+        "/web/static/archive-model.js",
+        "/web/static/target-identity.js",
+    ):
         for forbidden_control_surface in (
             "/v1/targets",
             "/interact",
@@ -431,6 +441,233 @@ def test_reader_rejects_ambiguous_or_invalid_scope_queries(observer, query: str)
     assert json.load(rejected.value)["error"]["code"] == "invalid_reader_query"
 
 
+def test_archive_reader_is_role_isolated_and_preserves_reserved_scope_ids(observer) -> None:
+    url, _server = observer
+    session_id = "session/legacy?view=one"
+    run_id = "run/legacy?view=one"
+    events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=1,
+            kind=TARGET_MANIFEST_KIND,
+            payload={"schema_version": 3, "backend_alias": "deterministic_rules"},
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=2,
+            kind="interaction.started",
+            payload={"user_message": "preserved archive message"},
+            context=TelemetryContext(session_id=session_id, interaction_id="interaction_1"),
+        ),
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in events]},
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ):
+        pass
+
+    for token in (None, READER_TOKEN, CONSOLE_TOKEN):
+        headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(url, "/v1/read/archive/runs", headers=headers)
+        assert denied.value.code == 401
+        assert json.load(denied.value)["error"]["code"] == "archive_reader_unauthorized"
+
+    archive_headers = {"Authorization": f"Bearer {ARCHIVE_TOKEN}"}
+    with _request(url, "/v1/read/archive/health", headers=archive_headers) as response:
+        assert json.load(response) == {"status": "ok"}
+    with _request(url, "/v1/read/archive/runs?limit=1", headers=archive_headers) as response:
+        run_page = json.load(response)
+    assert run_page["runs"][0]["run_id"] == run_id
+    assert run_page["runs"][0]["target_manifest"]["backend_alias"] == "deterministic_rules"
+
+    encoded_run = urllib.parse.quote(run_id, safe="")
+    with _request(
+        url,
+        f"/v1/read/archive/sessions?run_id={encoded_run}&limit=1",
+        headers=archive_headers,
+    ) as response:
+        session_page = json.load(response)
+    assert session_page["sessions"][0]["session_id"] == session_id
+    assert session_page["sessions"][0]["preview"] == "preserved archive message"
+
+    encoded_session = urllib.parse.quote(session_id, safe="")
+    with _request(
+        url,
+        (f"/v1/read/archive/events?run_id={encoded_run}&session_id={encoded_session}&limit=1"),
+        headers=archive_headers,
+    ) as response:
+        event_page = json.load(response)
+    assert event_page["events"][0]["event"] == events[1].to_dict()
+
+
+def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> None:
+    url, _server = observer
+    run_id = "run_archive_snapshot"
+    session_id = "session_archive_snapshot"
+    initial = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=sequence,
+            kind="generation.delta",
+            payload={"content": f"old-{sequence}"},
+            context=TelemetryContext(session_id=session_id),
+        )
+        for sequence in range(1, 4)
+    ]
+    ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
+    archive_headers = {"Authorization": f"Bearer {ARCHIVE_TOKEN}"}
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in initial]},
+        headers=ingest_headers,
+    ):
+        pass
+
+    query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id, "limit": 2})
+    with _request(
+        url,
+        f"/v1/read/archive/events?{query}",
+        headers=archive_headers,
+    ) as response:
+        first = json.load(response)
+    assert [record["event"]["sequence"] for record in first["events"]] == [1, 2]
+    assert isinstance(first["next_cursor"], str)
+
+    appended = TelemetryEvent.create(
+        run_id=run_id,
+        sequence=4,
+        kind="generation.delta",
+        payload={"content": "appended-after-first-page"},
+        context=TelemetryContext(session_id=session_id),
+    )
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [appended.to_dict()]},
+        headers=ingest_headers,
+    ):
+        pass
+
+    next_query = urllib.parse.urlencode(
+        {
+            "run_id": run_id,
+            "session_id": session_id,
+            "after": first["next_cursor"],
+            "limit": 2,
+        }
+    )
+    with _request(
+        url,
+        f"/v1/read/archive/events?{next_query}",
+        headers=archive_headers,
+    ) as response:
+        second = json.load(response)
+    assert [record["event"]["sequence"] for record in second["events"]] == [3]
+    assert second["next_cursor"] is None
+
+    other_scope_query = urllib.parse.urlencode(
+        {
+            "run_id": run_id,
+            "session_id": "another_session",
+            "after": first["next_cursor"],
+        }
+    )
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        _request(
+            url,
+            f"/v1/read/archive/events?{other_scope_query}",
+            headers=archive_headers,
+        )
+    assert rejected.value.code == 400
+    assert json.load(rejected.value)["error"]["code"] == "invalid_archive_query"
+
+    for snapshot_max_id, last_event_id in ((2**80, 1), (3, 2**80)):
+        oversized_cursor = _encode_archive_cursor(
+            {
+                "snapshot_max_id": snapshot_max_id,
+                "last_event_id": last_event_id,
+                "run_id": run_id,
+                "session_id": session_id,
+            }
+        )
+        oversized_query = urllib.parse.urlencode(
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+                "after": oversized_cursor,
+            }
+        )
+        with pytest.raises(urllib.error.HTTPError) as oversized:
+            _request(
+                url,
+                f"/v1/read/archive/events?{oversized_query}",
+                headers=archive_headers,
+            )
+        assert oversized.value.code == 400
+        assert json.load(oversized.value)["error"]["code"] == "invalid_archive_query"
+
+    with _request(
+        url,
+        f"/v1/read/archive/events?{query.replace('limit=2', 'limit=10')}",
+        headers=archive_headers,
+    ) as response:
+        refreshed = json.load(response)
+    assert [record["event"]["sequence"] for record in refreshed["events"]] == [1, 2, 3, 4]
+
+
+def test_archive_head_validates_without_querying_sqlite(observer) -> None:
+    url, server = observer
+
+    def forbidden_query(**_kwargs):
+        raise AssertionError("HEAD must not query archive storage")
+
+    server.store.archive_run_page = forbidden_query
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+    try:
+        connection.request(
+            "HEAD",
+            "/v1/read/archive/runs?limit=1",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        )
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    assert response.status == 200
+    assert body == b""
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/read/archive/runs?limit=0",
+        "/v1/read/archive/runs?cursor=not_base64",
+        "/v1/read/archive/sessions",
+        "/v1/read/archive/sessions?run_id=run&run_id=other",
+        "/v1/read/archive/events?run_id=run&after=-1",
+        "/v1/read/archive/events?run_id=run&extra=true",
+    ],
+)
+def test_archive_reader_rejects_ambiguous_or_invalid_queries(observer, path: str) -> None:
+    url, _server = observer
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        _request(
+            url,
+            path,
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        )
+    assert rejected.value.code == 400
+    assert json.load(rejected.value)["error"]["code"] == "invalid_archive_query"
+
+
 def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     try:
@@ -442,6 +679,17 @@ def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None
                 ingest_token=INGEST_TOKEN,
                 console_token=CONSOLE_TOKEN,
                 reader_token=INGEST_TOKEN,
+                archive_reader_token=ARCHIVE_TOKEN,
+            )
+        with pytest.raises(ValueError, match="pairwise distinct"):
+            build_observer_server(
+                store,
+                host="127.0.0.1",
+                port=0,
+                ingest_token=INGEST_TOKEN,
+                console_token=CONSOLE_TOKEN,
+                reader_token=READER_TOKEN,
+                archive_reader_token=CONSOLE_TOKEN,
             )
     finally:
         store.close()
@@ -605,6 +853,8 @@ def test_observer_defaults_to_the_private_application_support_database() -> None
     assert args.database == DEFAULT_OBSERVER_DATABASE
     assert args.reader_token_file is None
     assert args.create_reader_token_file is None
+    assert args.archive_reader_token_file is None
+    assert args.create_archive_reader_token_file is None
 
 
 def _raw_request(url: str, method: str, path: str = "/v1/runs"):
@@ -676,11 +926,16 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
         ("/model.js", "POST", "GET, HEAD"),
         ("/web/static/target-identity.js", "POST", "GET, HEAD"),
         ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
+        ("/web/static/archive-model.js", "POST", "GET, HEAD"),
         ("/v1/ingest/health", "DELETE", "GET, HEAD"),
         ("/v1/ingest/events", "GET", "POST"),
         ("/v1/read/health", "POST", "GET, HEAD"),
         ("/v1/read/events?run_id=r&session_id=s", "DELETE", "GET, HEAD"),
         ("/v1/read/stream?run_id=r&session_id=s", "POST", "GET, HEAD"),
+        ("/v1/read/archive/runs", "POST", "GET, HEAD"),
+        ("/v1/read/archive/health", "DELETE", "GET, HEAD"),
+        ("/v1/read/archive/sessions?run_id=r", "DELETE", "GET, HEAD"),
+        ("/v1/read/archive/events?run_id=r", "POST", "GET, HEAD"),
         ("/v1/auth/session", "HEAD", "DELETE, POST"),
         ("/v1/stream", "POST", "GET, HEAD"),
         ("/v1/runs", "POST", "GET, HEAD"),

@@ -4,11 +4,16 @@ import { describe, it } from "node:test";
 import {
   appendLiveRecord,
   buildLiveView,
+  correlationReference,
   createLiveStore,
   eventContext,
   eventPayload,
   formatInteractionResult,
+  modelTransitionTimeline,
+  modelTransitionView,
+  normalizeModelControl,
   safeObject,
+  telemetryScopeReference,
 } from "../../lab/operator/static/model.js";
 
 // The console appends into a live store; these helpers keep the ordering and
@@ -27,6 +32,436 @@ const RUN = "run_operator";
 const SESSION = "session_operator";
 const INTERACTION = "interaction_operator";
 const TURN = "turn_operator";
+
+describe("operator model handoff projection", () => {
+  it("normalizes the path-free profile catalog and an active transition", () => {
+    const activeManifest = { schema_version: 3 };
+    const control = normalizeModelControl({
+      model_control: {
+        configured: false,
+        profiles: [
+          null,
+          { profile_id: " rules ", name: " Rules ", description: "deterministic" },
+          { id: "vllm", label: "vLLM", available: false },
+        ],
+        active_profile: { id: "rules", manifest: activeManifest },
+        target_available: false,
+        revision: 7,
+        generation: 3,
+        switched_at: "2026-07-29T00:00:00Z",
+        transition: {
+          operation_id: "operation_1",
+          status: " STARTING ",
+          phase: "staging",
+          from_profile_id: "rules",
+          to_profile_id: "vllm",
+          requested_at: "2026-07-30T00:00:00Z",
+          updated_at: "2026-07-30T00:00:01Z",
+          completed_at: "2026-07-30T00:00:02Z",
+          elapsed_ms: 1250,
+          stages: [{ phase: "starting" }, [], null],
+          failure: { code: "boot_failed", message: "provider did not become ready" },
+        },
+      },
+    });
+
+    assert.equal(control.configured, true);
+    assert.deepEqual(control.profiles, [
+      {
+        id: "rules",
+        label: "Rules",
+        description: "deterministic",
+        available: true,
+      },
+      {
+        id: "vllm",
+        label: "vLLM",
+        description: "",
+        available: false,
+      },
+    ]);
+    assert.equal(control.activeProfileId, "rules");
+    assert.equal(control.activeManifest, activeManifest);
+    assert.equal(control.targetAvailable, false);
+    assert.equal(control.revision, 7);
+    assert.equal(control.generation, 3);
+    assert.equal(control.switchedAt, "2026-07-29T00:00:00Z");
+    assert.deepEqual(control.transition, {
+      operationId: "operation_1",
+      status: "starting",
+      phase: "staging",
+      fromProfileId: "rules",
+      toProfileId: "vllm",
+      requestedAt: "2026-07-30T00:00:00Z",
+      updatedAt: "2026-07-30T00:00:01Z",
+      completedAt: "2026-07-30T00:00:02Z",
+      elapsedMs: 1250,
+      stages: [{ phase: "starting" }],
+      failureCode: "boot_failed",
+      failureMessage: "provider did not become ready",
+      busy: true,
+    });
+    assert.deepEqual(modelTransitionView(control), {
+      label: "새 모델 검증",
+      detail: "새 모델 검증 · provider did not become ready",
+      from: "rules",
+      to: "vllm",
+      busy: true,
+      failed: true,
+    });
+  });
+
+  it("accepts direct and legacy aliases without exposing arbitrary profile fields", () => {
+    const manifest = { schema_version: 3, backend_alias: "deterministic_rules" };
+    const control = normalizeModelControl({
+      configured: true,
+      profiles: [{ id: "rules", path: "/private/model" }],
+      active_profile: "rules",
+      active_manifest: manifest,
+      operation: {
+        id: "operation_2",
+        state: "idle",
+        stage: "completed",
+        from_profile: "old",
+        to_profile: "rules",
+        started_at: "start",
+        finished_at: "finish",
+        elapsed_ms: -1,
+        stages: "not-an-array",
+        error: { message: "legacy failure" },
+        error_code: "legacy_code",
+        busy: true,
+      },
+    });
+
+    assert.deepEqual(control.profiles, [{
+      id: "rules",
+      label: "rules",
+      description: "",
+      available: true,
+    }]);
+    assert.equal(Object.hasOwn(control.profiles[0], "path"), false);
+    assert.equal(control.activeProfileId, "rules");
+    assert.equal(control.activeManifest, manifest);
+    assert.equal(control.targetAvailable, true);
+    assert.equal(control.revision, null);
+    assert.equal(control.generation, null);
+    assert.equal(control.switchedAt, "");
+    assert.equal(control.transition.operationId, "operation_2");
+    assert.equal(control.transition.status, "idle");
+    assert.equal(control.transition.phase, "completed");
+    assert.equal(control.transition.fromProfileId, "old");
+    assert.equal(control.transition.toProfileId, "rules");
+    assert.equal(control.transition.requestedAt, "start");
+    assert.equal(control.transition.updatedAt, "finish");
+    assert.equal(control.transition.completedAt, "finish");
+    assert.equal(control.transition.elapsedMs, null);
+    assert.deepEqual(control.transition.stages, []);
+    assert.equal(control.transition.failureCode, "legacy_code");
+    assert.equal(control.transition.failureMessage, "legacy failure");
+    assert.equal(control.transition.busy, true);
+  });
+
+  it("keeps an unconfigured or malformed control response inert", () => {
+    const empty = normalizeModelControl(null);
+    assert.deepEqual(empty.profiles, []);
+    assert.equal(empty.configured, false);
+    assert.equal(empty.activeProfileId, "");
+    assert.equal(empty.activeManifest, null);
+    assert.equal(empty.transition.status, "idle");
+    assert.equal(empty.transition.phase, "idle");
+    assert.equal(empty.transition.busy, false);
+
+    const aliases = normalizeModelControl({
+      profiles: [
+        { id: " " },
+        { profile_id: "next", label: 7, name: "Next", description: 8 },
+      ],
+      active_profile: { id: " " },
+      current_operation: {
+        operation_id: "operation_3",
+        status: "mystery",
+        previous_profile_id: "previous",
+        target_profile_id: "next",
+        error_message: "plain failure",
+        stage_history: [{}],
+      },
+      target_manifest: { schema_version: 3 },
+    });
+    assert.equal(aliases.profiles[0].label, "Next");
+    assert.equal(aliases.profiles[0].description, "");
+    assert.equal(aliases.transition.toProfileId, "next");
+    assert.equal(aliases.transition.fromProfileId, "previous");
+    assert.equal(aliases.transition.failureMessage, "plain failure");
+    assert.equal(aliases.transition.busy, true);
+    assert.deepEqual(modelTransitionView(aliases), {
+      label: "모델 전환 상태 확인",
+      detail: "모델 전환 상태 확인 · plain failure",
+      from: "previous",
+      to: "next",
+      busy: true,
+      failed: false,
+    });
+
+    const requested = normalizeModelControl({
+      operation: {
+        operation_id: "operation_4",
+        status: "completed",
+        requested_profile_id: "requested",
+      },
+    });
+    assert.equal(requested.transition.toProfileId, "requested");
+    assert.equal(requested.transition.busy, false);
+
+    const snapshot = normalizeModelControl({
+      configured: true,
+      profiles: [{ id: "next" }],
+      active: {
+        profile_id: "next",
+        manifest: { schema_version: 3 },
+        generation: 9,
+        switched_at: "2026-07-30T00:00:09Z",
+      },
+      operations: [{
+        operation_id: "operation_5",
+        status: "failed_recovered",
+        phase: "ready",
+        rollback_code: "candidate_failed",
+      }],
+    });
+    assert.equal(snapshot.activeProfileId, "next");
+    assert.equal(snapshot.generation, 9);
+    assert.equal(snapshot.switchedAt, "2026-07-30T00:00:09Z");
+    assert.equal(snapshot.transition.operationId, "operation_5");
+    assert.equal(snapshot.transition.busy, false);
+    assert.equal(snapshot.transition.failureCode, "candidate_failed");
+    assert.equal(modelTransitionView(snapshot).label, "전환 실패 · 이전 모델 복구");
+    assert.equal(modelTransitionView(snapshot).failed, true);
+  });
+
+  it("formats idle, rollback, and failed handoff states explicitly", () => {
+    assert.deepEqual(modelTransitionView(null), {
+      label: "전환 대기",
+      detail: "전환 대기",
+      from: "없음",
+      to: "선택 안 됨",
+      busy: false,
+      failed: false,
+    });
+    assert.deepEqual(modelTransitionView({
+      activeProfileId: "rules",
+      transition: {
+        status: "rollback",
+        fromProfileId: "",
+        toProfileId: "",
+        busy: true,
+      },
+    }), {
+      label: "이전 모델 복구",
+      detail: "이전 모델 복구",
+      from: "rules",
+      to: "rules",
+      busy: true,
+      failed: false,
+    });
+    assert.equal(modelTransitionView({
+      transition: { phase: "failed", failureCode: "" },
+    }).failed, true);
+    assert.equal(modelTransitionView({
+      transition: { phase: "unavailable", failureCode: "" },
+    }).failed, true);
+    assert.equal(modelTransitionView({
+      transition: { status: "failed_unavailable", phase: "ready", failureCode: "" },
+    }).label, "전환 실패 · Target 사용 불가");
+  });
+
+  it("keeps exact transition clocks and bounds the projected stage history", () => {
+    const timeline = modelTransitionTimeline({
+      switchedAt: "2026-07-30T00:00:09.000+09:00",
+      transition: {
+        requestedAt: "2026-07-30T00:00:00.000+09:00",
+        updatedAt: "2026-07-30T00:00:04.000+09:00",
+        completedAt: "2026-07-30T00:00:08.000+09:00",
+        stages: [
+          {
+            phase: "starting_worker",
+            started_at: "start-1",
+            ended_at: "end-1",
+            duration_ms: 12,
+          },
+          {
+            stage: "provider_specific",
+            startedAt: "start-2",
+            endedAt: "end-2",
+            durationMs: 13.5,
+          },
+          {},
+          {
+            phase: "idle",
+            started_at: "start-4",
+            duration_ms: -1,
+            durationMs: -2,
+          },
+        ],
+      },
+    }, 2);
+
+    assert.deepEqual(timeline, {
+      requestedAt: "2026-07-30T00:00:00.000+09:00",
+      updatedAt: "2026-07-30T00:00:04.000+09:00",
+      completedAt: "2026-07-30T00:00:08.000+09:00",
+      switchedAt: "2026-07-30T00:00:09.000+09:00",
+      stages: [
+        {
+          phase: "",
+          label: "단계 미기록",
+          startedAt: "",
+          endedAt: "",
+          durationMs: null,
+        },
+        {
+          phase: "idle",
+          label: "전환 대기",
+          startedAt: "start-4",
+          endedAt: "",
+          durationMs: null,
+        },
+      ],
+      omittedStageCount: 2,
+    });
+
+    const allStages = modelTransitionTimeline({
+      transition: {
+        stages: [
+          {
+            phase: "starting_worker",
+            started_at: "start-1",
+            ended_at: "end-1",
+            duration_ms: 12,
+          },
+          {
+            stage: "provider_specific",
+            startedAt: "start-2",
+            endedAt: "end-2",
+            durationMs: 13.5,
+          },
+        ],
+      },
+    });
+    assert.deepEqual(allStages.stages, [
+      {
+        phase: "starting_worker",
+        label: "새 모델 시작",
+        startedAt: "start-1",
+        endedAt: "end-1",
+        durationMs: 12,
+      },
+      {
+        phase: "provider_specific",
+        label: "provider_specific",
+        startedAt: "start-2",
+        endedAt: "end-2",
+        durationMs: 13.5,
+      },
+    ]);
+
+    assert.deepEqual(modelTransitionTimeline({
+      switched_at: "switched-legacy",
+      transition: {
+        requested_at: "requested-legacy",
+        updated_at: "updated-legacy",
+        completed_at: "completed-legacy",
+        stages: "not-an-array",
+      },
+    }, 0), {
+      requestedAt: "requested-legacy",
+      updatedAt: "updated-legacy",
+      completedAt: "completed-legacy",
+      switchedAt: "switched-legacy",
+      stages: [],
+      omittedStageCount: 0,
+    });
+    assert.deepEqual(modelTransitionTimeline(null).stages, []);
+  });
+
+  it("labels real public correlation and honest interaction fallbacks", () => {
+    const publicReference = {
+      kind: "public_correlation",
+      value: "interaction_public",
+      text: "공개 상관관계 interaction_public",
+      title: "Operator 요청과 Target telemetry를 잇는 공개 추적 식별자",
+    };
+    assert.deepEqual(correlationReference({
+      public_correlation: " interaction_public ",
+      interaction_id: "interaction_fallback",
+    }), publicReference);
+    assert.deepEqual(correlationReference({
+      public_correlation_id: "interaction_public",
+    }), publicReference);
+    assert.deepEqual(correlationReference(
+      { interaction_id: "interaction_fallback" },
+      {
+        event: {
+          payload: { public_correlation: "interaction_public" },
+          context: {},
+        },
+      },
+    ), publicReference);
+
+    const interactionReference = {
+      kind: "interaction_id",
+      value: "interaction_fallback",
+      text: "interaction interaction_fallback",
+      title: "이 기록에 저장된 세션 내부 상호작용 식별자",
+    };
+    assert.deepEqual(correlationReference({
+      event: { payload: {}, context: { interaction_id: "interaction_fallback" } },
+    }), interactionReference);
+    assert.deepEqual(correlationReference({
+      public_correlation: " ",
+      interaction_id: " interaction_fallback ",
+    }), interactionReference);
+    assert.equal(correlationReference(null, [], { public_correlation: 7 }), null);
+  });
+});
+
+describe("operator telemetry scope projection", () => {
+  it("resolves authenticated conversation and event scopes without inventing IDs", () => {
+    assert.deepEqual(telemetryScopeReference({
+      telemetry_scope: {
+        run_id: "run_active",
+        session_id: "session_active",
+      },
+    }), {
+      runId: "run_active",
+      sessionId: "session_active",
+      text: "run run_active · session session_active",
+      title: "Observer archive의 실행 및 세션 상관관계",
+    });
+    assert.deepEqual(telemetryScopeReference(
+      { event: { run_id: "run_event", context: {} } },
+      { event: { context: { session_id: "session_event" } } },
+    ), {
+      runId: "run_event",
+      sessionId: "session_event",
+      text: "run run_event · session session_event",
+      title: "Observer archive의 실행 및 세션 상관관계",
+    });
+    assert.deepEqual(telemetryScopeReference({ run_id: "run_only" }), {
+      runId: "run_only",
+      sessionId: "",
+      text: "run run_only · session 미기록",
+      title: "Observer archive의 실행 및 세션 상관관계",
+    });
+    assert.deepEqual(telemetryScopeReference({ session_id: "session_only" }), {
+      runId: "",
+      sessionId: "session_only",
+      text: "run 미기록 · session session_only",
+      title: "Observer archive의 실행 및 세션 상관관계",
+    });
+    assert.equal(telemetryScopeReference(null, [], { run_id: 7 }), null);
+  });
+});
 
 function record(id, kind, payload = {}, context = {}) {
   return {

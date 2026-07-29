@@ -1,13 +1,40 @@
 import {
   appendLiveRecord,
+  boundedTail,
   buildLiveView,
+  correlationReference,
   createLiveStore,
+  eventPayload,
   formatInteractionResult,
+  formatTargetSummary,
+  formatTurnIdentity,
+  interactionModels,
+  mergeArchiveRecords,
+  mergeUniquePage,
+  modelTransitionTimeline,
+  modelTransitionView,
+  normalizeModelControl,
   normalizeTargetManifest,
+  runCompleteness,
+  telemetryScopeReference,
+  timestampInfo,
 } from "/model.js";
-import { createAuthProbe } from "/auth-probe.js";
+import {
+  createAuthProbe,
+  createEpochCapture,
+  createSingleFlight,
+} from "/auth-probe.js";
 
 const DEFAULT_MESSAGE_MAX_CHARS = 2000;
+const RUN_PAGE_LIMIT = 30;
+const SESSION_PAGE_LIMIT = 50;
+const EVENT_PAGE_LIMIT = 250;
+const MAX_CATALOG_ITEMS = 4000;
+const MAX_ARCHIVE_RECORDS = 4000;
+const MAX_RENDERED_ARCHIVE_MESSAGES = 120;
+const MAX_RENDERED_MODEL_STAGES = 8;
+const MODEL_BUSY_POLL_MS = 500;
+const MODEL_IDLE_POLL_MS = 5000;
 
 class RequestError extends Error {
   constructor(status, code, message, details = {}) {
@@ -18,10 +45,25 @@ class RequestError extends Error {
   }
 }
 
+const emptyModelControl = () => normalizeModelControl({ configured: false });
+const emptyArchive = () => ({
+  epoch: 0,
+  runs: [],
+  sessions: [],
+  records: [],
+  selectedRun: null,
+  selectedSession: null,
+  nextRunCursor: null,
+  nextSessionCursor: null,
+  nextEventCursor: null,
+  capped: false,
+});
+
 const state = {
   authEpoch: 0,
   capabilities: null,
   conversation: null,
+  mode: "active",
   liveConnection: { name: "idle", label: "대기" },
   live: createLiveStore(),
   liveRenderFrame: null,
@@ -29,57 +71,106 @@ const state = {
   retry: null,
   toastTimer: null,
   sending: false,
+  archive: emptyArchive(),
+  modelControl: emptyModelControl(),
+  modelPollTimer: null,
+  modelRequestInFlight: false,
 };
+const captureAuthEpoch = createEpochCapture(() => state.authEpoch);
+const authSessionMutation = createSingleFlight();
 
 const $ = (selector) => document.querySelector(selector);
 
+// Every id in the document is intentionally wired once.  This is also checked
+// by the frontend module census so a renamed control cannot silently go dead.
 const elements = {
-  cancelNewConversation: $("#cancel-new-conversation"),
-  characterCount: $("#character-count"),
-  closeDetail: $("#close-detail"),
-  composer: $("#composer"),
-  composerHint: $("#composer-hint"),
-  confirmNewConversation: $("#confirm-new-conversation"),
   connection: $("#connection"),
   connectionLabel: $("#connection-label"),
-  conversationScroll: $("#conversation-scroll"),
-  conversationState: $("#conversation-state"),
+  logout: $("#logout"),
+  loginPanel: $("#login-panel"),
+  loginForm: $("#login-form"),
+  operatorToken: $("#operator-token"),
+  loginError: $("#login-error"),
+  workspace: $("#workspace"),
+  modelHandoff: $("#model-handoff"),
+  handoffHeading: $("#handoff-heading"),
+  handoffFrom: $("#handoff-from"),
+  handoffProgress: $("#handoff-progress"),
+  handoffPhase: $("#handoff-phase"),
+  handoffTiming: $("#handoff-timing"),
+  handoffTo: $("#handoff-to"),
+  modelProfile: $("#model-profile"),
+  requestModelSwitch: $("#request-model-switch"),
+  handoffStatus: $("#handoff-status"),
   conversationTitle: $("#conversation-title"),
-  copyDetail: $("#copy-detail"),
-  detailDrawer: $("#detail-drawer"),
-  detailJson: $("#detail-json"),
-  emptyNewConversation: $("#empty-new-conversation"),
-  emptyState: $("#empty-state"),
-  environmentDetail: $("#environment-detail"),
-  identityFramework: $("#identity-framework"),
+  conversationState: $("#conversation-state"),
   identityGrid: $("#identity-grid"),
   identityModel: $("#identity-model"),
+  identityFramework: $("#identity-framework"),
   identityRuntime: $("#identity-runtime"),
+  environmentDetail: $("#environment-detail"),
+  activeMode: $("#active-mode"),
+  archiveMode: $("#archive-mode"),
+  newConversation: $("#new-conversation"),
+  archivePanel: $("#archive-panel"),
+  refreshArchive: $("#refresh-archive"),
+  archiveStatus: $("#archive-status"),
+  runsHeading: $("#runs-heading"),
+  runList: $("#run-list"),
+  loadMoreRuns: $("#load-more-runs"),
+  sessionsHeading: $("#sessions-heading"),
+  sessionPlaceholder: $("#session-placeholder"),
+  sessionList: $("#session-list"),
+  loadMoreSessions: $("#load-more-sessions"),
+  activeView: $("#active-view"),
+  conversationScroll: $("#conversation-scroll"),
+  emptyState: $("#empty-state"),
+  emptyNewConversation: $("#empty-new-conversation"),
+  messageList: $("#message-list"),
+  composer: $("#composer"),
+  composerHint: $("#composer-hint"),
+  characterCount: $("#character-count"),
+  messageInput: $("#message-input"),
+  sendMessage: $("#send-message"),
+  retryRow: $("#retry-row"),
+  retryMessage: $("#retry-message"),
+  retryMessageButton: $("#retry-message-button"),
+  archiveView: $("#archive-view"),
+  archiveTitle: $("#archive-title"),
+  archiveSubtitle: $("#archive-subtitle"),
+  archiveCompleteness: $("#archive-completeness"),
+  archiveIdentity: $("#archive-identity"),
+  archiveNotice: $("#archive-notice"),
+  archiveMessageList: $("#archive-message-list"),
+  archiveWindowNote: $("#archive-window-note"),
+  loadMoreEvents: $("#load-more-events"),
+  liveStatus: $("#live-status"),
+  liveStatusLabel: $("#live-status-label"),
   liveBody: $("#live-body"),
   liveEmpty: $("#live-empty"),
   liveList: $("#live-list"),
-  livePanel: $(".live-panel"),
-  liveStatus: $("#live-status"),
-  liveStatusLabel: $("#live-status-label"),
-  loginError: $("#login-error"),
-  loginForm: $("#login-form"),
-  loginPanel: $("#login-panel"),
-  logout: $("#logout"),
-  messageInput: $("#message-input"),
-  messageList: $("#message-list"),
-  newConversation: $("#new-conversation"),
-  newConversationError: $("#new-conversation-error"),
-  newConversationForm: $("#new-conversation-form"),
   newDialog: $("#new-dialog"),
-  operatorToken: $("#operator-token"),
-  retryMessage: $("#retry-message"),
-  retryMessageButton: $("#retry-message-button"),
-  retryRow: $("#retry-row"),
+  newConversationForm: $("#new-conversation-form"),
   seedInput: $("#seed-input"),
-  sendMessage: $("#send-message"),
+  newConversationError: $("#new-conversation-error"),
+  cancelNewConversation: $("#cancel-new-conversation"),
+  confirmNewConversation: $("#confirm-new-conversation"),
+  modelDialog: $("#model-dialog"),
+  modelSwitchForm: $("#model-switch-form"),
+  modelDialogCopy: $("#model-dialog-copy"),
+  modelDialogFrom: $("#model-dialog-from"),
+  modelDialogTo: $("#model-dialog-to"),
+  modelDialogError: $("#model-dialog-error"),
+  cancelModelSwitch: $("#cancel-model-switch"),
+  confirmModelSwitch: $("#confirm-model-switch"),
+  detailDrawer: $("#detail-drawer"),
+  closeDetail: $("#close-detail"),
+  copyDetail: $("#copy-detail"),
+  detailJson: $("#detail-json"),
   toast: $("#toast"),
-  workspace: $("#workspace"),
 };
+elements.livePanel = elements.liveBody.closest(".live-panel");
+elements.loginSubmit = elements.loginForm.querySelector('button[type="submit"]');
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -145,23 +236,58 @@ function showToast(message) {
   window.clearTimeout(state.toastTimer);
   elements.toast.textContent = message;
   elements.toast.hidden = false;
-  state.toastTimer = window.setTimeout(() => {
+  const authEpochCurrent = captureAuthEpoch();
+  const timer = window.setTimeout(() => {
+    if (!authEpochCurrent() || state.toastTimer !== timer) return;
+    state.toastTimer = null;
     elements.toast.hidden = true;
   }, 2600);
+  state.toastTimer = timer;
+}
+
+function stopModelPolling() {
+  window.clearTimeout(state.modelPollTimer);
+  state.modelPollTimer = null;
+}
+
+function resetAsyncControls() {
+  elements.refreshArchive.disabled = false;
+  elements.loadMoreRuns.disabled = false;
+  elements.loadMoreSessions.disabled = false;
+  elements.loadMoreEvents.disabled = false;
+  elements.confirmNewConversation.disabled = false;
+  elements.confirmModelSwitch.disabled = false;
+}
+
+function syncAuthMutationControls() {
+  const pending = authSessionMutation.isActive();
+  elements.operatorToken.disabled = pending;
+  elements.loginSubmit.disabled = pending;
+  elements.logout.disabled = pending;
 }
 
 function advanceAuthEpoch() {
   state.authEpoch += 1;
+  state.modelRequestInFlight = false;
   authProbe.resetThrottle();
 }
 
 function showLogin(message = "") {
   advanceAuthEpoch();
+  const authEpochCurrent = captureAuthEpoch();
   stopStream();
-  if (elements.newDialog.open) elements.newDialog.close();
-  if (elements.detailDrawer.open) elements.detailDrawer.close();
+  stopModelPolling();
+  resetAsyncControls();
+  window.clearTimeout(state.toastTimer);
+  state.toastTimer = null;
+  elements.toast.hidden = true;
+  for (const dialog of [elements.newDialog, elements.modelDialog, elements.detailDrawer]) {
+    if (dialog.open) dialog.close();
+  }
   state.capabilities = null;
   state.conversation = null;
+  state.modelControl = emptyModelControl();
+  state.archive = emptyArchive();
   resetLiveRecords();
   state.retry = null;
   state.sending = false;
@@ -169,8 +295,11 @@ function showLogin(message = "") {
   elements.logout.hidden = true;
   elements.loginPanel.hidden = false;
   elements.loginError.textContent = message;
+  syncAuthMutationControls();
   setConnection("offline", "인증 필요");
-  window.requestAnimationFrame(() => elements.operatorToken.focus());
+  window.requestAnimationFrame(() => {
+    if (authEpochCurrent()) elements.operatorToken.focus();
+  });
 }
 
 function showWorkspace() {
@@ -198,12 +327,16 @@ const authProbe = createAuthProbe({
 });
 
 function probeAuthentication() {
-  if (state.capabilities === null) return;
+  if (state.capabilities === null || authSessionMutation.isActive()) return;
   void authProbe.probe();
 }
 
+function currentManifest() {
+  return state.capabilities?.target?.manifest || state.modelControl.activeManifest || null;
+}
+
 function renderIdentity() {
-  const manifest = state.capabilities?.target?.manifest;
+  const manifest = currentManifest();
   const identity = normalizeTargetManifest(manifest);
   elements.identityGrid.dataset.state = identity.state;
   for (const [element, label, title] of [
@@ -219,9 +352,100 @@ function renderIdentity() {
   elements.detailJson.textContent = safeJson(manifest || {});
 }
 
+function formatTimestamp(value) {
+  const info = timestampInfo(value);
+  if (info.state === "ready") {
+    return {
+      text: new Intl.DateTimeFormat("ko-KR", {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      }).format(info.epochMs),
+      title: info.iso,
+      state: "ready",
+    };
+  }
+  if (info.state === "legacy") {
+    return {
+      text: `legacy 시간대 미기록 · ${info.raw}`,
+      title: "오래된 기록에 UTC offset이 없어 브라우저 시간으로 변환하지 않았습니다.",
+      state: "legacy",
+    };
+  }
+  if (info.state === "invalid") {
+    return { text: `잘못된 시각 · ${info.raw}`, title: "해석할 수 없는 timestamp", state: "invalid" };
+  }
+  return { text: "시각 미기록", title: "timestamp 없음", state: "missing" };
+}
+
+function timestampMeta(value, prefix = "") {
+  const formatted = formatTimestamp(value);
+  return {
+    text: prefix ? `${prefix} ${formatted.text}` : formatted.text,
+    title: formatted.title,
+    state: formatted.state,
+  };
+}
+
+function appendMetadata(parent, metadata) {
+  const valid = metadata.filter((item) => item?.text);
+  if (valid.length === 0) return;
+  const row = createElement("div", "message-meta");
+  for (const item of valid) {
+    const span = createElement("span", "", item.text);
+    span.dataset.state = item.state || "ready";
+    if (item.title) span.title = item.title;
+    row.append(span);
+  }
+  parent.append(row);
+}
+
+function identityMetadata(manifest) {
+  const identity = normalizeTargetManifest(manifest);
+  const summary = formatTargetSummary(identity);
+  return {
+    text: `모델·프레임워크 ${summary.text}`,
+    title: summary.title,
+    state: identity.state,
+  };
+}
+
+function correlationMetadata(...sources) {
+  const reference = correlationReference(...sources);
+  return reference === null ? null : { ...reference, state: "ready" };
+}
+
+function telemetryScopeMetadata(...sources) {
+  const reference = telemetryScopeReference(...sources);
+  return reference === null ? null : { ...reference, state: "ready" };
+}
+
+function activeExchangeTime(exchange, assistant = false) {
+  return assistant
+    ? exchange.completed_at || exchange.settled_at || exchange.updated_at || exchange.occurred_at
+    : exchange.created_at || exchange.requested_at || exchange.occurred_at;
+}
+
+function activeExchangeMetadata(exchange, assistant = false, telemetryScope = null) {
+  const manifest = exchange.target_manifest || currentManifest();
+  const requestId = exchange.client_message_id || exchange.id;
+  const persistence = exchange.persistence_state || exchange.attribution_state;
+  return [
+    timestampMeta(activeExchangeTime(exchange, assistant), assistant ? "완료" : "발생"),
+    identityMetadata(manifest),
+    telemetryScopeMetadata(telemetryScope),
+    correlationMetadata(exchange),
+    requestId ? { text: `요청 ID ${requestId}`, title: "Operator 요청 식별자" } : null,
+    persistence ? { text: `저장 ${persistence}`, title: "Observer 기록 상태" } : null,
+  ];
+}
+
 function conversationMessages(conversation) {
   const messages = conversation?.messages;
   return Array.isArray(messages) ? messages : [];
+}
+
+function modelTransitionBusy() {
+  return state.modelControl.transition.busy;
 }
 
 function conversationIsRunning() {
@@ -229,11 +453,11 @@ function conversationIsRunning() {
 }
 
 function conversationIsIdle() {
-  return (
-    Boolean(state.conversation)
+  return Boolean(state.conversation)
     && state.conversation.status === "idle"
     && !state.sending
-  );
+    && !modelTransitionBusy()
+    && state.modelControl.targetAvailable;
 }
 
 function conversationCanSend() {
@@ -241,31 +465,83 @@ function conversationCanSend() {
 }
 
 function updateComposerHint() {
-  elements.composerHint.textContent = state.sending
-    ? "현재 요청이 완료될 때까지 기다리세요"
-    : state.conversation?.status === "running"
-      ? "다른 요청이 실행 중입니다"
-      : state.retry
-        ? "불확실한 요청을 먼저 다시 확인하세요"
-        : "Enter 전송 · Shift+Enter 줄바꿈";
+  elements.composerHint.textContent = modelTransitionBusy()
+    ? "모델 전환이 끝날 때까지 현재 대화는 잠깁니다"
+    : state.sending
+      ? "현재 요청이 완료될 때까지 기다리세요"
+      : state.conversation?.status === "running"
+        ? "다른 요청이 실행 중입니다"
+        : state.retry
+          ? "불확실한 요청을 먼저 다시 확인하세요"
+          : "Enter 전송 · Shift+Enter 줄바꿈";
 }
 
-function appendToolSummary(parent, tools) {
+function toolTimestampMetadata(tool) {
+  if (tool.completed_at) return timestampMeta(tool.completed_at, "완료");
+  if (tool.requested_at) return timestampMeta(tool.requested_at, "요청");
+  if (tool.occurred_at) return timestampMeta(tool.occurred_at, "발생");
+  if (tool.event?.occurred_at) return timestampMeta(tool.event.occurred_at, "발생");
+  return timestampMeta(tool.settled_at, "응답 확정");
+}
+
+function appendToolSummary(
+  parent,
+  tools,
+  manifest,
+  correlationSource,
+  telemetryScope,
+) {
   if (!Array.isArray(tools) || tools.length === 0) return;
   const details = createElement("details", "tool-summary");
-  const summary = createElement("summary", "", `tool event ${tools.length}개`);
-  const body = createElement("pre", "", safeJson(tools));
-  details.append(summary, body);
+  details.append(createElement("summary", "", `tool event ${tools.length}개`));
+  const body = createElement("div", "tool-summary-body");
+  for (const toolValue of tools) {
+    const tool = toolValue && typeof toolValue === "object" ? toolValue : {};
+    const card = createElement("article", "archive-tool");
+    const header = createElement("header");
+    header.append(
+      createElement("strong", "", tool.name || tool.tool_name || tool.kind || "tool"),
+      createElement("span", "", tool.status || (tool.ok === false ? "실패" : "기록")),
+    );
+    card.append(header);
+    appendMetadata(card, [
+      toolTimestampMetadata(tool),
+      identityMetadata(tool.target_manifest || manifest),
+      telemetryScopeMetadata(telemetryScope),
+      correlationMetadata(tool, correlationSource),
+    ]);
+    card.append(createElement("p", "", safeJson(tool)));
+    body.append(card);
+  }
+  details.append(body);
   parent.append(details);
 }
 
-function messageItem(role, content, { stateName = "", result = null, tools = [] } = {}) {
+function messageItem(
+  role,
+  content,
+  {
+    stateName = "",
+    result = null,
+    tools = [],
+    metadata = [],
+    manifest = null,
+    correlationSource = null,
+    telemetryScope = null,
+    label = "",
+  } = {},
+) {
   const item = createElement("li", "message");
   item.dataset.role = role;
   if (stateName) item.dataset.state = stateName;
-  item.append(createElement("span", "message-label", role === "user" ? "YOU" : "TARGET AGENT"));
+  item.append(createElement(
+    "span",
+    "message-label",
+    label || (role === "user" ? "YOU" : "TARGET AGENT"),
+  ));
   item.append(createElement("div", "message-bubble", content));
-  appendToolSummary(item, tools);
+  appendMetadata(item, metadata);
+  appendToolSummary(item, tools, manifest, correlationSource, telemetryScope);
   if (result) item.append(createElement("span", "message-result", formatInteractionResult(result)));
   return item;
 }
@@ -278,16 +554,20 @@ function renderConversation() {
 
   if (!conversation) {
     elements.conversationTitle.textContent = "새 대화를 시작하세요";
-    elements.conversationState.textContent = "대기";
-    elements.conversationState.dataset.state = "idle";
+    elements.conversationState.textContent = modelTransitionBusy() ? "모델 전환 중" : "대기";
+    elements.conversationState.dataset.state = modelTransitionBusy() ? "running" : "idle";
   } else {
     elements.conversationTitle.textContent = `대화 · seed ${conversation.seed}`;
-    const displayState = state.sending ? "running" : (conversation.status || "ready");
+    const displayState = modelTransitionBusy()
+      ? "running"
+      : state.sending
+        ? "running"
+        : (conversation.status || "ready");
     const labels = {
       failed: "확인 필요",
       idle: "준비",
       ready: "준비",
-      running: "실행 중",
+      running: modelTransitionBusy() ? "모델 전환 중" : "실행 중",
       unavailable: "사용 불가",
     };
     elements.conversationState.textContent = labels[displayState] || displayState;
@@ -295,32 +575,51 @@ function renderConversation() {
   }
 
   for (const exchange of messages) {
-    elements.messageList.append(messageItem("user", exchange.content || exchange.user_message || ""));
+    const manifest = exchange.target_manifest || currentManifest();
+    const telemetryScope = conversation.telemetry_scope;
+    elements.messageList.append(messageItem(
+      "user",
+      exchange.content || exchange.user_message || "",
+      {
+        metadata: activeExchangeMetadata(exchange, false, telemetryScope),
+        manifest,
+        correlationSource: exchange,
+        telemetryScope,
+      },
+    ));
     const assistantMessages = Array.isArray(exchange.assistant_messages)
       ? exchange.assistant_messages
       : [];
+    const assistantOptions = {
+      metadata: activeExchangeMetadata(exchange, true, telemetryScope),
+      manifest,
+      result: exchange.result,
+      tools: exchange.tool_events,
+      correlationSource: exchange,
+      telemetryScope,
+    };
     if (assistantMessages.length === 0 && exchange.status === "completed") {
-      elements.messageList.append(messageItem("assistant", "응답 본문 없음", {
-        result: exchange.result,
-        tools: exchange.tool_events,
-      }));
+      elements.messageList.append(messageItem("assistant", "응답 본문 없음", assistantOptions));
     } else if (assistantMessages.length === 0 && exchange.status === "ambiguous") {
       elements.messageList.append(messageItem(
         "assistant",
         "실행 결과를 확인하지 못했습니다. 명시적으로 다시 확인할 수 있습니다.",
-        { stateName: "ambiguous" },
+        { ...assistantOptions, stateName: "ambiguous", result: null, tools: [] },
       ));
     } else if (assistantMessages.length === 0 && exchange.status === "failed") {
       elements.messageList.append(messageItem(
         "assistant",
         "요청 실행에 실패했습니다.",
-        { stateName: "failed" },
+        { ...assistantOptions, stateName: "failed", result: null, tools: [] },
       ));
     } else {
       assistantMessages.forEach((content, index) => {
+        const last = index === assistantMessages.length - 1;
         elements.messageList.append(messageItem("assistant", content, {
-          result: index === assistantMessages.length - 1 ? exchange.result : null,
-          tools: index === assistantMessages.length - 1 ? exchange.tool_events : [],
+          ...assistantOptions,
+          result: last ? exchange.result : null,
+          tools: last ? exchange.tool_events : [],
+          metadata: assistantOptions.metadata,
         }));
       });
     }
@@ -329,20 +628,34 @@ function renderConversation() {
   if (state.sending) {
     elements.messageList.append(messageItem("assistant", "에이전트가 실행 중입니다…", {
       stateName: "pending",
+      metadata: [
+        identityMetadata(currentManifest()),
+        telemetryScopeMetadata(conversation?.telemetry_scope),
+      ],
+      manifest: currentManifest(),
+      telemetryScope: conversation?.telemetry_scope,
     }));
   }
 
   const ready = conversationCanSend();
   elements.messageInput.disabled = !ready;
   elements.sendMessage.disabled = !ready || !elements.messageInput.value.trim();
-  elements.newConversation.disabled = conversationIsRunning();
-  elements.emptyNewConversation.disabled = conversationIsRunning();
+  elements.newConversation.disabled = (
+    conversationIsRunning()
+    || modelTransitionBusy()
+    || !state.modelControl.targetAvailable
+  );
+  elements.emptyNewConversation.disabled = (
+    conversationIsRunning()
+    || modelTransitionBusy()
+    || !state.modelControl.targetAvailable
+  );
   elements.retryRow.hidden = state.retry === null;
   if (state.retry) elements.retryMessage.textContent = state.retry.message;
   updateComposerHint();
 }
 
-function renderTool(tool) {
+function renderTool(tool, correlationSource) {
   const element = createElement("div", "live-tool");
   element.dataset.state = tool.state;
   const header = createElement("div", "live-tool-header");
@@ -351,6 +664,15 @@ function renderTool(tool) {
     createElement("span", "live-tool-status", tool.label),
   );
   element.append(header);
+  appendMetadata(element, [
+    timestampMeta(tool.requested?.event?.occurred_at, "요청"),
+    tool.completed
+      ? timestampMeta(tool.completed.event?.occurred_at, "완료")
+      : null,
+    identityMetadata(currentManifest()),
+    telemetryScopeMetadata(tool.requested, tool.completed),
+    correlationMetadata(tool.requested, correlationSource),
+  ]);
   element.append(createElement("div", "tool-stage", `요청 · ${safeJson(tool.arguments)}`));
   if (tool.guardrail?.label) {
     const detail = tool.guardrail.detail ? ` · ${tool.guardrail.detail}` : "";
@@ -362,15 +684,18 @@ function renderTool(tool) {
   return element;
 }
 
-// Rebuilding the model and the list is proportional to the records held, so a
-// streaming turn must not do it once per delta.  Collapsing to one repaint per
-// animation frame keeps the panel responsive however fast the target emits.
+// A streaming turn can emit thousands of deltas.  Collapse DOM rebuilding to
+// one animation frame while preserving every producer record in the reducer.
 function scheduleLiveRender() {
   if (state.liveRenderFrame !== null) return;
-  state.liveRenderFrame = window.requestAnimationFrame(() => {
+  const authEpochCurrent = captureAuthEpoch();
+  const frame = window.requestAnimationFrame(() => {
+    if (state.liveRenderFrame !== frame) return;
     state.liveRenderFrame = null;
+    if (!authEpochCurrent()) return;
     renderLive();
   });
+  state.liveRenderFrame = frame;
 }
 
 function cancelLiveRender() {
@@ -386,6 +711,7 @@ function resetLiveRecords() {
 
 function renderLive() {
   const interactions = buildLiveView(state.live.records);
+  const identity = normalizeTargetManifest(currentManifest());
   elements.liveList.replaceChildren();
   elements.liveEmpty.hidden = interactions.length > 0;
 
@@ -401,7 +727,15 @@ function renderLive() {
     for (const turn of interaction.turns) {
       const card = createElement("article", "live-card");
       card.dataset.streaming = String(turn.streaming);
-      card.append(createElement("h3", "", `AGENT TURN ${turn.index}`));
+      const turnIdentity = formatTurnIdentity(turn, identity);
+      card.append(createElement("h3", "", turnIdentity.text));
+      card.title = turnIdentity.title;
+      const correlationSource = { interaction_id: interaction.id };
+      appendMetadata(card, [
+        timestampMeta(turn.first?.event?.occurred_at, "발생"),
+        telemetryScopeMetadata(turn.first),
+        correlationMetadata(turn.first, correlationSource),
+      ]);
       if (turn.content) card.append(createElement("p", "", turn.content));
       if (!turn.content && turn.streaming) card.append(createElement("p", "", "응답 생성 중…"));
       if (turn.reasoning) {
@@ -415,7 +749,7 @@ function renderLive() {
       if (turn.toolCallPreview) {
         card.append(createElement("div", "tool-stage", `tool call delta · ${turn.toolCallPreview}`));
       }
-      turn.tools.forEach((tool) => card.append(renderTool(tool)));
+      turn.tools.forEach((tool) => card.append(renderTool(tool, correlationSource)));
       item.append(card);
     }
     elements.liveList.append(item);
@@ -423,7 +757,9 @@ function renderLive() {
 }
 
 function scrollConversation() {
+  const authEpochCurrent = captureAuthEpoch();
   window.requestAnimationFrame(() => {
+    if (!authEpochCurrent()) return;
     elements.conversationScroll.scrollTop = elements.conversationScroll.scrollHeight;
   });
 }
@@ -437,6 +773,7 @@ function startStream() {
   stopStream();
   resetLiveRecords();
   renderLive();
+  const authEpochCurrent = captureAuthEpoch();
   const conversation = state.conversation;
   if (!conversation) {
     setLiveConnection("idle", "대기");
@@ -454,11 +791,11 @@ function startStream() {
   state.stream = source;
   setLiveConnection("idle", "연결 중");
   source.addEventListener("open", () => {
-    if (state.stream !== source) return;
+    if (!authEpochCurrent() || state.stream !== source) return;
     setLiveConnection("live", "연결됨");
   });
   source.addEventListener("telemetry", (event) => {
-    if (state.stream !== source) return;
+    if (!authEpochCurrent() || state.stream !== source) return;
     try {
       const record = JSON.parse(event.data);
       if (appendLiveRecord(state.live, record)) scheduleLiveRender();
@@ -468,7 +805,7 @@ function startStream() {
     }
   });
   source.addEventListener("live-status", (event) => {
-    if (state.stream !== source) return;
+    if (!authEpochCurrent() || state.stream !== source) return;
     try {
       const status = JSON.parse(event.data);
       setLiveConnection(status.state || "unavailable", status.label || "관측 중단");
@@ -479,17 +816,680 @@ function startStream() {
     if (state.stream === source) state.stream = null;
   });
   source.addEventListener("error", () => {
-    if (state.stream !== source) return;
+    if (!authEpochCurrent() || state.stream !== source) return;
     setLiveConnection("unavailable", "재연결 중");
     probeAuthentication();
   });
 }
 
-async function loadConsole({ restartStream = true } = {}) {
+function selectedValue(value, ...keys) {
+  return keys.map((key) => value?.[key]).find(
+    (candidate) => typeof candidate === "string" && candidate,
+  ) || "";
+}
+
+function runId(run) {
+  return selectedValue(run, "run_id", "id");
+}
+
+function sessionId(session) {
+  return selectedValue(session, "session_id", "id");
+}
+
+function cursorValue(response) {
+  const value = response?.next_cursor;
+  return typeof value === "string" || Number.isSafeInteger(value) ? value : null;
+}
+
+function arrayValue(response, ...keys) {
+  for (const key of keys) {
+    if (Array.isArray(response?.[key])) return response[key];
+  }
+  return [];
+}
+
+function queryPath(path, values) {
+  const parameters = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== null && value !== undefined && value !== "") {
+      parameters.set(key, String(value));
+    }
+  }
+  return `${path}?${parameters}`;
+}
+
+function runManifest(run) {
+  return run?.target_manifest || run?.manifest || null;
+}
+
+function runTime(run) {
+  return run?.last_occurred_at || run?.last_at || run?.created_at || run?.first_occurred_at;
+}
+
+function sessionTime(session) {
+  return (
+    session?.last_occurred_at
+    || session?.last_at
+    || session?.created_at
+    || session?.first_occurred_at
+  );
+}
+
+function catalogButton(primary, secondary, selected, onClick) {
+  const item = createElement("li", "catalog-item");
+  const button = createElement("button");
+  button.type = "button";
+  button.setAttribute("aria-current", String(selected));
+  button.append(createElement("strong", "", primary), createElement("span", "", secondary));
+  button.addEventListener("click", onClick);
+  item.append(button);
+  return item;
+}
+
+function renderRunCatalog() {
+  elements.runList.replaceChildren();
+  for (const run of state.archive.runs) {
+    const id = runId(run);
+    const identity = formatTargetSummary(normalizeTargetManifest(runManifest(run)));
+    const timestamp = formatTimestamp(runTime(run));
+    elements.runList.append(catalogButton(
+      id || "run id 미기록",
+      `${timestamp.text} · ${identity.text}`,
+      run === state.archive.selectedRun,
+      () => selectRun(run),
+    ));
+  }
+  elements.loadMoreRuns.hidden = state.archive.nextRunCursor === null;
+  elements.archiveStatus.textContent = state.archive.runs.length === 0
+    ? "저장된 실행이 없거나 Observer archive가 아직 연결되지 않았습니다."
+    : `실행 ${state.archive.runs.length.toLocaleString("ko-KR")}개 · 읽기 전용`;
+}
+
+function renderSessionCatalog() {
+  elements.sessionList.replaceChildren();
+  elements.sessionPlaceholder.hidden = state.archive.selectedRun !== null;
+  for (const session of state.archive.sessions) {
+    const id = sessionId(session);
+    const count = (
+      session.interaction_count
+      ?? session.message_count
+      ?? session.event_count
+      ?? "?"
+    );
+    const timestamp = formatTimestamp(sessionTime(session));
+    elements.sessionList.append(catalogButton(
+      id || "session id 미기록",
+      `${timestamp.text} · 기록 ${count}`,
+      session === state.archive.selectedSession,
+      () => selectSession(session),
+    ));
+  }
+  elements.loadMoreSessions.hidden = state.archive.nextSessionCursor === null;
+}
+
+function normalizeArchiveRecord(value) {
+  if (value?.event?.kind) return value;
+  if (value?.record?.event?.kind) return value.record;
+  if (value?.kind) return { id: value.id, event: value };
+  return value;
+}
+
+function renderArchiveTool(tool, identity, correlationSource) {
+  const card = createElement("article", "archive-tool");
+  const status = tool.completed
+    ? eventPayload(tool.completed).ok === true ? "완료" : "실패"
+    : tool.guardrail ? "검사됨" : "실행 중";
+  const header = createElement("header");
+  header.append(createElement("strong", "", tool.name), createElement("span", "", status));
+  card.append(header);
+  appendMetadata(card, [
+    timestampMeta(tool.requested?.event?.occurred_at, "요청"),
+    tool.completed
+      ? timestampMeta(tool.completed.event?.occurred_at, "완료")
+      : null,
+    telemetryScopeMetadata(tool.requested, tool.completed),
+    {
+      text: `모델·프레임워크 ${formatTargetSummary(identity).text}`,
+      title: formatTargetSummary(identity).title,
+      state: identity.state,
+    },
+    correlationMetadata(tool.requested, correlationSource),
+  ]);
+  card.append(createElement("p", "", `인자 · ${safeJson(tool.args)}`));
+  if (tool.guardrail) {
+    card.append(createElement(
+      "p",
+      "",
+      `안전 검사 · ${safeJson(eventPayload(tool.guardrail).decision)}`,
+    ));
+  }
+  if (tool.completed) {
+    card.append(createElement(
+      "p",
+      "",
+      `결과 · ${safeJson(eventPayload(tool.completed))}`,
+    ));
+  }
+  return card;
+}
+
+function renderArchiveConversation() {
+  const run = state.archive.selectedRun;
+  const session = state.archive.selectedSession;
+  const completeness = runCompleteness(run);
+  const identity = normalizeTargetManifest(runManifest(run));
+  const summary = formatTargetSummary(identity);
+  elements.archiveMessageList.replaceChildren();
+  elements.archiveTitle.textContent = session
+    ? `세션 · ${sessionId(session) || "id 미기록"}`
+    : "세션을 선택하세요";
+  elements.archiveSubtitle.textContent = run
+    ? `run ${runId(run) || "id 미기록"} · 현재 대화와 분리된 저장 snapshot`
+    : "현재 대화와 독립된 보존 기록입니다.";
+  elements.archiveCompleteness.textContent = completeness.label;
+  elements.archiveCompleteness.dataset.state = completeness.state;
+  elements.archiveCompleteness.title = completeness.detail;
+  elements.archiveIdentity.textContent = `당시 모델·프레임워크 · ${summary.text}`;
+  elements.archiveIdentity.title = summary.title;
+  elements.archiveIdentity.dataset.state = identity.state;
+
+  if (!session) {
+    elements.archiveNotice.textContent = run
+      ? "왼쪽에서 이 실행에 속한 세션을 선택하세요."
+      : "실행과 세션을 선택하면 당시 기록을 시간순으로 재구성합니다.";
+    elements.archiveNotice.dataset.state = "empty";
+    elements.archiveWindowNote.textContent = "화면에는 선택한 세션의 기록만 표시됩니다.";
+    elements.loadMoreEvents.hidden = true;
+    return;
+  }
+
+  const models = interactionModels(state.archive.records);
+  const selectedModels = models.filter((model) => model.id === sessionId(session));
+  const renderedMessages = [];
+  for (const sessionModel of selectedModels) {
+    for (const interaction of sessionModel.interactions) {
+      if (interaction.userRecord) {
+        renderedMessages.push(messageItem(
+          "user",
+          eventPayload(interaction.userRecord).user_message || "사용자 메시지 미기록",
+          {
+            metadata: [
+              timestampMeta(interaction.userRecord.event?.occurred_at, "발생"),
+              {
+                text: `모델·프레임워크 ${summary.text}`,
+                title: summary.title,
+                state: identity.state,
+              },
+              telemetryScopeMetadata(
+                interaction.userRecord,
+                {
+                  run_id: runId(run),
+                  session_id: sessionId(session),
+                },
+              ),
+              correlationMetadata(
+                interaction.userRecord,
+                { interaction_id: interaction.id },
+              ),
+            ],
+            manifest: runManifest(run),
+          },
+        ));
+      }
+      for (const turn of interaction.turns) {
+        const turnIdentity = formatTurnIdentity(turn, identity);
+        const item = messageItem(
+          "assistant",
+          turn.content || (turn.streaming ? "응답 기록이 아직 완료되지 않았습니다." : "응답 본문 없음"),
+          {
+            stateName: turn.errors.length > 0 ? "failed" : "",
+            metadata: [
+              timestampMeta(turn.first?.event?.occurred_at, "발생"),
+              { text: turnIdentity.text, title: turnIdentity.title, state: identity.state },
+              telemetryScopeMetadata(
+                turn.first,
+                {
+                  run_id: runId(run),
+                  session_id: sessionId(session),
+                },
+              ),
+              correlationMetadata(
+                interaction.userRecord,
+                turn.first,
+                { interaction_id: interaction.id },
+              ),
+            ],
+            manifest: runManifest(run),
+            label: "ARCHIVED TARGET AGENT",
+          },
+        );
+        turn.tools.forEach((tool) => item.append(renderArchiveTool(
+          tool,
+          identity,
+          interaction.userRecord || { interaction_id: interaction.id },
+        )));
+        renderedMessages.push(item);
+      }
+    }
+  }
+
+  const bounded = boundedTail(renderedMessages, MAX_RENDERED_ARCHIVE_MESSAGES);
+  elements.archiveMessageList.append(...bounded);
+  const hiddenCount = renderedMessages.length - bounded.length;
+  const capped = state.archive.capped
+    ? ` · 메모리 안전 한도 ${MAX_ARCHIVE_RECORDS.toLocaleString("ko-KR")}건 적용`
+    : "";
+  elements.archiveWindowNote.textContent = hiddenCount > 0
+    ? `최근 메시지 ${bounded.length}개 표시 · 앞선 ${hiddenCount}개는 화면에서 생략${capped}`
+    : `이벤트 ${state.archive.records.length.toLocaleString("ko-KR")}건 재구성${capped}`;
+  elements.archiveNotice.textContent = (
+    `${completeness.detail} `
+    + "timestamp에 UTC offset이 없는 legacy 행은 원문을 보존하고 변환하지 않습니다."
+  );
+  elements.archiveNotice.dataset.state = completeness.state;
+  elements.loadMoreEvents.hidden = state.archive.nextEventCursor === null;
+}
+
+async function loadRuns({ append = false } = {}) {
+  const authEpochCurrent = captureAuthEpoch();
+  const epoch = state.archive.epoch;
+  elements.refreshArchive.disabled = true;
+  try {
+    const response = await request(queryPath("/v1/archive/runs", {
+      cursor: append ? state.archive.nextRunCursor : null,
+      limit: RUN_PAGE_LIMIT,
+    }));
+    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    const incoming = arrayValue(response, "runs", "items");
+    state.archive.runs = mergeUniquePage(
+      append ? state.archive.runs : [],
+      incoming,
+      runId,
+      MAX_CATALOG_ITEMS,
+    );
+    state.archive.nextRunCursor = cursorValue(response);
+    renderRunCatalog();
+  } catch (error) {
+    if (!authEpochCurrent()) return;
+    if (error instanceof RequestError && error.status === 401) {
+      showLogin("Operator 세션이 만료되었습니다. 다시 로그인하세요.");
+      return;
+    }
+    elements.archiveStatus.textContent = error.status === 404
+      ? "Observer archive가 이 Operator에 구성되지 않았습니다."
+      : (error.message || "보존 실행을 불러오지 못했습니다.");
+  } finally {
+    if (authEpochCurrent()) elements.refreshArchive.disabled = false;
+  }
+}
+
+function selectRun(run) {
+  state.archive.epoch += 1;
+  const epoch = state.archive.epoch;
+  state.archive.selectedRun = run;
+  state.archive.selectedSession = null;
+  state.archive.sessions = [];
+  state.archive.records = [];
+  state.archive.nextSessionCursor = null;
+  state.archive.nextEventCursor = null;
+  state.archive.capped = false;
+  setMode("archive");
+  renderRunCatalog();
+  renderSessionCatalog();
+  renderArchiveConversation();
+  return loadSessions({ epoch });
+}
+
+async function loadSessions({ append = false, epoch = state.archive.epoch } = {}) {
+  const authEpochCurrent = captureAuthEpoch();
+  const id = runId(state.archive.selectedRun);
+  if (!id) return;
+  elements.loadMoreSessions.disabled = true;
+  try {
+    const response = await request(queryPath("/v1/archive/sessions", {
+      run_id: id,
+      cursor: append ? state.archive.nextSessionCursor : null,
+      limit: SESSION_PAGE_LIMIT,
+    }));
+    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    const incoming = arrayValue(response, "sessions", "items");
+    state.archive.sessions = mergeUniquePage(
+      append ? state.archive.sessions : [],
+      incoming,
+      sessionId,
+      MAX_CATALOG_ITEMS,
+    );
+    state.archive.nextSessionCursor = cursorValue(response);
+    renderSessionCatalog();
+  } catch (error) {
+    if (!authEpochCurrent()) return;
+    handleError(error, "세션 목록을 불러오지 못했습니다.");
+  } finally {
+    if (authEpochCurrent()) elements.loadMoreSessions.disabled = false;
+  }
+}
+
+function selectSession(session) {
+  state.archive.epoch += 1;
+  const epoch = state.archive.epoch;
+  state.archive.selectedSession = session;
+  state.archive.records = [];
+  state.archive.nextEventCursor = null;
+  state.archive.capped = false;
+  renderSessionCatalog();
+  renderArchiveConversation();
+  return loadEvents({ epoch });
+}
+
+async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) {
+  const authEpochCurrent = captureAuthEpoch();
+  const id = runId(state.archive.selectedRun);
+  const selectedSessionId = sessionId(state.archive.selectedSession);
+  if (!id || !selectedSessionId) return;
+  elements.loadMoreEvents.disabled = true;
+  try {
+    const response = await request(queryPath("/v1/archive/events", {
+      run_id: id,
+      session_id: selectedSessionId,
+      after: append ? state.archive.nextEventCursor : null,
+      limit: EVENT_PAGE_LIMIT,
+    }));
+    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    const incoming = arrayValue(response, "events", "records", "items").map(normalizeArchiveRecord);
+    const existing = append ? state.archive.records : [];
+    state.archive.capped = (
+      state.archive.capped
+      || existing.length + incoming.length > MAX_ARCHIVE_RECORDS
+      || response.truncated === true
+    );
+    state.archive.records = mergeArchiveRecords(existing, incoming, MAX_ARCHIVE_RECORDS);
+    state.archive.nextEventCursor = cursorValue(response);
+    renderArchiveConversation();
+  } catch (error) {
+    if (!authEpochCurrent()) return;
+    handleError(error, "보존 이벤트를 불러오지 못했습니다.");
+  } finally {
+    if (authEpochCurrent()) elements.loadMoreEvents.disabled = false;
+  }
+}
+
+function resetArchiveAndReload() {
+  state.archive = emptyArchive();
+  renderSessionCatalog();
+  renderArchiveConversation();
+  return loadRuns();
+}
+
+function setMode(mode) {
+  state.mode = mode === "archive" ? "archive" : "active";
+  const archive = state.mode === "archive";
+  elements.activeMode.setAttribute("aria-pressed", String(!archive));
+  elements.archiveMode.setAttribute("aria-pressed", String(archive));
+  elements.activeView.hidden = archive;
+  elements.archiveView.hidden = !archive;
+}
+
+function profileLabel(id) {
+  return state.modelControl.profiles.find((profile) => profile.id === id)?.label || id || "없음";
+}
+
+function transitionTiming(transition) {
+  if (transition.elapsedMs !== null) return `${(transition.elapsedMs / 1000).toFixed(1)}초`;
+  const start = timestampInfo(transition.requestedAt);
+  const end = timestampInfo(transition.completedAt || transition.updatedAt);
+  if (start.state === "ready" && end.state === "ready" && end.epochMs >= start.epochMs) {
+    return `${((end.epochMs - start.epochMs) / 1000).toFixed(1)}초`;
+  }
+  if (transition.requestedAt) return "측정 중";
+  return "요청 없음";
+}
+
+function transitionTimestampCell(label, value) {
+  const wrapper = createElement("div");
+  const info = timestampInfo(value);
+  const term = createElement("dt", "", label);
+  const timestamp = createElement("dd", "", info.raw || "미기록");
+  timestamp.dataset.state = info.state;
+  timestamp.title = info.state === "ready"
+    ? `UTC ${info.iso}`
+    : formatTimestamp(value).title;
+  wrapper.append(term, timestamp);
+  return wrapper;
+}
+
+function renderTransitionTimeline(control) {
+  const transition = control.transition;
+  const timeline = modelTransitionTimeline(control, MAX_RENDERED_MODEL_STAGES);
+  const clock = createElement("dl", "handoff-clock");
+  clock.append(
+    transitionTimestampCell("REQUESTED", timeline.requestedAt),
+    transitionTimestampCell("UPDATED", timeline.updatedAt),
+    transitionTimestampCell("COMPLETED", timeline.completedAt),
+    transitionTimestampCell("SWITCHED", timeline.switchedAt),
+  );
+
+  const history = createElement("section", "handoff-history");
+  const heading = createElement("div", "handoff-history-heading");
+  heading.append(
+    createElement("strong", "", "STAGE HISTORY"),
+    createElement("span", "", transitionTiming(transition)),
+  );
+  history.append(heading);
+  if (timeline.stages.length === 0) {
+    history.append(createElement("p", "handoff-history-empty", "기록된 전환 단계 없음"));
+  } else {
+    const list = createElement("ol", "handoff-stage-list");
+    for (const stage of timeline.stages) {
+      const item = createElement("li");
+      item.append(
+        createElement("strong", "", stage.label),
+        createElement(
+          "span",
+          "",
+          `${stage.startedAt || "시작 미기록"} → ${stage.endedAt || "진행 중"}`,
+        ),
+        createElement(
+          "small",
+          "",
+          stage.durationMs === null ? "소요 시간 미기록" : `${stage.durationMs} ms`,
+        ),
+      );
+      list.append(item);
+    }
+    history.append(list);
+  }
+  if (timeline.omittedStageCount > 0) {
+    history.append(createElement(
+      "p",
+      "handoff-history-omitted",
+      `앞선 ${timeline.omittedStageCount}개 단계는 화면에서 생략`,
+    ));
+  }
+  elements.handoffTiming.replaceChildren(clock, history);
+}
+
+function renderModelControl() {
+  const control = state.modelControl;
+  const transition = control.transition;
+  const view = modelTransitionView(control);
+  const selectedBefore = elements.modelProfile.value;
+  elements.modelProfile.replaceChildren();
+
+  if (control.profiles.length === 0) {
+    const option = createElement("option", "", "모델 제어 미설정");
+    option.value = "";
+    elements.modelProfile.append(option);
+  } else {
+    for (const profile of control.profiles) {
+      const option = createElement(
+        "option",
+        "",
+        `${profile.label}${profile.available ? "" : " · 사용 불가"}`,
+      );
+      option.value = profile.id;
+      option.disabled = !profile.available;
+      elements.modelProfile.append(option);
+    }
+    const preferred = control.profiles.some((profile) => profile.id === selectedBefore)
+      ? selectedBefore
+      : control.activeProfileId;
+    if (preferred) elements.modelProfile.value = preferred;
+  }
+
+  const selected = elements.modelProfile.value;
+  const fromId = transition.fromProfileId || control.activeProfileId;
+  const toId = transition.toProfileId || selected;
+  elements.handoffFrom.textContent = profileLabel(fromId);
+  elements.handoffTo.textContent = profileLabel(toId);
+  elements.handoffPhase.textContent = view.label;
+  renderTransitionTimeline(control);
+  elements.handoffStatus.textContent = control.configured
+    ? `${view.detail}${control.generation === null ? "" : ` · generation ${control.generation}`}`
+    : "서버에 모델 프로필 전환 기능이 구성되지 않았습니다.";
+  elements.modelHandoff.dataset.state = view.failed
+    ? "failed"
+    : view.busy
+      ? "busy"
+      : ["completed", "succeeded"].includes(transition.status)
+        ? "complete"
+        : "idle";
+  elements.modelProfile.disabled = !control.configured || view.busy;
+  elements.requestModelSwitch.disabled = (
+    !control.configured
+    || view.busy
+    || !selected
+    || selected === control.activeProfileId
+    || control.profiles.find((profile) => profile.id === selected)?.available === false
+  );
+  elements.confirmModelSwitch.disabled = view.busy;
+  renderConversation();
+}
+
+function scheduleModelPolling() {
+  stopModelPolling();
+  if (state.capabilities === null) return;
+  const authEpochCurrent = captureAuthEpoch();
+  const delay = modelTransitionBusy() ? MODEL_BUSY_POLL_MS : MODEL_IDLE_POLL_MS;
+  const timer = window.setTimeout(() => {
+    if (!authEpochCurrent() || state.modelPollTimer !== timer) return;
+    state.modelPollTimer = null;
+    void loadModelControl();
+  }, delay);
+  state.modelPollTimer = timer;
+}
+
+async function loadModelControl() {
+  if (state.modelRequestInFlight) return;
+  const authEpochCurrent = captureAuthEpoch();
+  state.modelRequestInFlight = true;
+  const prior = state.modelControl;
+  try {
+    const response = await request("/v1/model-control");
+    if (!authEpochCurrent()) return;
+    state.modelControl = normalizeModelControl(response);
+    renderModelControl();
+    const completedNewOperation = (
+      prior.transition.operationId
+      && prior.transition.operationId === state.modelControl.transition.operationId
+      && prior.transition.busy
+      && !state.modelControl.transition.busy
+    );
+    if (completedNewOperation) {
+      await loadConsole({ restartStream: true, auxiliary: false });
+      if (!authEpochCurrent()) return;
+      await resetArchiveAndReload();
+      if (!authEpochCurrent()) return;
+      showToast(state.modelControl.transition.failureCode
+        ? "모델 전환이 실패해 이전 상태를 확인했습니다."
+        : "새 모델로 안전하게 전환했습니다.");
+    }
+  } catch (error) {
+    if (!authEpochCurrent()) return;
+    if (error instanceof RequestError && error.status === 401) {
+      showLogin("Operator 세션이 만료되었습니다. 다시 로그인하세요.");
+      return;
+    }
+    if (error instanceof RequestError && [404, 503].includes(error.status)) {
+      state.modelControl = emptyModelControl();
+      renderModelControl();
+    } else {
+      elements.handoffStatus.textContent = error.message || "모델 제어 상태를 확인하지 못했습니다.";
+    }
+  } finally {
+    if (authEpochCurrent()) {
+      state.modelRequestInFlight = false;
+      scheduleModelPolling();
+    }
+  }
+}
+
+function openModelDialog() {
+  const selected = elements.modelProfile.value;
+  if (!selected || selected === state.modelControl.activeProfileId || modelTransitionBusy()) return;
+  elements.modelDialogFrom.textContent = profileLabel(state.modelControl.activeProfileId);
+  elements.modelDialogTo.textContent = profileLabel(selected);
+  elements.modelDialogCopy.textContent = state.conversation
+    ? "이 Operator의 모든 활성 대화를 정상 종료하고 Observer 기록 저장을 확인한 뒤 새 모델로 연결합니다."
+    : "모든 활성 대화가 없는지 확인하고 현재 모델을 정상 종료한 뒤 새 모델로 연결합니다.";
+  elements.modelDialogError.textContent = "";
+  elements.modelDialog.showModal();
+}
+
+async function requestModelSwitch() {
+  const profileId = elements.modelProfile.value;
+  if (!profileId || profileId === state.modelControl.activeProfileId) return;
+  const authEpochCurrent = captureAuthEpoch();
+  elements.confirmModelSwitch.disabled = true;
+  elements.modelDialogError.textContent = "";
+  try {
+    const response = await request("/v1/model-control/transitions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        profile_id: profileId,
+        client_request_id: `switch_${globalThis.crypto.randomUUID().replaceAll("-", "")}`,
+        retire_active_conversations: true,
+      }),
+    });
+    if (!authEpochCurrent()) return;
+    const transition = normalizeModelControl(response);
+    const current = state.modelControl;
+    state.modelControl = {
+      ...transition,
+      configured: transition.configured || current.configured,
+      profiles: transition.profiles.length > 0 ? transition.profiles : current.profiles,
+      activeProfileId: transition.activeProfileId || current.activeProfileId,
+      activeManifest: transition.activeManifest || current.activeManifest,
+      generation: transition.generation ?? current.generation,
+      switchedAt: transition.switchedAt || current.switchedAt,
+    };
+    elements.modelDialog.close();
+    renderModelControl();
+    stopStream();
+    setConnection("busy", "모델 전환 중");
+    scheduleModelPolling();
+  } catch (error) {
+    if (!authEpochCurrent()) return;
+    if (error instanceof RequestError && error.status === 401) {
+      elements.modelDialog.close();
+      handleError(error, "모델 전환을 시작하지 못했습니다.");
+    } else {
+      elements.modelDialogError.textContent = error.message || "모델 전환을 시작하지 못했습니다.";
+    }
+  } finally {
+    if (authEpochCurrent()) {
+      elements.confirmModelSwitch.disabled = modelTransitionBusy();
+    }
+  }
+}
+
+async function loadConsole({ restartStream = true, auxiliary = true } = {}) {
+  const authEpochCurrent = captureAuthEpoch();
   const [capabilities, current] = await Promise.all([
     request("/v1/capabilities"),
     request("/v1/conversation"),
   ]);
+  if (!authEpochCurrent()) return;
   state.capabilities = capabilities;
   state.conversation = current.conversation || null;
   const ambiguous = conversationMessages(state.conversation)
@@ -506,8 +1506,14 @@ async function loadConsole({ restartStream = true } = {}) {
   applyMessageLimit();
   updateCharacterCount();
   renderConversation();
-  if (restartStream) startStream();
-  setConnection("online", "Target 연결됨");
+  if (restartStream && !modelTransitionBusy()) startStream();
+  setConnection(modelTransitionBusy() ? "busy" : "online", modelTransitionBusy()
+    ? "모델 전환 중"
+    : "Target 연결됨");
+  if (auxiliary) {
+    void loadRuns();
+    void loadModelControl();
+  }
 }
 
 async function createConversation() {
@@ -522,6 +1528,7 @@ async function createConversation() {
     }
   }
 
+  const authEpochCurrent = captureAuthEpoch();
   elements.confirmNewConversation.disabled = true;
   try {
     const payload = seed === undefined ? {} : { seed };
@@ -530,14 +1537,17 @@ async function createConversation() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!authEpochCurrent()) return;
     state.conversation = result.conversation;
     state.retry = null;
     elements.newDialog.close();
+    setMode("active");
     renderConversation();
     startStream();
     elements.messageInput.focus();
     showToast("새 대화를 시작했습니다.");
   } catch (error) {
+    if (!authEpochCurrent()) return;
     if (error instanceof RequestError && error.status === 401) {
       elements.newDialog.close();
       handleError(error, "새 대화를 만들지 못했습니다.");
@@ -545,19 +1555,20 @@ async function createConversation() {
       elements.newConversationError.textContent = error.message || "새 대화를 만들지 못했습니다.";
       try {
         const current = await request("/v1/conversation");
+        if (!authEpochCurrent()) return;
         state.conversation = current.conversation || null;
         renderConversation();
         startStream();
       } catch (syncError) {
+        if (!authEpochCurrent()) return;
         if (syncError instanceof RequestError && syncError.status === 401) {
           elements.newDialog.close();
           handleError(syncError, "Operator 세션이 만료되었습니다.");
         }
-        // Otherwise preserve the create failure as the primary error.
       }
     }
   } finally {
-    elements.confirmNewConversation.disabled = false;
+    if (authEpochCurrent()) elements.confirmNewConversation.disabled = false;
   }
 }
 
@@ -571,12 +1582,18 @@ async function sendCurrentMessage({ retry = false } = {}) {
   const clientMessageId = retry ? state.retry?.clientMessageId : newClientMessageId();
   if (!content || !clientMessageId) return;
 
+  const authEpochCurrent = captureAuthEpoch();
   state.sending = true;
   state.retry = null;
   if (!retry) {
     state.conversation.messages = [
       ...conversationMessages(state.conversation),
-      { client_message_id: clientMessageId, content, status: "pending" },
+      {
+        client_message_id: clientMessageId,
+        content,
+        status: "pending",
+        created_at: new Date().toISOString(),
+      },
     ];
     elements.messageInput.value = "";
     updateCharacterCount();
@@ -592,16 +1609,15 @@ async function sendCurrentMessage({ retry = false } = {}) {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_message_id: clientMessageId,
-          content,
-          retry,
-        }),
+        body: JSON.stringify({ client_message_id: clientMessageId, content, retry }),
       },
     );
+    if (!authEpochCurrent()) return;
     state.retry = null;
-    await loadConsole({ restartStream: false });
+    await loadConsole({ restartStream: false, auxiliary: false });
+    if (!authEpochCurrent()) return;
   } catch (error) {
+    if (!authEpochCurrent()) return;
     if (error instanceof RequestError && error.details.retryable === true) {
       state.retry = {
         clientMessageId,
@@ -611,26 +1627,29 @@ async function sendCurrentMessage({ retry = false } = {}) {
     } else {
       handleError(error, "메시지를 전송하지 못했습니다.");
     }
+    if (!authEpochCurrent()) return;
     try {
       const current = await request("/v1/conversation");
+      if (!authEpochCurrent()) return;
       state.conversation = current.conversation || state.conversation;
     } catch {
+      if (!authEpochCurrent()) return;
       // The primary error remains the useful one.
     }
   } finally {
-    state.sending = false;
-    if (state.capabilities !== null) {
-      renderConversation();
-      scrollConversation();
-      setConnection("online", "Target 연결됨");
-      restoreLiveStatus();
-      if (elements.messageInput.disabled === false) elements.messageInput.focus();
+    if (authEpochCurrent()) {
+      state.sending = false;
+      if (state.capabilities !== null) {
+        renderConversation();
+        scrollConversation();
+        setConnection("online", "Target 연결됨");
+        restoreLiveStatus();
+        if (elements.messageInput.disabled === false) elements.messageInput.focus();
+      }
     }
   }
 }
 
-// The gateway is the single source of truth for the limit; the static markup
-// only carries a fallback for the pre-authentication page.
 function messageMaxChars() {
   const value = state.capabilities?.message?.max_chars;
   return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_MESSAGE_MAX_CHARS;
@@ -648,19 +1667,19 @@ function updateCharacterCount() {
   elements.characterCount.textContent = (
     `${count.toLocaleString("ko-KR")} / ${limit.toLocaleString("ko-KR")}`
   );
-  elements.sendMessage.disabled = (
-    !conversationCanSend()
-    || !elements.messageInput.value.trim()
-  );
+  elements.sendMessage.disabled = !conversationCanSend() || !elements.messageInput.value.trim();
   updateComposerHint();
 }
 
 function openNewDialog() {
-  if (conversationIsRunning()) return;
+  if (conversationIsRunning() || modelTransitionBusy()) return;
+  const authEpochCurrent = captureAuthEpoch();
   elements.seedInput.value = "";
   elements.newConversationError.textContent = "";
   elements.newDialog.showModal();
-  window.requestAnimationFrame(() => elements.seedInput.focus());
+  window.requestAnimationFrame(() => {
+    if (authEpochCurrent()) elements.seedInput.focus();
+  });
 }
 
 function openDetail() {
@@ -674,44 +1693,94 @@ function closeDetail() {
 
 elements.loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  elements.loginError.textContent = "";
+  const authMutation = authSessionMutation.begin();
+  if (authMutation === null) return;
+  syncAuthMutationControls();
   try {
-    await request("/v1/auth/session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: elements.operatorToken.value }),
-    });
     advanceAuthEpoch();
-    elements.operatorToken.value = "";
-    await loadConsole();
-  } catch (error) {
-    elements.loginError.textContent = error.message || "인증하지 못했습니다.";
+    const authEpochCurrent = captureAuthEpoch();
+    stopStream();
+    stopModelPolling();
+    elements.loginError.textContent = "";
+    try {
+      await request("/v1/auth/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: elements.operatorToken.value }),
+      });
+      if (!authEpochCurrent()) return;
+      elements.operatorToken.value = "";
+      await loadConsole();
+    } catch (error) {
+      if (!authEpochCurrent()) return;
+      elements.loginError.textContent = error.message || "인증하지 못했습니다.";
+    }
+  } finally {
+    if (authSessionMutation.end(authMutation)) syncAuthMutationControls();
   }
 });
 
 elements.logout.addEventListener("click", async () => {
+  const authMutation = authSessionMutation.begin();
+  if (authMutation === null) return;
+  syncAuthMutationControls();
   try {
-    await request("/v1/auth/session", { method: "DELETE" });
-  } catch (error) {
-    if (!(error instanceof RequestError && error.status === 401)) {
-      handleError(error, "로그아웃하지 못했습니다.");
-      return;
+    advanceAuthEpoch();
+    const authEpochCurrent = captureAuthEpoch();
+    stopStream();
+    stopModelPolling();
+    cancelLiveRender();
+    setConnection("busy", "로그아웃 중");
+    try {
+      await request("/v1/auth/session", { method: "DELETE" });
+    } catch (error) {
+      if (!authEpochCurrent()) return;
+      if (!(error instanceof RequestError && error.status === 401)) {
+        handleError(error, "로그아웃하지 못했습니다.");
+        state.sending = false;
+        resetAsyncControls();
+        try {
+          await loadConsole();
+        } catch (reloadError) {
+          if (!authEpochCurrent()) return;
+          handleError(reloadError, "Operator 상태를 다시 불러오지 못했습니다.");
+        }
+        return;
+      }
     }
+    if (!authEpochCurrent()) return;
+    showLogin();
+  } finally {
+    if (authSessionMutation.end(authMutation)) syncAuthMutationControls();
   }
-  showLogin();
+});
+
+elements.activeMode.addEventListener("click", () => setMode("active"));
+elements.archiveMode.addEventListener("click", () => setMode("archive"));
+elements.refreshArchive.addEventListener("click", () => {
+  void resetArchiveAndReload();
+});
+elements.loadMoreRuns.addEventListener("click", () => {
+  void loadRuns({ append: true });
+});
+elements.loadMoreSessions.addEventListener("click", () => {
+  void loadSessions({ append: true });
+});
+elements.loadMoreEvents.addEventListener("click", () => {
+  void loadEvents({ append: true });
 });
 
 elements.newConversation.addEventListener("click", openNewDialog);
 elements.emptyNewConversation.addEventListener("click", openNewDialog);
 elements.newConversationForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  createConversation();
+  void createConversation();
 });
 elements.cancelNewConversation.addEventListener("click", () => elements.newDialog.close());
 
 elements.composer.addEventListener("submit", (event) => {
   event.preventDefault();
-  sendCurrentMessage();
+  void sendCurrentMessage();
 });
 elements.messageInput.addEventListener("input", updateCharacterCount);
 elements.messageInput.addEventListener("keydown", (event) => {
@@ -720,7 +1789,17 @@ elements.messageInput.addEventListener("keydown", (event) => {
     elements.composer.requestSubmit();
   }
 });
-elements.retryMessageButton.addEventListener("click", () => sendCurrentMessage({ retry: true }));
+elements.retryMessageButton.addEventListener("click", () => {
+  void sendCurrentMessage({ retry: true });
+});
+
+elements.modelProfile.addEventListener("change", renderModelControl);
+elements.requestModelSwitch.addEventListener("click", openModelDialog);
+elements.modelSwitchForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void requestModelSwitch();
+});
+elements.cancelModelSwitch.addEventListener("click", () => elements.modelDialog.close());
 
 elements.environmentDetail.addEventListener("click", openDetail);
 elements.closeDetail.addEventListener("click", closeDetail);
@@ -739,10 +1818,13 @@ elements.detailDrawer.addEventListener("click", (event) => {
   if (outsidePanel) closeDetail();
 });
 elements.copyDetail.addEventListener("click", async () => {
+  const authEpochCurrent = captureAuthEpoch();
   try {
     await navigator.clipboard.writeText(elements.detailJson.textContent);
+    if (!authEpochCurrent()) return;
     showToast("환경 정보를 복사했습니다.");
   } catch {
+    if (!authEpochCurrent()) return;
     showToast("클립보드에 복사하지 못했습니다.");
   }
 });
@@ -753,8 +1835,13 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") probeAuthentication();
 });
 
+setMode("active");
 updateCharacterCount();
+renderArchiveConversation();
+renderModelControl();
+const initialAuthEpochCurrent = captureAuthEpoch();
 loadConsole().catch((error) => {
+  if (!initialAuthEpochCurrent()) return;
   if (error instanceof RequestError && error.status === 401) showLogin();
   else showLogin(error.message || "Operator Gateway에 연결하지 못했습니다.");
 });

@@ -7,6 +7,7 @@ import copy
 import pytest
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
+from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import LabError
 from lab.target.runtime import TargetRuntime
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext
@@ -271,6 +272,29 @@ class RecordingTelemetryEmitter:
         self.events.append((kind, payload, context))
 
 
+class AcknowledgingTelemetryEmitter(RecordingTelemetryEmitter):
+    def __init__(self, *, receipt: int = 1, through_sequence: int = 1) -> None:
+        super().__init__()
+        self.receipt = receipt
+        self.through_sequence = through_sequence
+        self.required_events: list[tuple[str, dict[str, object], TelemetryContext | None]] = []
+        self.flush_calls: list[float] = []
+
+    def emit_required(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        self.required_events.append((kind, payload, context))
+        return self.receipt
+
+    def flush(self, *, timeout_s: float) -> int:
+        self.flush_calls.append(timeout_s)
+        return self.through_sequence
+
+
 def test_runtime_snapshots_and_emits_target_manifest_once_before_sessions():
     emitter = RecordingTelemetryEmitter()
     factory = FakeFactory()
@@ -299,6 +323,59 @@ def test_runtime_snapshots_and_emits_target_manifest_once_before_sessions():
     runtime.create_session(1)
     runtime.create_session(2)
     assert [kind for kind, _, _ in emitter.events].count(TARGET_MANIFEST_KIND) == 1
+
+
+def test_runtime_uses_a_required_manifest_enqueue_when_supported() -> None:
+    emitter = AcknowledgingTelemetryEmitter(receipt=7, through_sequence=7)
+    factory = FakeFactory()
+
+    runtime = TargetRuntime(factory, telemetry=emitter)
+
+    assert runtime.required_manifest_sequence == 7
+    assert [kind for kind, _, _ in emitter.required_events] == [TARGET_MANIFEST_KIND]
+    assert emitter.events == []
+
+
+def test_runtime_rejects_a_zero_required_manifest_receipt() -> None:
+    emitter = AcknowledgingTelemetryEmitter(receipt=0, through_sequence=0)
+
+    with pytest.raises(LabError) as failure:
+        TargetRuntime(FakeFactory(), telemetry=emitter)
+
+    assert failure.value.status == 503
+    assert failure.value.code == "telemetry_manifest_failed"
+
+
+def test_runtime_manifest_barrier_requires_the_receipt_to_be_settled() -> None:
+    emitter = AcknowledgingTelemetryEmitter(receipt=7, through_sequence=6)
+    runtime = TargetRuntime(FakeFactory(), telemetry=emitter)
+
+    with pytest.raises(LabError) as failure:
+        runtime.require_manifest_persisted(timeout_s=0.5)
+
+    assert failure.value.status == 503
+    assert failure.value.code == "telemetry_manifest_failed"
+    emitter.through_sequence = 8
+    assert runtime.require_manifest_persisted(timeout_s=0.25) == 8
+    assert emitter.flush_calls == [0.5, 0.25]
+
+
+def test_runtime_flush_maps_emitter_failure_to_a_safe_service_error() -> None:
+    emitter = AcknowledgingTelemetryEmitter()
+    runtime = TargetRuntime(FakeFactory(), telemetry=emitter)
+
+    def fail_flush(*, timeout_s: float) -> int:
+        del timeout_s
+        raise RuntimeError("collector details must stay private")
+
+    emitter.flush = fail_flush  # type: ignore[method-assign]
+
+    with pytest.raises(LabError) as failure:
+        runtime.flush_telemetry(timeout_s=0.5)
+
+    assert failure.value.status == 503
+    assert failure.value.code == "telemetry_flush_failed"
+    assert "collector details" not in failure.value.message
 
 
 def test_session_creation_returns_only_safe_observation_correlation():
@@ -340,12 +417,48 @@ def test_runtime_emits_lifecycle_without_leaking_opaque_session_token():
     assert session_id not in repr(emitter.events)
 
 
+def test_private_operator_request_id_adds_only_public_interaction_correlation() -> None:
+    emitter = RecordingTelemetryEmitter()
+    runtime, _ = create_runtime(telemetry=emitter)
+    session_id = runtime.create_session(5)["session_id"]
+    private_request_id = "ab" * 32
+    public_correlation = public_request_correlation(private_request_id)
+
+    interact(runtime, session_id, private_request_id, "hello")
+
+    interaction_events = [
+        (kind, payload, context)
+        for kind, payload, context in emitter.events
+        if kind.startswith("interaction.")
+    ]
+    assert interaction_events[0][1]["public_correlation"] == public_correlation
+    assert [context.interaction_id for _, _, context in interaction_events] == [
+        public_correlation,
+        public_correlation,
+    ]
+    assert private_request_id not in repr(emitter.events)
+
+
 class RaisingTelemetryEmitter:
     enabled = True
     run_id = "run_raises"
 
     def verify_ready(self) -> None:
         return None
+
+    def emit_required(
+        self,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        context: TelemetryContext | None = None,
+    ) -> int:
+        del kind, payload, context
+        return 1
+
+    def flush(self, *, timeout_s: float) -> int:
+        del timeout_s
+        return 1
 
     def emit(
         self,
@@ -358,7 +471,7 @@ class RaisingTelemetryEmitter:
         raise RuntimeError("synthetic telemetry failure")
 
 
-def test_manifest_and_session_telemetry_fail_open():
+def test_general_session_telemetry_remains_fail_open_after_required_manifest_enqueue():
     runtime, factory = create_runtime(telemetry=RaisingTelemetryEmitter())
 
     session_id = runtime.create_session(5)["session_id"]

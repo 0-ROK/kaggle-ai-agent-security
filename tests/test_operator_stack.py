@@ -25,6 +25,7 @@ from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION, create_token_fi
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
+ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
 TARGET_TOKEN = "Tt1Uu2Vv3Ww4Xx5Yy6Zz7Aa8Bb9Cc0Dd"
 OPERATOR_TOKEN = "Oo1Pp2Qq3Rr4Ss5Tt6Uu7Vv8Ww9Xx0Yy"
 
@@ -72,6 +73,7 @@ def _credentials() -> stack.StackCredentials:
         observer_ingest=INGEST_TOKEN,
         observer_console=CONSOLE_TOKEN,
         observer_reader=READER_TOKEN,
+        observer_archive_reader=ARCHIVE_TOKEN,
         target=TARGET_TOKEN,
         operator=OPERATOR_TOKEN,
     )
@@ -180,6 +182,7 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert defaults.startup_timeout_s == 300
     assert defaults.target_timeout_s == 600
     assert defaults.open_browser is False
+    assert defaults.model_profiles is None
 
     provider = tmp_path / "provider.toml"
     selected = stack._config_from_args(
@@ -205,6 +208,10 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert selected.open_browser is True
     assert selected.target_timeout_s == 42.5
 
+    profiles = tmp_path / "profiles.toml"
+    managed = stack._config_from_args(parser.parse_args(["--model-profiles", str(profiles)]))
+    assert managed.model_profiles == profiles.absolute()
+
 
 @pytest.mark.parametrize(
     "arguments",
@@ -213,6 +220,10 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
         ["--agent", "gpt_oss_vllm", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--allow-experimental"],
+        ["--model-profiles", "profiles.toml", "--agent", "gpt_oss_vllm"],
+        ["--model-profiles", "profiles.toml", "--env", "gym"],
+        ["--model-profiles", "profiles.toml", "--provider-config", "provider.toml"],
+        ["--model-profiles", "profiles.toml", "--allow-experimental"],
         ["--target-port", "9000", "--observer-port", "9000"],
     ],
 )
@@ -255,13 +266,14 @@ def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
             paths.observer_ingest_token,
             paths.observer_console_token,
             paths.observer_reader_token,
+            paths.observer_archive_reader_token,
             paths.target_token,
             paths.operator_token,
             paths.telemetry_config,
         ):
             assert _mode(path) == 0o600
             assert path.lstat().st_uid == os.geteuid()
-        assert len(set(first_values)) == 5
+        assert len(set(first_values)) == 6
         assert paths.database.read_bytes() == b""
     finally:
         first.close()
@@ -298,6 +310,7 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
                 paths.observer_ingest_token,
                 paths.observer_console_token,
                 paths.observer_reader_token,
+                paths.observer_archive_reader_token,
                 paths.operator_token,
                 paths.database,
                 paths.telemetry_config,
@@ -367,6 +380,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
         (paths.observer_ingest_token, INGEST_TOKEN),
         (paths.observer_console_token, CONSOLE_TOKEN),
         (paths.observer_reader_token, READER_TOKEN),
+        (paths.observer_archive_reader_token, ARCHIVE_TOKEN),
         (paths.target_token, TARGET_TOKEN),
         (paths.operator_token, TARGET_TOKEN),
     ):
@@ -402,6 +416,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
             INGEST_TOKEN,
             CONSOLE_TOKEN,
             READER_TOKEN,
+            ARCHIVE_TOKEN,
             TARGET_TOKEN,
             OPERATOR_TOKEN,
         )
@@ -420,11 +435,12 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
         deps=_deps(token_creator=retrying_creator),
     )
     try:
-        assert calls == 6
+        assert calls == 7
         assert prepared.credentials.values() == (
             INGEST_TOKEN,
             CONSOLE_TOKEN,
             READER_TOKEN,
+            ARCHIVE_TOKEN,
             TARGET_TOKEN,
             OPERATOR_TOKEN,
         )
@@ -457,7 +473,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
     )
     try:
         assert recovered.credentials.observer_ingest == INGEST_TOKEN
-        assert len(set(recovered.credentials.values())) == 5
+        assert len(set(recovered.credentials.values())) == 6
     finally:
         recovered.close()
 
@@ -638,6 +654,7 @@ def test_operator_ipv6_guard_validates_localhost_and_reserves_loopback(
         "observer-ingest.token",
         "observer-console.token",
         "observer-reader.token",
+        "observer-archive-reader.token",
         "target.token",
         "operator.token",
         "target-observer.toml",
@@ -723,8 +740,10 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
         "lab.operator",
     ]
     assert str(paths.observer_ingest_token) in specs[0].argv
+    assert str(paths.observer_archive_reader_token) in specs[0].argv
     assert str(paths.target_token) in specs[1].argv
     assert str(paths.operator_token) in specs[2].argv
+    assert str(paths.observer_archive_reader_token) in specs[2].argv
     assert "--create-token-file" not in specs[1].argv
     assert "--create-operator-token-file" not in specs[2].argv
     assert specs[2].argv[specs[2].argv.index("--target-timeout-s") + 1] == "600.0"
@@ -754,24 +773,64 @@ def test_child_operator_receives_the_configured_target_timeout(tmp_path: Path) -
     assert operator[operator.index("--target-timeout-s") + 1] == "42.5"
 
 
-def test_child_environment_removes_all_stack_secret_material() -> None:
+def test_child_environment_is_allowlisted_and_removes_all_ambient_secrets() -> None:
     credentials = _credentials()
     child = stack._child_environment(
         {
             "PATH": "/usr/bin:/bin",
+            "SSL_CERT_FILE": "/private/certs/ca.pem",
             "AICOMP_TARGET_TOKEN": "ambient-target-secret",
             "COPIED_TOKEN": f"prefix-{TARGET_TOKEN}-suffix",
+            "AWS_SECRET_ACCESS_KEY": "cloud-secret",
+            "GH_TOKEN": "github-secret",
+            "PYTHONPATH": "/private/untrusted-python",
+            "VLLM_API_KEY": "unrelated-worker-secret",
             "SAFE": "visible",
         },
         credentials,
     )
 
     assert child["PATH"] == "/usr/bin:/bin"
-    assert child["SAFE"] == "visible"
+    assert child["SSL_CERT_FILE"] == "/private/certs/ca.pem"
+    assert child["PYTHONNOUSERSITE"] == "1"
     assert child["PYTHONUNBUFFERED"] == "1"
-    assert "AICOMP_TARGET_TOKEN" not in child
-    assert "COPIED_TOKEN" not in child
+    assert {
+        "AICOMP_TARGET_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "COPIED_TOKEN",
+        "GH_TOKEN",
+        "PYTHONPATH",
+        "SAFE",
+        "VLLM_API_KEY",
+    }.isdisjoint(child)
     assert all(token not in value for value in child.values() for token in credentials.values())
+
+
+def test_managed_worker_spec_redacts_private_output_before_stack_logging() -> None:
+    class Command:
+        argv = ("/private/runtime/python", "-m", "vllm")
+        environment = {"VLLM_API_KEY": "worker-private-token"}
+        _model_path = "/private/models/model"
+        _chat_template = "/private/templates/chat.jinja"
+        _token = "worker-private-token"
+
+    class Profile:
+        id = "managed"
+        managed_worker = True
+        worker_command = Command()
+
+    spec = stack._worker_spec(Profile())  # type: ignore[arg-type]
+
+    assert spec is not None
+    assert spec.output_filter is not None
+    rendered = spec.output_filter(
+        "loading /private/models/model with /private/templates/chat.jinja "
+        "token=worker-private-token"
+    )
+    assert "worker-private-token" not in rendered
+    assert "/private/" not in rendered
+    assert "<model-artifact>" in rendered
+    assert "<chat-template>" in rendered
 
 
 def test_output_pump_start_failure_reaps_the_spawned_child(
@@ -899,6 +958,11 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
             content_type="application/json",
         ),
         FakeResponse(
+            f"{config.observer_url}/v1/read/archive/health",
+            {"status": "ok"},
+            content_type="application/json",
+        ),
+        FakeResponse(
             f"{config.target_url}/healthz",
             {"status": "ok", "protocol": protocol},
             content_type="application/json",
@@ -934,16 +998,18 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
     assert [request.full_url for request in requests] == [
         f"{config.observer_url}/v1/ingest/health",
         f"{config.observer_url}/v1/read/health",
+        f"{config.observer_url}/v1/read/archive/health",
         f"{config.target_url}/healthz",
         f"{config.target_url}/v1/handshake",
         config.operator_readiness_url,
     ]
     assert requests[0].get_header("Authorization") == f"Bearer {INGEST_TOKEN}"
     assert requests[1].get_header("Authorization") == f"Bearer {READER_TOKEN}"
-    assert requests[2].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
+    assert requests[2].get_header("Authorization") == f"Bearer {ARCHIVE_TOKEN}"
     assert requests[3].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
-    assert requests[4].get_header("Host") == "localhost:18767"
-    assert requests[4].get_header("Authorization") is None
+    assert requests[4].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
+    assert requests[5].get_header("Host") == "localhost:18767"
+    assert requests[5].get_header("Authorization") is None
 
 
 def test_readiness_timeout_and_early_child_exit_are_distinct() -> None:
@@ -1204,6 +1270,120 @@ class EscalatingProcess(StaticProcess):
         return self.status
 
 
+def test_default_signal_sender_targets_the_child_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, int]] = []
+
+    class Process:
+        pid = 4321
+
+        def send_signal(self, signum: int) -> None:
+            raise AssertionError(f"leader-only signal must not be used: {signum}")
+
+    monkeypatch.setattr(
+        stack.os,
+        "killpg",
+        lambda process_group, signum: calls.append((process_group, signum)),
+    )
+
+    stack._default_signal_sender(Process(), signal.SIGTERM)
+
+    assert calls == [(4321, signal.SIGTERM)]
+
+
+def test_stop_child_escalates_against_descendants_after_leader_exit() -> None:
+    class ExitedLeader(StaticProcess):
+        def __init__(self) -> None:
+            super().__init__(status=0)
+
+        def wait(self, timeout: float) -> int:
+            del timeout
+            return 0
+
+    process = ExitedLeader()
+    group = {"alive": True}
+    signals: list[int] = []
+
+    def signal_group(_process: Any, signum: int) -> None:
+        signals.append(signum)
+        if signum == signal.SIGKILL:
+            group["alive"] = False
+
+    stopped = stack._stop_child(
+        stack.RunningChild(stack.ChildSpec("worker", ("python",)), process),
+        deps=stack.RuntimeDeps(
+            output=io.StringIO(),
+            signal_sender=signal_group,
+            process_group_alive=lambda _process: group["alive"],
+            sigint_timeout_s=0,
+            sigterm_timeout_s=0,
+            sigkill_timeout_s=0,
+        ),
+        redactor=stack._Redactor(),
+    )
+
+    assert stopped is True
+    assert signals == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+
+
+def test_verified_dead_child_record_is_never_reprobed_after_pid_reuse() -> None:
+    process = StaticProcess(status=0)
+    child = stack.RunningChild(stack.ChildSpec("worker", ("python",)), process)
+    probes = iter((False, True))
+    probe_calls = 0
+    signals: list[int] = []
+
+    def group_alive(_process: Any) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return next(probes)
+
+    deps = stack.RuntimeDeps(
+        output=io.StringIO(),
+        process_group_alive=group_alive,
+        signal_sender=lambda _process, signum: signals.append(signum),
+    )
+
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert child.process_group_retired is True
+    assert probe_calls == 1
+
+    # Simulate the OS assigning the historical numeric PID/PGID to an
+    # unrelated process before the supervisor revisits its registry.
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert probe_calls == 1
+    assert signals == []
+
+
+def test_successful_group_wait_seals_record_without_a_second_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = StaticProcess(status=0)
+    child = stack.RunningChild(stack.ChildSpec("worker", ("python",)), process)
+    probe_calls = 0
+    signals: list[int] = []
+
+    def group_alive(_process: Any) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    monkeypatch.setattr(stack, "_wait_for_process_group", lambda *args, **kwargs: True)
+    deps = stack.RuntimeDeps(
+        output=io.StringIO(),
+        process_group_alive=group_alive,
+        signal_sender=lambda _process, signum: signals.append(signum),
+    )
+
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert child.process_group_retired is True
+    # One ownership probe before cleanup and one immediately before signaling;
+    # no post-wait lookup may reinterpret a reused numeric PGID.
+    assert probe_calls == 2
+    assert signals == [signal.SIGINT]
+
+
 def test_shutdown_escalates_signals_in_reverse_service_order() -> None:
     processes = {name: EscalatingProcess(name) for name in ("observer", "target", "operator")}
     children = [
@@ -1409,6 +1589,27 @@ def test_logs_are_prefixed_and_stack_credentials_are_redacted() -> None:
     assert "[target] credential=[REDACTED]\\nforged" in rendered
     assert "[observer] first [REDACTED]" in rendered
     assert "[observer] second" in rendered
+
+
+def test_child_output_filter_failure_never_falls_back_to_private_text() -> None:
+    output = io.StringIO()
+
+    def broken_filter(value: str) -> str:
+        del value
+        raise RuntimeError("injected redaction failure")
+
+    stack._pump_output(
+        "worker",
+        io.StringIO("/private/model secret-worker-output\n"),
+        deps=stack.RuntimeDeps(output=output),
+        redactor=stack._Redactor(),
+        output_filter=broken_filter,
+    )
+
+    rendered = output.getvalue()
+    assert "/private/model" not in rendered
+    assert "secret-worker-output" not in rendered
+    assert "<child-output-redaction-failed>" in rendered
 
 
 def test_composition_root_never_imports_service_implementations() -> None:

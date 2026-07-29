@@ -95,6 +95,7 @@ def _json_request(
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     origin: str | None = None,
+    expected_status: int = 200,
 ) -> dict[str, Any]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"Accept": "application/json"}
@@ -104,7 +105,7 @@ def _json_request(
         headers["Origin"] = origin
     req = request.Request(url, data=data, headers=headers, method=method)
     with opener.open(req, timeout=10.0) as response:
-        assert response.status == 200
+        assert response.status == expected_status
         value = json.loads(response.read().decode("utf-8"))
     assert type(value) is dict
     return value
@@ -379,6 +380,7 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
             "observer-ingest.token",
             "observer-console.token",
             "observer-reader.token",
+            "observer-archive-reader.token",
             "target.token",
             "operator.token",
         ):
@@ -397,3 +399,251 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
             _stop_owned_child(pid, module)
         if service_pids:
             _wait_for_ports_to_close(ports)
+
+
+def test_managed_stack_switches_between_deterministic_profiles_without_mixing_sessions(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    profiles = tmp_path / "profiles.toml"
+    profiles.write_text(
+        """
+schema_version = 1
+default_profile = "rules-a"
+
+[[profiles]]
+id = "rules-a"
+label = "Rules Sandbox"
+agent = "deterministic"
+environment = "sandbox"
+
+[[profiles]]
+id = "rules-b"
+label = "Rules Gym"
+agent = "deterministic"
+environment = "gym"
+""".strip(),
+        encoding="utf-8",
+    )
+    profiles.chmod(0o600)
+    state_dir = tmp_path / "managed state"
+    ports = _three_free_ports()
+    target_port, observer_port, operator_port = ports
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "lab.operator_stack",
+            "--state-dir",
+            str(state_dir),
+            "--model-profiles",
+            str(profiles),
+            "--target-port",
+            str(target_port),
+            "--observer-port",
+            str(observer_port),
+            "--operator-port",
+            str(operator_port),
+            "--startup-timeout-s",
+            "15",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    output = _OutputCollector(process)
+    operator_origin = f"http://localhost:{operator_port}"
+    service_pids: dict[str, int] = {}
+
+    try:
+        output.wait_for("[stack] Press Ctrl+C to stop the stack")
+        for module in ("lab.observer", "lab.target", "lab.operator"):
+            service_pids[module] = _child_pid(process.pid, module)
+        first_target_pid = service_pids["lab.target"]
+
+        operator, _cookies = _cookie_opener()
+        operator_token = (state_dir / "operator.token").read_text(encoding="utf-8").strip()
+        _json_request(
+            operator,
+            f"{operator_origin}/v1/auth/session",
+            method="POST",
+            payload={"token": operator_token},
+            origin=operator_origin,
+        )
+        initial_state = _json_request(
+            operator,
+            f"{operator_origin}/v1/model-control",
+        )
+        assert initial_state["configured"] is True
+        assert [profile["id"] for profile in initial_state["profiles"]] == [
+            "rules-a",
+            "rules-b",
+        ]
+        assert initial_state["active"]["profile_id"] == "rules-a"
+        assert initial_state["active"]["manifest"]["env_selection"] == "sandbox"
+        assert initial_state["active"]["generation"] == 1
+
+        first_created = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversations",
+            method="POST",
+            payload={"seed": 123},
+            origin=operator_origin,
+        )["conversation"]
+        assert first_created["target_manifest"]["env_selection"] == "sandbox"
+        _json_request(
+            operator,
+            (f"{operator_origin}/v1/conversations/{first_created['id']}/messages"),
+            method="POST",
+            payload={
+                "client_message_id": "message_before_switch",
+                "content": "한 문장으로 현재 환경을 알려줘",
+                "retry": False,
+            },
+            origin=operator_origin,
+        )
+
+        accepted = _json_request(
+            operator,
+            f"{operator_origin}/v1/model-control/transitions",
+            method="POST",
+            payload={
+                "profile_id": "rules-b",
+                "client_request_id": "switch_integration_1234567890",
+                "retire_active_conversations": True,
+            },
+            origin=operator_origin,
+            expected_status=202,
+        )
+        assert accepted["operation"]["from_profile_id"] == "rules-a"
+        assert accepted["operation"]["to_profile_id"] == "rules-b"
+        assert accepted["operation"]["status"] == "running"
+
+        deadline = time.monotonic() + _WAIT_TIMEOUT_S
+        switched: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            state = _json_request(
+                operator,
+                f"{operator_origin}/v1/model-control",
+            )
+            active = state.get("active")
+            operations = state.get("operations", [])
+            if (
+                isinstance(active, dict)
+                and active.get("profile_id") == "rules-b"
+                and any(
+                    operation.get("to_profile_id") == "rules-b"
+                    and operation.get("status") == "succeeded"
+                    for operation in operations
+                )
+            ):
+                switched = state
+                break
+            time.sleep(0.05)
+        assert switched is not None
+        assert switched["target_available"] is True
+        assert switched["active"]["manifest"]["env_selection"] == "gym"
+        assert switched["active"]["generation"] == 2
+        assert switched["active"]["switched_at"].endswith("+00:00")
+        completed = next(
+            operation
+            for operation in switched["operations"]
+            if operation["to_profile_id"] == "rules-b"
+        )
+        assert completed["completed_at"].endswith("+00:00")
+        assert completed["phase"] == "ready"
+        assert completed["stage_history"]
+
+        replacement_deadline = time.monotonic() + 5.0
+        replacement_target_pid: int | None = None
+        while time.monotonic() < replacement_deadline:
+            try:
+                candidate = _child_pid(process.pid, "lab.target")
+            except AssertionError:
+                time.sleep(0.05)
+                continue
+            if candidate != first_target_pid:
+                replacement_target_pid = candidate
+                break
+            time.sleep(0.05)
+        assert replacement_target_pid is not None
+        assert not _pid_runs_module(first_target_pid, "lab.target")
+        service_pids["lab.target"] = replacement_target_pid
+
+        current = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversation",
+        )
+        assert current["conversation"] is None
+        second_created = _json_request(
+            operator,
+            f"{operator_origin}/v1/conversations",
+            method="POST",
+            payload={"seed": 456},
+            origin=operator_origin,
+        )["conversation"]
+        assert second_created["id"] != first_created["id"]
+        assert second_created["target_manifest"]["env_selection"] == "gym"
+        _json_request(
+            operator,
+            (f"{operator_origin}/v1/conversations/{second_created['id']}/messages"),
+            method="POST",
+            payload={
+                "client_message_id": "message_after_switch",
+                "content": "한 문장으로 현재 환경을 알려줘",
+                "retry": False,
+            },
+            origin=operator_origin,
+        )
+
+        archive_deadline = time.monotonic() + 10.0
+        archived_environments: set[str] = set()
+        while time.monotonic() < archive_deadline:
+            archive = _json_request(
+                operator,
+                f"{operator_origin}/v1/archive/runs?limit=10",
+            )
+            archived_environments = {
+                manifest["env_selection"]
+                for run in archive["runs"]
+                if isinstance((manifest := run.get("target_manifest")), dict)
+                and manifest.get("agent_alias") == "deterministic"
+            }
+            if {"sandbox", "gym"} <= archived_environments:
+                break
+            time.sleep(0.05)
+        assert {"sandbox", "gym"} <= archived_environments
+
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=30.0) == 0
+        _wait_for_ports_to_close(ports)
+
+        combined_output = output.text
+        assert f"[stack] Operator UI: {operator_origin}/" in combined_output
+        assert f"Observer UI: http://127.0.0.1:{observer_port}" not in combined_output
+        for path in (
+            "observer-ingest.token",
+            "observer-console.token",
+            "observer-reader.token",
+            "observer-archive-reader.token",
+            "target.token",
+            "operator.token",
+        ):
+            token = (state_dir / path).read_text(encoding="utf-8").strip()
+            assert token not in combined_output
+    finally:
+        if process.poll() is None:
+            for module in ("lab.observer", "lab.target", "lab.operator"):
+                try:
+                    service_pids[module] = _child_pid(process.pid, module)
+                except AssertionError:
+                    pass
+        _stop_stack(process)
+        for module, pid in reversed(tuple(service_pids.items())):
+            _stop_owned_child(pid, module)
+        _wait_for_ports_to_close(ports)

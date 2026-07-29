@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime as dt
 import http.client
 import http.cookiejar
 import json
@@ -19,13 +20,16 @@ from typing import Any
 
 import pytest
 
+from lab.client.observer import ObserverReaderError
 from lab.client.target import RemoteTargetError
 from lab.operator.server import (
     _build_parser,
     _distinct_credentials,
+    _model_control_socket,
     build_operator_server,
 )
 from lab.operator.service import OperatorService
+from lab.shared.correlation import public_request_correlation
 
 OPERATOR_TOKEN = "Oo1Pp2Qq3Rr4Ss5Tt6Uu7Vv8Ww9Xx0Yy"
 TARGET_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
@@ -35,6 +39,14 @@ RAW_REQUEST_SECRET = "a" * 64
 OBSERVATION_RUN = "run-observation-secret"
 OBSERVATION_SESSION = "session-observation-secret"
 COOKIE_NAME = "aicomp_operator_session"
+FIXED_UTC = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+FIXED_TIMESTAMP = "2026-01-02T03:04:05.000000+00:00"
+TARGET_MANIFEST = {
+    "schema_version": 3,
+    "backend_alias": "deterministic_rules",
+    "model": None,
+    "runtime": {"python_version": "3.11"},
+}
 
 
 @dataclass(frozen=True)
@@ -148,6 +160,140 @@ class FakeReader:
         yield from copy.deepcopy(self.records)
 
 
+class FakeArchive:
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _result(self, method: str, values: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((method, copy.deepcopy(values)))
+        if self.error is not None:
+            raise self.error
+        if method == "runs":
+            return {
+                "runs": [
+                    {
+                        "run_id": "run/archive?one",
+                        "event_count": 2,
+                        "first_occurred_at": "2026-01-01T00:00:00+00:00",
+                        "last_occurred_at": "2026-01-01T00:00:01+00:00",
+                        "target_manifest": {"backend_alias": "deterministic_rules"},
+                        "first_event_id": 1,
+                        "last_event_id": 2,
+                        "first_sequence": 1,
+                        "last_sequence": 2,
+                        "session_count": 1,
+                        "dropped_event_count": 0,
+                        "completeness": "best_effort",
+                    }
+                ],
+                "next_cursor": "opaque",
+            }
+        if method == "sessions":
+            return {
+                "sessions": [
+                    {
+                        "session_id": "session/archive?one",
+                        "event_count": 1,
+                        "interaction_count": 1,
+                        "first_sequence": 2,
+                        "last_sequence": 2,
+                        "first_occurred_at": "2026-01-01T00:00:01+00:00",
+                        "last_occurred_at": "2026-01-01T00:00:01+00:00",
+                        "preview": "preserved",
+                    }
+                ],
+                "next_cursor": None,
+            }
+        return {"events": [], "next_cursor": None}
+
+    def runs(self, *, cursor: str | None, limit: int) -> dict[str, Any]:
+        return self._result("runs", {"cursor": cursor, "limit": limit})
+
+    def sessions(
+        self,
+        run_id: str,
+        *,
+        cursor: str | None,
+        limit: int,
+    ) -> dict[str, Any]:
+        return self._result(
+            "sessions",
+            {"run_id": run_id, "cursor": cursor, "limit": limit},
+        )
+
+    def archive_events(
+        self,
+        run_id: str,
+        *,
+        session_id: str | None,
+        after: int | str,
+        limit: int,
+    ) -> dict[str, Any]:
+        return self._result(
+            "events",
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+                "after": after,
+                "limit": limit,
+            },
+        )
+
+
+class FakeModelController:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, bool]] = []
+        self.snapshot_calls = 0
+        self.closed = False
+        self.state = {
+            "configured": True,
+            "profiles": [
+                {
+                    "id": "rules",
+                    "label": "Rules",
+                    "agent": "deterministic",
+                    "environment": "sandbox",
+                    "managed_worker": False,
+                    "provider": None,
+                }
+            ],
+            "active": {
+                "profile_id": "rules",
+                "manifest": {"schema_version": 3},
+                "generation": 1,
+                "switched_at": "2026-01-01T00:00:00+00:00",
+            },
+            "transition": None,
+            "operations": [],
+            "target_available": True,
+            "revision": 1,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        self.snapshot_calls += 1
+        return copy.deepcopy(self.state)
+
+    def request_transition(
+        self,
+        profile_id: str,
+        client_request_id: str,
+        retire_active_conversations: bool,
+    ) -> dict[str, Any]:
+        self.calls.append((profile_id, client_request_id, retire_active_conversations))
+        return {
+            "operation": {
+                "operation_id": "operation_1234567890abcdef",
+                "status": "running",
+                "phase": "quiescing",
+            },
+            "replayed": False,
+        }
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class ManualClock:
     def __init__(self) -> None:
         self.value = 0.0
@@ -163,6 +309,8 @@ class ManualClock:
 def running_operator(
     *,
     reader: FakeReader | None = None,
+    archive: FakeArchive | None = None,
+    model_controller: FakeModelController | None = None,
     observed: bool = True,
     clock: ManualClock | None = None,
     client_io_timeout_s: float = 30.0,
@@ -176,19 +324,18 @@ def running_operator(
         conversation_id_factory=lambda: next(conversation_ids),
         target_request_id_factory=lambda: next(request_ids),
         seed_factory=lambda: 777,
+        target_manifest=TARGET_MANIFEST,
+        utc_now_factory=lambda: FIXED_UTC,
     )
     server = build_operator_server(
         service,
         host="localhost",
         port=0,
         operator_token=OPERATOR_TOKEN,
-        target_manifest={
-            "schema_version": 3,
-            "backend_alias": "deterministic_rules",
-            "model": None,
-            "runtime": {"python_version": "3.11"},
-        },
+        target_manifest=TARGET_MANIFEST,
         reader_client=reader,
+        archive_client=archive,
+        model_controller=model_controller,  # type: ignore[arg-type]
         clock=ManualClock() if clock is None else clock,
         owner_id_factory=lambda: next(owner_ids),
         client_io_timeout_s=client_io_timeout_s,
@@ -402,6 +549,12 @@ def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() ->
         assert created == {
             "id": "conversation-one",
             "seed": 42,
+            "created_at": FIXED_TIMESTAMP,
+            "target_manifest": TARGET_MANIFEST,
+            "telemetry_scope": {
+                "run_id": OBSERVATION_RUN,
+                "session_id": OBSERVATION_SESSION,
+            },
             "status": "idle",
             "live_available": True,
             "messages": [],
@@ -452,6 +605,12 @@ def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() ->
             "id": "message-one",
             "content": "hello",
             "status": "completed",
+            "created_at": FIXED_TIMESTAMP,
+            "settled_at": FIXED_TIMESTAMP,
+            "public_correlation": public_request_correlation(RAW_REQUEST_SECRET),
+            "target_manifest": TARGET_MANIFEST,
+            "persistence_state": "unconfirmed",
+            "attribution_state": "public_correlation",
             "assistant_messages": ["safe assistant response"],
             "tool_events": [],
             "result": {
@@ -471,8 +630,6 @@ def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() ->
             READER_TOKEN,
             RAW_SESSION_SECRET,
             RAW_REQUEST_SECRET,
-            OBSERVATION_RUN,
-            OBSERVATION_SESSION,
             "private-owner-one",
         ):
             assert secret not in serialized
@@ -654,6 +811,289 @@ def test_sse_uses_private_scope_and_forwards_record_and_cursor_unchanged() -> No
         assert callable(reader.calls[0]["heartbeat"])
 
 
+def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> None:
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, _target):
+        anonymous = urllib.request.build_opener()
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(anonymous, url, server, "/v1/archive/runs")
+        assert denied.value.code == 401
+        assert archive.calls == []
+
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as invalid_cursor:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/archive/events?run_id=run&after=",
+            )
+        assert invalid_cursor.value.code == 400
+        assert json.load(invalid_cursor.value)["error"]["code"] == "invalid_archive_query"
+        assert archive.calls == []
+
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/archive/runs?cursor=opaque-in&limit=3",
+        ) as response:
+            runs = json.load(response)
+        run_id = urllib.parse.quote("run/archive?one", safe="")
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/archive/sessions?run_id={run_id}&limit=4",
+        ) as response:
+            sessions = json.load(response)
+        session_id = urllib.parse.quote("session/archive?one", safe="")
+        with _request(
+            opener,
+            url,
+            server,
+            (f"/v1/archive/events?run_id={run_id}&session_id={session_id}&after=9&limit=5"),
+        ) as response:
+            events = json.load(response)
+        with _request(
+            opener,
+            url,
+            server,
+            (
+                f"/v1/archive/events?run_id={run_id}&session_id={session_id}"
+                "&after=opaque-event-cursor&limit=5"
+            ),
+        ) as response:
+            opaque_events = json.load(response)
+
+        assert runs["runs"][0]["run_id"] == "run/archive?one"
+        assert sessions["sessions"][0]["session_id"] == "session/archive?one"
+        assert events == {"events": [], "next_cursor": None}
+        assert opaque_events == {"events": [], "next_cursor": None}
+        assert archive.calls == [
+            ("runs", {"cursor": "opaque-in", "limit": 3}),
+            (
+                "sessions",
+                {"run_id": "run/archive?one", "cursor": None, "limit": 4},
+            ),
+            (
+                "events",
+                {
+                    "run_id": "run/archive?one",
+                    "session_id": "session/archive?one",
+                    "after": 9,
+                    "limit": 5,
+                },
+            ),
+            (
+                "events",
+                {
+                    "run_id": "run/archive?one",
+                    "session_id": "session/archive?one",
+                    "after": "opaque-event-cursor",
+                    "limit": 5,
+                },
+            ),
+        ]
+
+
+def test_model_control_state_and_transition_are_operator_authenticated() -> None:
+    controller = FakeModelController()
+    with running_operator(model_controller=controller) as (url, server, _target):
+        anonymous = urllib.request.build_opener()
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(anonymous, url, server, "/v1/model-control")
+        assert denied.value.code == 401
+        assert controller.snapshot_calls == 0
+
+        opener, _session = _login(url, server)
+        with _request(opener, url, server, "/v1/model-control") as response:
+            assert json.load(response) == controller.state
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/model-control/transitions",
+            method="POST",
+            body={
+                "profile_id": "rules",
+                "client_request_id": "switch_1234567890abcdef",
+                "retire_active_conversations": True,
+            },
+        ) as response:
+            accepted = json.load(response)
+            assert response.status == 202
+        assert accepted["operation"]["phase"] == "quiescing"
+        assert controller.calls == [("rules", "switch_1234567890abcdef", True)]
+
+    assert controller.closed is True
+
+
+def test_model_control_head_has_no_coordinator_side_effect_and_static_mode_is_explicit() -> None:
+    controller = FakeModelController()
+    with running_operator(model_controller=controller) as (url, server, _target):
+        opener, session = _login(url, server)
+        origin = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+        try:
+            connection.request(
+                "HEAD",
+                "/v1/model-control",
+                headers={
+                    "Host": server.expected_host,
+                    "Cookie": f"{COOKIE_NAME}={session}",
+                },
+            )
+            response = connection.getresponse()
+            assert response.status == 200
+            assert response.read() == b""
+        finally:
+            connection.close()
+        assert controller.snapshot_calls == 0
+
+    with running_operator() as (url, server, _target):
+        opener, _session = _login(url, server)
+        with _request(opener, url, server, "/v1/model-control") as response:
+            state = json.load(response)
+        assert state["configured"] is False
+        assert state["profiles"] == []
+        assert state["active"]["profile_id"] == "static"
+        with pytest.raises(urllib.error.HTTPError) as unavailable:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/model-control/transitions",
+                method="POST",
+                body={
+                    "profile_id": "rules",
+                    "client_request_id": "switch_1234567890abcdef",
+                    "retire_active_conversations": True,
+                },
+            )
+        assert unavailable.value.code == 503
+        assert _error(unavailable.value)["code"] == "model_control_unavailable"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {
+            "profile_id": "rules",
+            "client_request_id": "switch_1234567890abcdef",
+        },
+        {
+            "profile_id": "rules",
+            "client_request_id": "switch_1234567890abcdef",
+            "retire_active_conversations": True,
+            "extra": 1,
+        },
+        {
+            "profile_id": 3,
+            "client_request_id": "switch_1234567890abcdef",
+            "retire_active_conversations": True,
+        },
+        {
+            "profile_id": "rules",
+            "client_request_id": "switch_1234567890abcdef",
+            "retire_active_conversations": "yes",
+        },
+    ],
+)
+def test_model_transition_requires_the_exact_typed_payload(body: dict[str, Any]) -> None:
+    with running_operator(model_controller=FakeModelController()) as (
+        url,
+        server,
+        _target,
+    ):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/model-control/transitions",
+                method="POST",
+                body=body,
+            )
+    assert rejected.value.code == 400
+
+
+def test_archive_head_never_calls_downstream_and_disabled_archive_is_hidden() -> None:
+    archive = FakeArchive(error=AssertionError("HEAD must not call Observer"))
+    with running_operator(archive=archive) as (url, server, _target):
+        opener, _session = _login(url, server)
+        origin = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+        try:
+            connection.request(
+                "HEAD",
+                "/v1/archive/runs?limit=1",
+                headers={
+                    "Host": server.expected_host,
+                    "Cookie": f"{COOKIE_NAME}={_session}",
+                },
+            )
+            response = connection.getresponse()
+            body = response.read()
+        finally:
+            connection.close()
+        assert response.status == 200
+        assert body == b""
+        assert archive.calls == []
+
+    with running_operator() as (url, server, _target):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            _request(opener, url, server, "/v1/archive/runs")
+        assert missing.value.code == 404
+        assert _error(missing.value)["code"] == "endpoint_not_found"
+
+
+@pytest.mark.parametrize(
+    ("downstream", "status", "code"),
+    [
+        (
+            ObserverReaderError(
+                504,
+                "observer_timeout",
+                "private observer timeout",
+            ),
+            504,
+            "archive_timeout",
+        ),
+        (
+            ObserverReaderError(
+                401,
+                "archive_reader_unauthorized",
+                "private credential failure",
+            ),
+            502,
+            "archive_unavailable",
+        ),
+        (ValueError("private malformed response"), 502, "archive_unavailable"),
+    ],
+)
+def test_archive_proxy_maps_downstream_failures_without_leaking_credentials(
+    downstream: Exception,
+    status: int,
+    code: str,
+) -> None:
+    with running_operator(archive=FakeArchive(error=downstream)) as (
+        url,
+        server,
+        _target,
+    ):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            _request(opener, url, server, "/v1/archive/runs")
+    assert failed.value.code == status
+    envelope = _error(failed.value)
+    assert envelope["code"] == code
+    assert "private" not in envelope["message"]
+
+
 @pytest.mark.parametrize(
     ("reader", "observed", "label"),
     [
@@ -782,10 +1222,39 @@ def test_cli_defaults_pairing_and_credential_distinctness(tmp_path: Path) -> Non
     assert args.port == 8767
     assert args.observer_url is None
     assert args.reader_token_file is None
+    assert args.model_control_fd is None
 
     _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, READER_TOKEN)
     with pytest.raises(ValueError, match="pairwise distinct"):
         _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, TARGET_TOKEN)
+
+
+def test_model_control_descriptor_must_be_an_inherited_unix_stream() -> None:
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(
+            [
+                "--target-url",
+                "http://127.0.0.1:8000",
+                "--target-token-file",
+                "target.token",
+                "--operator-token-file",
+                "operator.token",
+                "--model-control-fd",
+                "2",
+            ]
+        )
+    supervisor, operator = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        descriptor = operator.detach()
+        adopted = _model_control_socket(descriptor)
+        try:
+            assert adopted.family == socket.AF_UNIX
+            assert adopted.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
+            assert adopted.get_inheritable() is False
+        finally:
+            adopted.close()
+    finally:
+        supervisor.close()
 
 
 def _raw_request(url: str, server, method: str, path: str = "/v1/capabilities"):
@@ -905,8 +1374,14 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
         ("/model.js", "POST", "GET, HEAD"),
         ("/web/static/target-identity.js", "POST", "GET, HEAD"),
         ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
+        ("/web/static/archive-model.js", "POST", "GET, HEAD"),
         ("/v1/auth/session", "GET", "DELETE, POST"),
         ("/v1/capabilities", "POST", "GET, HEAD"),
+        ("/v1/model-control", "POST", "GET, HEAD"),
+        ("/v1/model-control/transitions", "GET", "POST"),
+        ("/v1/archive/runs", "POST", "GET, HEAD"),
+        ("/v1/archive/sessions?run_id=r", "DELETE", "GET, HEAD"),
+        ("/v1/archive/events?run_id=r", "POST", "GET, HEAD"),
         ("/v1/conversation", "POST", "GET, HEAD"),
         ("/v1/conversations", "GET", "POST"),
         ("/v1/conversations/conversation-one", "GET", "DELETE"),

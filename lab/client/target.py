@@ -269,6 +269,30 @@ class RemoteTargetClient:
             raise _remote_error(502, "remote_unhealthy", "target service is not healthy")
         return copy.deepcopy(response)
 
+    def flush_telemetry(self, *, timeout_s: float | None = None) -> int:
+        """Require the Target to settle its current telemetry producer watermark."""
+
+        response = self._request(
+            "POST",
+            "/v1/telemetry/flush",
+            {},
+            timeout_s=timeout_s,
+        )
+        if set(response) != {"through_sequence"}:
+            raise _remote_error(
+                502,
+                "invalid_remote_response",
+                "target telemetry flush response is invalid",
+            )
+        through_sequence = response["through_sequence"]
+        if type(through_sequence) is not int or through_sequence < 0:
+            raise _remote_error(
+                502,
+                "invalid_remote_response",
+                "target telemetry flush response is invalid",
+            )
+        return through_sequence
+
     def create_session(
         self,
         seed: int,

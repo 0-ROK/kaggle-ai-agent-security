@@ -5,11 +5,12 @@ import sqlite3
 import stat
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from lab.observer.store import ObserverStore
+from lab.observer.store import ArchiveRecordTooLarge, ObserverStore
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 
@@ -77,6 +78,23 @@ def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path:
     try:
         assert [item["event"]["sequence"] for item in reopened.events_for_run("run_123")] == [1, 2]
         assert reopened.list_runs()[0]["target_manifest"] is None
+        snapshot = reopened.archive_snapshot_max_id()
+        run_page = reopened.archive_run_page(snapshot_max_id=snapshot)
+        assert [item["run_id"] for item in run_page] == ["run_123"]
+        assert run_page[0]["completeness"] == "unknown"
+        session_page = reopened.archive_session_page(
+            "run_123",
+            snapshot_max_id=snapshot,
+        )
+        assert [item["session_id"] for item in session_page] == ["session_123"]
+        archive_events, next_cursor = reopened.archive_event_page(
+            "run_123",
+            snapshot_max_id=snapshot,
+            session_id="session_123",
+            byte_budget=64 * 1024,
+        )
+        assert [item["event"]["sequence"] for item in archive_events] == [1, 2]
+        assert next_cursor is None
     finally:
         reopened.close()
 
@@ -180,6 +198,184 @@ def test_store_pages_only_the_requested_run_and_session(tmp_path: Path) -> None:
         assert [item["event"]["sequence"] for item in second_page] == [3]
         assert store.events_for_session("run_123", "session_missing") == []
         assert store.events_for_session("run_missing", "session_123") == []
+    finally:
+        store.close()
+
+
+def test_archive_catalog_pages_are_stable_against_concurrent_appends(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "first", run_id="run_first"),
+                _event(2, "session.created", run_id="run_first"),
+                _manifest_event(1, "second", run_id="run_second"),
+                _event(2, "session.created", run_id="run_second"),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+        first_page = store.archive_run_page(snapshot_max_id=snapshot, limit=1)
+        assert len(first_page) == 2  # one result plus a lookahead row
+        selected = first_page[0]
+
+        # Neither a new run nor an update to a snapshotted run may shift the
+        # remainder of this traversal.
+        store.append(
+            [
+                _event(3, "interaction.completed", run_id=selected["run_id"]),
+                _manifest_event(1, "later", run_id="run_later"),
+            ]
+        )
+        second_page = store.archive_run_page(
+            snapshot_max_id=snapshot,
+            before_last_id=selected["last_event_id"],
+            before_run_id=selected["run_id"],
+            limit=10,
+        )
+        assert [run["run_id"] for run in second_page] == [
+            ({"run_first", "run_second"} - {selected["run_id"]}).pop()
+        ]
+        assert all(run["last_event_id"] <= snapshot for run in second_page)
+        assert all(run["event_count"] == 2 for run in first_page)
+    finally:
+        store.close()
+
+
+def test_archive_run_timestamps_follow_producer_sequence_not_arrival_order(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        producer_last = replace(
+            _event(9, "interaction.completed"),
+            occurred_at="2026-01-09T00:00:00+00:00",
+        )
+        producer_first = replace(
+            _manifest_event(1, "manifest"),
+            occurred_at="2026-01-01T00:00:00+00:00",
+        )
+        store.append([producer_last, producer_first])
+
+        summary = store.archive_run_page(
+            snapshot_max_id=store.archive_snapshot_max_id(),
+            limit=10,
+        )[0]
+        assert summary["first_event_id"] < summary["last_event_id"]
+        assert summary["first_occurred_at"] == producer_first.occurred_at
+        assert summary["last_occurred_at"] == producer_last.occurred_at
+        assert summary["first_sequence"] == 1
+        assert summary["last_sequence"] == 9
+    finally:
+        store.close()
+
+
+def test_archive_session_catalog_and_event_pages_remain_scope_and_byte_bounded(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        first = TelemetryEvent.create(
+            run_id="run_archive",
+            sequence=1,
+            kind=TARGET_MANIFEST_KIND,
+            payload={"schema_version": 3},
+        )
+        session_one = TelemetryEvent.create(
+            run_id="run_archive",
+            sequence=2,
+            kind="interaction.started",
+            payload={"user_message": "first"},
+            context=TelemetryContext(
+                session_id="session_one",
+                interaction_id="interaction_one",
+            ),
+        )
+        session_two = TelemetryEvent.create(
+            run_id="run_archive",
+            sequence=3,
+            kind="interaction.started",
+            payload={"user_message": "second"},
+            context=TelemetryContext(
+                session_id="session_two",
+                interaction_id="interaction_two",
+            ),
+        )
+        store.append([first, session_one, session_two])
+        snapshot = store.archive_snapshot_max_id()
+
+        sessions = store.archive_session_page(
+            "run_archive",
+            snapshot_max_id=snapshot,
+            limit=10,
+        )
+        assert [session["session_id"] for session in sessions] == [
+            "session_two",
+            "session_one",
+        ]
+        assert sessions[0]["preview"] == "second"
+
+        events, next_cursor = store.archive_event_page(
+            "run_archive",
+            snapshot_max_id=snapshot,
+            session_id="session_one",
+            after=0,
+            limit=10,
+            byte_budget=4_096,
+        )
+        assert next_cursor is None
+        assert [record["event"]["context"]["session_id"] for record in events] == ["session_one"]
+
+        with pytest.raises(ArchiveRecordTooLarge):
+            store.archive_event_page(
+                "run_archive",
+                snapshot_max_id=snapshot,
+                after=0,
+                limit=1,
+                byte_budget=1,
+            )
+    finally:
+        store.close()
+
+
+def test_archive_event_pages_hold_the_first_page_snapshot_across_appends(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append([_event(sequence, "generation.delta") for sequence in range(1, 5)])
+        snapshot = store.archive_snapshot_max_id()
+
+        first, next_cursor = store.archive_event_page(
+            "run_123",
+            snapshot_max_id=snapshot,
+            session_id="session_123",
+            limit=2,
+            byte_budget=64 * 1024,
+        )
+        assert [record["event"]["sequence"] for record in first] == [1, 2]
+        assert next_cursor == first[-1]["id"]
+
+        store.append([_event(5, "generation.delta")])
+        second, final_cursor = store.archive_event_page(
+            "run_123",
+            snapshot_max_id=snapshot,
+            session_id="session_123",
+            after=next_cursor,
+            limit=2,
+            byte_budget=64 * 1024,
+        )
+        assert [record["event"]["sequence"] for record in second] == [3, 4]
+        assert final_cursor is None
+
+        fresh, _ = store.archive_event_page(
+            "run_123",
+            snapshot_max_id=store.archive_snapshot_max_id(),
+            session_id="session_123",
+            after=second[-1]["id"],
+            limit=2,
+            byte_budget=64 * 1024,
+        )
+        assert [record["event"]["sequence"] for record in fresh] == [5]
     finally:
         store.close()
 

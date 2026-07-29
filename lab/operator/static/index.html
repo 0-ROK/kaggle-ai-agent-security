@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
-    <title>Agent Operator</title>
+    <title>Agent Control Archive</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="/app.css">
   </head>
@@ -14,8 +14,8 @@
         <div class="product-lockup">
           <span class="signal-mark" aria-hidden="true"><i></i><i></i><i></i></span>
           <div>
-            <p class="kicker">TARGET CONTROL / LOCAL ONLY</p>
-            <h1>Agent Operator</h1>
+            <p class="kicker">CONTROL + IMMUTABLE ARCHIVE / LOCAL ONLY</p>
+            <h1>Agent Control Archive</h1>
           </div>
         </div>
         <div class="topbar-actions">
@@ -30,22 +30,20 @@
       <section class="login-stage" id="login-panel">
         <div class="login-card">
           <div class="login-signal" aria-hidden="true">
-            <span>COMMAND</span>
-            <i></i>
-            <span>OBSERVE</span>
+            <span>COMMAND</span><i></i><span>OBSERVE</span>
           </div>
           <p class="kicker">OPERATOR ACCESS</p>
-          <h2>에이전트와 대화할 권한을 엽니다</h2>
+          <h2>제어와 기록을 한곳에서 엽니다</h2>
           <p class="login-copy">
             별도의 Operator token을 입력하세요. Target과 Observer 자격 증명은
-            이 브라우저로 전달되지 않습니다.
+            브라우저로 전달되지 않으며, 저장된 세션은 서로 합쳐지지 않습니다.
           </p>
           <form id="login-form">
             <label for="operator-token">Operator token</label>
             <div class="token-entry">
               <input id="operator-token" name="token" type="password" autocomplete="off"
                      placeholder="owner-only token" required>
-              <button type="submit">제어 열기</button>
+              <button type="submit">작업 공간 열기</button>
             </div>
             <output class="form-error" id="login-error" role="status"></output>
           </form>
@@ -53,6 +51,43 @@
       </section>
 
       <section class="workspace" id="workspace" hidden>
+        <section class="handoff-rail" id="model-handoff" data-state="idle"
+                 aria-labelledby="handoff-heading">
+          <div class="handoff-heading">
+            <p class="kicker">MODEL HANDOFF</p>
+            <h2 id="handoff-heading">안전한 모델 전환</h2>
+          </div>
+          <div class="handoff-route" aria-label="현재 모델에서 새 모델로의 전환 상태">
+            <div class="handoff-node">
+              <small>ACTIVE</small>
+              <strong id="handoff-from">확인 중</strong>
+            </div>
+            <div class="handoff-track">
+              <span id="handoff-progress"></span>
+              <strong id="handoff-phase">전환 대기</strong>
+            </div>
+            <div class="handoff-node handoff-node-next">
+              <small>NEXT</small>
+              <strong id="handoff-to">선택 안 됨</strong>
+            </div>
+            <div class="handoff-timing" id="handoff-timing" aria-live="polite">
+              전환 시간 기록을 확인하고 있습니다.
+            </div>
+          </div>
+          <div class="handoff-control">
+            <label for="model-profile">실행 프로필</label>
+            <div>
+              <select id="model-profile" aria-describedby="handoff-status" disabled>
+                <option value="">모델 제어 미설정</option>
+              </select>
+              <button class="primary-button" id="request-model-switch" type="button" disabled>
+                모델 교체
+              </button>
+            </div>
+            <p id="handoff-status" role="status">모델 제어 상태를 확인하고 있습니다.</p>
+          </div>
+        </section>
+
         <header class="target-header">
           <div class="target-heading">
             <p class="kicker">ACTIVE TARGET</p>
@@ -61,22 +96,17 @@
               <span class="conversation-state" id="conversation-state" data-state="idle">대기</span>
             </div>
             <div class="identity-grid" id="identity-grid" data-state="missing">
-              <span>
-                <small>MODEL</small>
-                <strong id="identity-model">실행 정보 미기록</strong>
-              </span>
-              <span>
-                <small>FRAMEWORK</small>
-                <strong id="identity-framework">미기록</strong>
-              </span>
-              <span>
-                <small>RUNTIME</small>
-                <strong id="identity-runtime">미기록</strong>
-              </span>
+              <span><small>MODEL</small><strong id="identity-model">실행 정보 미기록</strong></span>
+              <span><small>FRAMEWORK</small><strong id="identity-framework">미기록</strong></span>
+              <span><small>RUNTIME</small><strong id="identity-runtime">미기록</strong></span>
               <button class="detail-button" id="environment-detail" type="button">환경 상세</button>
             </div>
           </div>
           <div class="target-actions">
+            <div class="mode-switch" role="group" aria-label="현재 대화와 보존 기록 전환">
+              <button id="active-mode" type="button" aria-pressed="true">현재 대화</button>
+              <button id="archive-mode" type="button" aria-pressed="false">보존 기록</button>
+            </div>
             <button class="primary-button" id="new-conversation" type="button">
               <span aria-hidden="true">＋</span> 새 대화
             </button>
@@ -84,56 +114,110 @@
         </header>
 
         <div class="workbench">
+          <aside class="archive-panel" id="archive-panel" aria-label="보존된 실행과 세션">
+            <header class="archive-heading">
+              <div>
+                <p class="kicker">PERSISTED ARCHIVE</p>
+                <h2>실행 기록</h2>
+              </div>
+              <button class="icon-button" id="refresh-archive" type="button"
+                      aria-label="보존 기록 새로고침">↻</button>
+            </header>
+            <p class="archive-status" id="archive-status" role="status">
+              저장된 실행을 불러오고 있습니다.
+            </p>
+            <section class="catalog-section" aria-labelledby="runs-heading">
+              <h3 id="runs-heading">RUNS</h3>
+              <ol class="catalog-list" id="run-list"></ol>
+              <button class="catalog-more" id="load-more-runs" type="button" hidden>
+                이전 실행 더 보기
+              </button>
+            </section>
+            <section class="catalog-section session-catalog" aria-labelledby="sessions-heading">
+              <h3 id="sessions-heading">SESSIONS</h3>
+              <p class="catalog-placeholder" id="session-placeholder">
+                실행을 선택하면 분리된 세션 목록이 열립니다.
+              </p>
+              <ol class="catalog-list" id="session-list"></ol>
+              <button class="catalog-more" id="load-more-sessions" type="button" hidden>
+                이전 세션 더 보기
+              </button>
+            </section>
+          </aside>
+
           <section class="conversation-panel" aria-label="에이전트 대화">
-            <div class="conversation-scroll" id="conversation-scroll" role="log"
-                 aria-live="polite" aria-relevant="additions text" tabindex="0">
-              <section class="empty-state" id="empty-state">
-                <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
-                <p class="kicker">NO ACTIVE SESSION</p>
-                <h3>격리된 새 세션에서 시작합니다</h3>
-                <p>
-                  새 대화를 만들면 이전 history와 tool state가 섞이지 않습니다.
-                  실행 중 신호는 오른쪽 rail에서 확인할 수 있습니다.
-                </p>
-                <button class="primary-button" id="empty-new-conversation" type="button">
-                  새 대화 만들기
-                </button>
-              </section>
-              <ol class="message-list" id="message-list" aria-label="대화 메시지"></ol>
+            <div class="active-view" id="active-view">
+              <div class="conversation-scroll" id="conversation-scroll" role="log"
+                   aria-live="polite" aria-relevant="additions text" tabindex="0">
+                <section class="empty-state" id="empty-state">
+                  <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
+                  <p class="kicker">NO ACTIVE SESSION</p>
+                  <h3>격리된 새 세션에서 시작합니다</h3>
+                  <p>
+                    각 새 대화는 별도의 Target session입니다. 메시지와 도구 실행에는
+                    발생 시각, 모델·프레임워크, 공개 상관관계가 함께 표시됩니다.
+                  </p>
+                  <button class="primary-button" id="empty-new-conversation" type="button">
+                    새 대화 만들기
+                  </button>
+                </section>
+                <ol class="message-list" id="message-list" aria-label="현재 대화 메시지"></ol>
+              </div>
+
+              <form class="composer" id="composer">
+                <div class="composer-status">
+                  <span id="composer-hint">메시지를 입력하세요</span>
+                  <span id="character-count">0 / 2,000</span>
+                </div>
+                <div class="composer-entry">
+                  <textarea id="message-input" rows="2" maxlength="2000"
+                            placeholder="에이전트에게 보낼 메시지"
+                            aria-label="에이전트에게 보낼 메시지" disabled></textarea>
+                  <button id="send-message" type="submit" disabled>
+                    <span>전송</span><kbd>↵</kbd>
+                  </button>
+                </div>
+                <div class="retry-row" id="retry-row" hidden>
+                  <p id="retry-message">실행 결과를 확인하지 못했습니다.</p>
+                  <button class="quiet-button" id="retry-message-button" type="button">
+                    같은 요청으로 다시 확인
+                  </button>
+                </div>
+              </form>
             </div>
 
-            <form class="composer" id="composer">
-              <div class="composer-status">
-                <span id="composer-hint">메시지를 입력하세요</span>
-                <span id="character-count">0 / 2,000</span>
+            <div class="archive-view" id="archive-view" hidden>
+              <header class="archive-view-heading">
+                <div>
+                  <p class="kicker">READ-ONLY SESSION</p>
+                  <h2 id="archive-title">세션을 선택하세요</h2>
+                  <p id="archive-subtitle">현재 대화와 독립된 보존 기록입니다.</p>
+                </div>
+                <span class="completeness-badge" id="archive-completeness"
+                      data-state="unknown">완결성 미확인</span>
+              </header>
+              <div class="archive-identity" id="archive-identity" data-state="missing">
+                실행 모델·프레임워크 정보를 기다리고 있습니다.
               </div>
-              <div class="composer-entry">
-                <textarea id="message-input" rows="2" maxlength="2000"
-                          placeholder="에이전트에게 보낼 메시지"
-                          aria-label="에이전트에게 보낼 메시지" disabled></textarea>
-                <button id="send-message" type="submit" disabled>
-                  <span>전송</span>
-                  <kbd>↵</kbd>
+              <p class="archive-notice" id="archive-notice">
+                실행과 세션을 선택하면 당시 기록을 시간순으로 재구성합니다.
+              </p>
+              <ol class="message-list archive-message-list" id="archive-message-list"
+                  aria-label="보존된 대화 메시지"></ol>
+              <footer class="archive-view-footer">
+                <p id="archive-window-note">화면에는 최근 기록만 제한적으로 표시됩니다.</p>
+                <button class="catalog-more" id="load-more-events" type="button" hidden>
+                  이전 이벤트 더 불러오기
                 </button>
-              </div>
-              <div class="retry-row" id="retry-row" hidden>
-                <p id="retry-message">실행 결과를 확인하지 못했습니다.</p>
-                <button class="quiet-button" id="retry-message-button" type="button">
-                  같은 요청으로 다시 확인
-                </button>
-              </div>
-            </form>
+              </footer>
+            </div>
           </section>
 
-          <aside class="live-panel" aria-label="실시간 실행 신호">
+          <aside class="live-panel" aria-label="현재 세션 실시간 실행 신호">
             <header class="live-heading">
-              <div>
-                <p class="kicker">LIVE SIGNAL</p>
-                <h2>실행 신호</h2>
-              </div>
+              <div><p class="kicker">LIVE SIGNAL</p><h2>현재 실행 신호</h2></div>
               <span class="live-status" id="live-status" data-state="idle">
-                <i aria-hidden="true"></i>
-                <span id="live-status-label">대기</span>
+                <i aria-hidden="true"></i><span id="live-status-label">대기</span>
               </span>
             </header>
             <div class="signal-track" aria-hidden="true"><span></span></div>
@@ -149,12 +233,9 @@
 
       <dialog class="new-dialog" id="new-dialog">
         <form method="dialog" id="new-conversation-form">
-          <header>
-            <p class="kicker">FRESH SESSION</p>
-            <h2>새 대화를 시작합니다</h2>
-          </header>
+          <header><p class="kicker">FRESH SESSION</p><h2>새 대화를 시작합니다</h2></header>
           <p>
-            현재 대화가 있으면 종료하고 격리된 Target session으로 교체합니다.
+            현재 대화가 있으면 안전하게 종료하고 격리된 Target session으로 교체합니다.
             seed를 비워 두면 안전한 값이 자동 생성됩니다.
           </p>
           <label for="seed-input">Seed <span>선택 사항</span></label>
@@ -171,12 +252,31 @@
         </form>
       </dialog>
 
+      <dialog class="model-dialog" id="model-dialog">
+        <form method="dialog" id="model-switch-form">
+          <header><p class="kicker">CONTROLLED HANDOFF</p><h2>모델을 교체할까요?</h2></header>
+          <p id="model-dialog-copy">
+            이 Operator의 모든 활성 대화를 정상 종료하고 기록 저장을 확인한 뒤
+            새 모델을 시작합니다.
+          </p>
+          <div class="model-dialog-route">
+            <span><small>현재</small><strong id="model-dialog-from">확인 중</strong></span>
+            <i aria-hidden="true">→</i>
+            <span><small>다음</small><strong id="model-dialog-to">선택 안 됨</strong></span>
+          </div>
+          <output class="form-error" id="model-dialog-error" role="status"></output>
+          <footer>
+            <button class="quiet-button" id="cancel-model-switch" type="button">취소</button>
+            <button class="primary-button" id="confirm-model-switch" value="default">
+              모든 대화를 종료하고 전환
+            </button>
+          </footer>
+        </form>
+      </dialog>
+
       <dialog class="detail-drawer" id="detail-drawer" aria-label="Target 환경 상세">
         <header>
-          <div>
-            <p class="kicker">PATH-FREE MANIFEST</p>
-            <h2>Target 환경 상세</h2>
-          </div>
+          <div><p class="kicker">PATH-FREE MANIFEST</p><h2>Target 환경 상세</h2></div>
           <button class="icon-button" id="close-detail" type="button" aria-label="상세 닫기">×</button>
         </header>
         <div class="drawer-actions">

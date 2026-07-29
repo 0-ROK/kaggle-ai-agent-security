@@ -9,13 +9,20 @@ public serialization surface.
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import secrets
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from lab.shared.protocol import MAX_RESPONSE_BYTES, LabError, encode_json_object
+from lab.shared.correlation import public_request_correlation
+from lab.shared.protocol import (
+    MAX_RESPONSE_BYTES,
+    LabError,
+    canonical_json_bytes,
+    encode_json_object,
+)
 
 _MAX_SEED = 2**31
 MAX_CLIENT_MESSAGE_ID_CHARS = 128
@@ -84,9 +91,15 @@ class TargetClientPort(Protocol):
 class _Message:
     content: str
     target_request_id: str
+    created_at: str
+    public_correlation: str
+    target_manifest: dict[str, Any] | None
     baseline_trace: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
     status: str = "running"
+    settled_at: str | None = None
+    persistence_state: str = "unconfirmed"
+    attribution_state: str = "public_correlation"
 
 
 @dataclass(slots=True)
@@ -96,6 +109,8 @@ class _Conversation:
     seed: int
     session: TargetSessionPort
     observation: dict[str, str] | None
+    created_at: str
+    target_manifest: dict[str, Any] | None
     messages: dict[str, _Message] = field(default_factory=dict)
     in_flight: bool = False
     dispose_after_in_flight: str | None = None
@@ -113,8 +128,14 @@ class OperatorService:
         target_request_id_factory: Callable[[], str] | None = None,
         seed_factory: Callable[[], int] | None = None,
         ambiguous_error_predicate: Callable[[Exception], bool] | None = None,
+        target_manifest: Mapping[str, Any] | None = None,
+        utc_now_factory: Callable[[], dt.datetime] | None = None,
     ) -> None:
         self._target_client = target_client
+        inferred_manifest = (
+            getattr(target_client, "manifest", None) if target_manifest is None else target_manifest
+        )
+        self._target_manifest = _copy_target_manifest(inferred_manifest)
         self._conversation_id_factory = (
             conversation_id_factory
             if conversation_id_factory is not None
@@ -133,11 +154,25 @@ class OperatorService:
             if ambiguous_error_predicate is not None
             else _is_ambiguous_remote_error
         )
+        self._utc_now_factory = (
+            utc_now_factory if utc_now_factory is not None else lambda: dt.datetime.now(dt.UTC)
+        )
+        if not callable(self._utc_now_factory):
+            raise TypeError("utc_now_factory must be callable")
         self._lock = threading.RLock()
         self._active_by_owner: dict[str, _Conversation] = {}
         self._retiring_owners: set[str] = set()
+        # Owners that logged out while a strict model transition was holding
+        # an unsafe/ambiguous session cannot be disposed until the old binding
+        # is known to remain active.  Retain that ownership intent separately
+        # so an aborted transition cannot expose an ownerless conversation.
+        self._deferred_release_owners: set[str] = set()
         self._creating_owners: set[str] = set()
         self._cancelled_creates: set[str] = set()
+        self._model_transition_in_progress = False
+        self._model_transition_retired = False
+        self._model_transition_binding_changed = False
+        self._target_available = True
         self._closed = False
 
     def create_conversation(
@@ -154,7 +189,7 @@ class OperatorService:
             raise OperatorError(400, "invalid_seed", "seed must be a 31-bit non-negative integer")
 
         with self._lock:
-            self._require_running()
+            self._require_work_available()
             if owner in self._retiring_owners:
                 raise OperatorError(
                     409,
@@ -177,13 +212,15 @@ class OperatorService:
                     )
                 self._active_by_owner.pop(owner, None)
             self._creating_owners.add(owner)
+            target_client = self._target_client
+            target_manifest = copy.deepcopy(self._target_manifest)
 
         if previous is not None:
             _dispose_session(previous.session, _conversation_cleanup_mode(previous))
 
         session: TargetSessionPort | None = None
         try:
-            session = self._target_client.create_session(resolved_seed)
+            session = target_client.create_session(resolved_seed)
             conversation_id = _generated_conversation_id(self._conversation_id_factory())
             conversation = _Conversation(
                 owner_id=owner,
@@ -191,6 +228,8 @@ class OperatorService:
                 seed=resolved_seed,
                 session=session,
                 observation=_copy_observation(session.observation),
+                created_at=self._timestamp(),
+                target_manifest=target_manifest,
             )
         except Exception as exc:
             if session is not None:
@@ -207,7 +246,12 @@ class OperatorService:
         cancelled = False
         with self._lock:
             self._creating_owners.discard(owner)
-            if self._closed or owner in self._cancelled_creates:
+            if (
+                self._closed
+                or self._model_transition_in_progress
+                or not self._target_available
+                or owner in self._cancelled_creates
+            ):
                 self._cancelled_creates.discard(owner)
                 cancelled = True
             elif any(
@@ -236,10 +280,23 @@ class OperatorService:
             conversation = self._active_by_owner.get(owner)
             return None if conversation is None else self._serialize(conversation)
 
+    def target_manifest(self) -> dict[str, Any] | None:
+        """Return the manifest paired with the current Target binding."""
+
+        with self._lock:
+            return copy.deepcopy(self._target_manifest)
+
+    def target_available(self) -> bool:
+        """Return whether new work can reach a known-live Target binding."""
+
+        with self._lock:
+            return self._target_available
+
     def delete_conversation(self, owner_id: str, conversation_id: str) -> None:
         """Close and forget one idle active conversation."""
 
         with self._lock:
+            self._require_work_available()
             conversation = self._require_conversation(owner_id, conversation_id)
             if conversation.in_flight:
                 raise OperatorError(
@@ -248,7 +305,11 @@ class OperatorService:
                     "the active conversation is processing a message",
                 )
             self._active_by_owner.pop(conversation.owner_id, None)
-        _dispose_session(conversation.session, _conversation_cleanup_mode(conversation))
+            self._retiring_owners.add(conversation.owner_id)
+        self._complete_disposal(
+            conversation,
+            _conversation_cleanup_mode(conversation),
+        )
 
     def logout(self, owner_id: str) -> None:
         """Release all state owned by one logged-out authentication session."""
@@ -268,9 +329,11 @@ class OperatorService:
             if self._closed:
                 return
             self._closed = True
+            self._model_transition_in_progress = True
             self._cancelled_creates.update(self._creating_owners)
             conversations = tuple(self._active_by_owner.values())
             self._active_by_owner.clear()
+            self._deferred_release_owners.clear()
             for conversation in conversations:
                 if conversation.in_flight:
                     # Process shutdown must not block behind a synchronous
@@ -293,14 +356,33 @@ class OperatorService:
         with self._lock:
             if owner in self._creating_owners:
                 self._cancelled_creates.add(owner)
-            conversation = self._active_by_owner.pop(owner, None)
+            conversation = self._active_by_owner.get(owner)
             if conversation is None:
                 return
             if conversation.in_flight:
+                self._active_by_owner.pop(owner, None)
                 conversation.dispose_after_in_flight = _DISPOSE_BY_STATE
                 self._retiring_owners.add(owner)
                 return
-        _dispose_session(conversation.session, _conversation_cleanup_mode(conversation))
+            if self._model_transition_in_progress:
+                if _conversation_cleanup_mode(conversation) != "close":
+                    conversation.unavailable = True
+                    self._deferred_release_owners.add(owner)
+                    return
+                try:
+                    conversation.session.close(timeout_s=_CLEANUP_TIMEOUT_S)
+                except Exception:
+                    conversation.unavailable = True
+                    self._deferred_release_owners.add(owner)
+                    return
+                self._active_by_owner.pop(owner, None)
+                return
+            self._active_by_owner.pop(owner, None)
+            self._retiring_owners.add(owner)
+        self._complete_disposal(
+            conversation,
+            _conversation_cleanup_mode(conversation),
+        )
 
     def observation(self, owner_id: str, conversation_id: str) -> dict[str, str] | None:
         """Return internal telemetry correlation for the trusted gateway."""
@@ -345,6 +427,167 @@ class OperatorService:
             retry=True,
         )
 
+    def prepare_model_transition(self) -> None:
+        """Acquire the global work gate for one supervisor-owned model transition.
+
+        The call is deliberately non-blocking.  A controller must retry only
+        after every session create and interaction has settled.
+        """
+
+        with self._lock:
+            self._require_running()
+            if self._model_transition_in_progress:
+                raise OperatorError(
+                    409,
+                    "model_transition_in_progress",
+                    "a model transition is already in progress",
+                )
+            if (
+                self._creating_owners
+                or self._retiring_owners
+                or any(conversation.in_flight for conversation in self._active_by_owner.values())
+            ):
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            self._model_transition_in_progress = True
+            self._model_transition_retired = False
+            self._model_transition_binding_changed = False
+
+    def retire_conversations_for_model_transition(self) -> None:
+        """Strictly close every idle Target session before a binding swap.
+
+        Unlike ordinary owner cleanup, this method never turns a failed close
+        into a successful local abandon.  A failed conversation remains
+        visible as unavailable and the transition remains gated.
+        """
+
+        with self._lock:
+            self._require_transition()
+            if self._model_transition_binding_changed:
+                raise OperatorError(
+                    409,
+                    "model_transition_invalid_state",
+                    "the model transition is not in the requested state",
+                )
+            if self._creating_owners or any(
+                conversation.in_flight for conversation in self._active_by_owner.values()
+            ):
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            for owner, conversation in tuple(self._active_by_owner.items()):
+                if _conversation_cleanup_mode(conversation) != "close":
+                    conversation.unavailable = True
+                    raise OperatorError(
+                        409,
+                        "conversation_retirement_unsafe",
+                        "a conversation must be settled before model transition",
+                    )
+                try:
+                    conversation.session.close(timeout_s=_CLEANUP_TIMEOUT_S)
+                except Exception as exc:
+                    conversation.unavailable = True
+                    raise OperatorError(
+                        502,
+                        "conversation_retirement_failed",
+                        "a conversation could not be retired",
+                    ) from exc
+                self._active_by_owner.pop(owner, None)
+            self._model_transition_retired = True
+
+    def activate_model_target(
+        self,
+        target_client: TargetClientPort,
+        target_manifest: Mapping[str, Any],
+    ) -> None:
+        """Atomically install one validated Target binding under the work gate."""
+
+        manifest = _copy_target_manifest(target_manifest)
+        if manifest is None:
+            raise TypeError("target_manifest must be a mapping")
+        if not callable(getattr(target_client, "create_session", None)):
+            raise TypeError("target_client must provide create_session")
+        with self._lock:
+            self._require_transition()
+            if (
+                not self._model_transition_retired
+                or self._active_by_owner
+                or self._creating_owners
+                or self._retiring_owners
+                or self._model_transition_binding_changed
+            ):
+                raise OperatorError(
+                    409,
+                    "model_transition_invalid_state",
+                    "the model transition is not in the requested state",
+                )
+            self._target_client = target_client
+            self._target_manifest = manifest
+            self._target_available = True
+            self._model_transition_binding_changed = True
+
+    def complete_model_transition(self) -> None:
+        """Release the gate after the supervisor committed the new binding."""
+
+        with self._lock:
+            self._require_transition()
+            if (
+                not self._model_transition_retired
+                or not self._model_transition_binding_changed
+                or not self._target_available
+            ):
+                raise OperatorError(
+                    409,
+                    "model_transition_invalid_state",
+                    "the model transition is not in the requested state",
+                )
+            self._reset_transition_locked()
+
+    def abort_model_transition(self) -> None:
+        """Release an uncommitted gate while retaining the previous binding."""
+
+        deferred: list[_Conversation] = []
+        with self._lock:
+            self._require_transition()
+            if self._model_transition_binding_changed:
+                raise OperatorError(
+                    409,
+                    "model_transition_binding_changed",
+                    "a changed model binding cannot be aborted",
+                )
+            for owner in tuple(self._deferred_release_owners):
+                conversation = self._active_by_owner.pop(owner, None)
+                if conversation is not None:
+                    self._retiring_owners.add(owner)
+                    deferred.append(conversation)
+            self._deferred_release_owners.clear()
+            self._reset_transition_locked()
+        for conversation in deferred:
+            self._complete_disposal(conversation, "abandon")
+
+    def mark_model_unavailable(self) -> None:
+        """End a failed transition without exposing a known-dead Target."""
+
+        deferred: list[_Conversation] = []
+        with self._lock:
+            self._require_transition()
+            for owner, conversation in tuple(self._active_by_owner.items()):
+                conversation.unavailable = True
+                if owner in self._deferred_release_owners:
+                    self._active_by_owner.pop(owner, None)
+                    self._retiring_owners.add(owner)
+                    deferred.append(conversation)
+            self._deferred_release_owners.clear()
+            self._target_available = False
+            self._reset_transition_locked()
+        for conversation in deferred:
+            self._complete_disposal(conversation, "abandon")
+
     def _send(
         self,
         owner_id: str,
@@ -357,7 +600,7 @@ class OperatorService:
         message_id = _client_message_id(client_message_id)
         text = _user_message(content)
         with self._lock:
-            self._require_running()
+            self._require_work_available()
             conversation = self._require_conversation(owner_id, conversation_id)
             existing = conversation.messages.get(message_id)
             if existing is not None:
@@ -394,6 +637,7 @@ class OperatorService:
                         "the active conversation is processing a message",
                     )
                 existing.status = "running"
+                existing.settled_at = None
                 message = existing
                 conversation.in_flight = True
             elif conversation.unavailable:
@@ -422,7 +666,13 @@ class OperatorService:
                 )
             else:
                 request_id = _target_request_id(self._target_request_id_factory())
-                message = _Message(content=text, target_request_id=request_id)
+                message = _Message(
+                    content=text,
+                    target_request_id=request_id,
+                    created_at=self._timestamp(),
+                    public_correlation=public_request_correlation(request_id),
+                    target_manifest=copy.deepcopy(conversation.target_manifest),
+                )
                 conversation.messages[message_id] = message
                 conversation.in_flight = True
 
@@ -442,6 +692,21 @@ class OperatorService:
                 after,
                 expected_user_message=text,
             )
+            settled_at = self._timestamp()
+            tool_events = [
+                {
+                    **event,
+                    # The Target's public trace does not promise a timestamp
+                    # per tool event. Record when this authoritative delta was
+                    # settled instead of inventing an execution time. Exact
+                    # request/completion times remain available in Observer
+                    # telemetry when configured.
+                    "settled_at": settled_at,
+                    "target_manifest": copy.deepcopy(message.target_manifest),
+                    "public_correlation": message.public_correlation,
+                }
+                for event in tool_events
+            ]
             response = {
                 "assistant_messages": assistant_messages,
                 "tool_events": tool_events,
@@ -459,6 +724,7 @@ class OperatorService:
             ambiguous = self._ambiguous_error_predicate(exc)
             with self._lock:
                 message.status = "ambiguous" if ambiguous else "failed"
+                message.settled_at = self._timestamp()
                 if not ambiguous:
                     message.baseline_trace = None
                 if isinstance(exc, OperatorError):
@@ -482,6 +748,7 @@ class OperatorService:
 
         with self._lock:
             message.status = "completed"
+            message.settled_at = settled_at
             message.baseline_trace = None
             message.response = copy.deepcopy(response)
             cleanup_mode = self._finish_attempt_locked(conversation)
@@ -518,6 +785,38 @@ class OperatorService:
                 "the Operator service is shutting down",
             )
 
+    def _require_work_available(self) -> None:
+        self._require_running()
+        if self._model_transition_in_progress:
+            raise OperatorError(
+                409,
+                "model_transition_in_progress",
+                "a model transition is in progress",
+            )
+        if not self._target_available:
+            raise OperatorError(
+                503,
+                "target_unavailable",
+                "the Target is unavailable",
+            )
+
+    def _require_transition(self) -> None:
+        self._require_running()
+        if not self._model_transition_in_progress:
+            raise OperatorError(
+                409,
+                "model_transition_not_in_progress",
+                "no model transition is in progress",
+            )
+
+    def _reset_transition_locked(self) -> None:
+        self._model_transition_in_progress = False
+        self._model_transition_retired = False
+        self._model_transition_binding_changed = False
+
+    def _timestamp(self) -> str:
+        return _utc_timestamp(self._utc_now_factory())
+
     def _require_conversation(
         self,
         owner_id: str,
@@ -535,6 +834,9 @@ class OperatorService:
         return {
             "id": conversation.conversation_id,
             "seed": conversation.seed,
+            "created_at": conversation.created_at,
+            "target_manifest": copy.deepcopy(conversation.target_manifest),
+            "telemetry_scope": copy.deepcopy(conversation.observation),
             "status": (
                 "unavailable"
                 if conversation.unavailable
@@ -582,6 +884,12 @@ def _serialize_message(message_id: str, message: _Message) -> dict[str, Any]:
         "id": message_id,
         "content": message.content,
         "status": message.status,
+        "created_at": message.created_at,
+        "settled_at": message.settled_at,
+        "public_correlation": message.public_correlation,
+        "target_manifest": copy.deepcopy(message.target_manifest),
+        "persistence_state": message.persistence_state,
+        "attribution_state": message.attribution_state,
         "assistant_messages": (
             [] if response is None else copy.deepcopy(response["assistant_messages"])
         ),
@@ -735,6 +1043,24 @@ def _copy_observation(value: Mapping[str, str] | None) -> dict[str, str] | None:
     if type(run_id) is not str or not run_id or type(session_id) is not str or not session_id:
         return None
     return {"run_id": run_id, "session_id": session_id}
+
+
+def _copy_target_manifest(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError("target_manifest must be a mapping")
+    manifest = copy.deepcopy(dict(value))
+    encoded = canonical_json_bytes(manifest)
+    if len(encoded) > MAX_RESPONSE_BYTES:
+        raise ValueError("target_manifest exceeds the response size limit")
+    return manifest
+
+
+def _utc_timestamp(value: Any) -> str:
+    if not isinstance(value, dt.datetime) or value.tzinfo is None:
+        raise TypeError("utc_now_factory must return an aware datetime")
+    return value.astimezone(dt.UTC).isoformat(timespec="microseconds")
 
 
 def _best_effort_close(session: TargetSessionPort) -> None:

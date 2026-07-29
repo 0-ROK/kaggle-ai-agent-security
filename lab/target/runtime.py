@@ -14,10 +14,11 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
+from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
@@ -34,6 +35,7 @@ from lab.shared.protocol import (
 )
 from lab.telemetry import (
     TARGET_MANIFEST_KIND,
+    AcknowledgedTelemetryEmitter,
     NoopTelemetryEmitter,
     TelemetryContext,
     TelemetryEmitter,
@@ -219,9 +221,77 @@ class TargetRuntime:
         self.session_idle_ttl_s = float(session_idle_ttl_s)
         self._clock = clock
         self._telemetry = telemetry or NoopTelemetryEmitter()
+        acknowledged_telemetry = (
+            self._telemetry.enabled is True
+            and callable(getattr(self._telemetry, "emit_required", None))
+            and callable(getattr(self._telemetry, "flush", None))
+        )
+        self._acknowledged_emitter = (
+            cast(AcknowledgedTelemetryEmitter, self._telemetry) if acknowledged_telemetry else None
+        )
         self._sessions: dict[str, _Session] = {}
         self._lock = threading.RLock()
-        self._emit_target_manifest()
+        self._required_manifest_sequence = self._emit_target_manifest()
+
+    @property
+    def required_manifest_sequence(self) -> int | None:
+        """Return the fail-closed manifest receipt, if this emitter supports it."""
+
+        return self._required_manifest_sequence
+
+    def flush_telemetry(self, *, timeout_s: float) -> int:
+        """Establish an acknowledged-or-gap-covered producer watermark."""
+
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise ValueError("timeout_s must be finite and positive")
+        emitter = self._acknowledged_emitter
+        if emitter is None:
+            raise LabError(
+                503,
+                "telemetry_flush_unavailable",
+                "target telemetry flush is unavailable",
+            )
+        try:
+            through_sequence = emitter.flush(timeout_s=float(timeout_s))
+        except Exception as exc:
+            raise LabError(
+                503,
+                "telemetry_flush_failed",
+                "target telemetry could not be acknowledged",
+            ) from exc
+        if type(through_sequence) is not int or through_sequence < 0:
+            raise LabError(
+                503,
+                "telemetry_flush_failed",
+                "target telemetry acknowledgement is invalid",
+            )
+        return through_sequence
+
+    def require_manifest_persisted(self, *, timeout_s: float) -> int:
+        """Fail startup unless the required manifest receipt is settled."""
+
+        receipt = self._required_manifest_sequence
+        if self._acknowledged_emitter is None:
+            return 0
+        if type(receipt) is not int or receipt <= 0:
+            raise LabError(
+                503,
+                "telemetry_manifest_failed",
+                "initial target telemetry receipt is invalid",
+            )
+        through_sequence = self.flush_telemetry(timeout_s=timeout_s)
+        if through_sequence < receipt:
+            raise LabError(
+                503,
+                "telemetry_manifest_failed",
+                "initial target telemetry was not acknowledged",
+            )
+        return through_sequence
 
     def health(self) -> dict[str, Any]:
         """Return authenticated liveness without leaking session identifiers."""
@@ -397,10 +467,23 @@ class TargetRuntime:
                     "request_id quota has been reached for this session",
                 )
 
-            session.telemetry.begin_interaction()
+            try:
+                public_correlation = public_request_correlation(request_id)
+            except ValueError:
+                # The public Target protocol historically accepts arbitrary
+                # bounded request IDs. Only Operator's private 256-bit IDs are
+                # safe to correlate into the persisted archive.
+                public_correlation = None
+            session.telemetry.begin_interaction(public_correlation)
+            interaction_payload: dict[str, Any] = {
+                "user_message": user_message,
+                "max_tool_hops": max_tool_hops,
+            }
+            if public_correlation is not None:
+                interaction_payload["public_correlation"] = public_correlation
             self._emit(
                 "interaction.started",
-                {"user_message": user_message, "max_tool_hops": max_tool_hops},
+                interaction_payload,
                 session.telemetry,
             )
 
@@ -602,15 +685,39 @@ class TargetRuntime:
     def _emit(kind: str, payload: dict[str, Any], telemetry: TargetTelemetrySession) -> None:
         telemetry.emit(kind, payload)
 
-    def _emit_target_manifest(self) -> None:
+    def _emit_target_manifest(self) -> int | None:
+        payload = copy.deepcopy(self._target_manifest)
+        context = TelemetryContext()
+        acknowledged = self._acknowledged_emitter
+        if acknowledged is not None:
+            try:
+                receipt = acknowledged.emit_required(
+                    TARGET_MANIFEST_KIND,
+                    payload,
+                    context=context,
+                )
+            except Exception as exc:
+                raise LabError(
+                    503,
+                    "telemetry_manifest_failed",
+                    "initial target telemetry could not be queued",
+                ) from exc
+            if type(receipt) is not int or receipt <= 0:
+                raise LabError(
+                    503,
+                    "telemetry_manifest_failed",
+                    "initial target telemetry receipt is invalid",
+                )
+            return receipt
         try:
             self._telemetry.emit(
                 TARGET_MANIFEST_KIND,
-                copy.deepcopy(self._target_manifest),
-                context=TelemetryContext(),
+                payload,
+                context=context,
             )
         except Exception:
-            return
+            pass
+        return None
 
     def _new_token(self, existing: Mapping[str, Any]) -> str:
         for _ in range(_TOKEN_ATTEMPTS):

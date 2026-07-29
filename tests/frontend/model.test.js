@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   ALL_SESSIONS,
+  boundedTail,
   buildInteraction,
   compactText,
   decisionText,
@@ -15,10 +16,13 @@ import {
   formatTurnIdentity,
   guardrailSummary,
   interactionModels,
+  mergeArchiveRecords,
+  mergeUniquePage,
   messageFromCompletion,
   normalizeTargetManifest,
   previewRecord,
   recordStatus,
+  runCompleteness,
   safeObject,
   shortId,
   statusLabel,
@@ -26,12 +30,14 @@ import {
   targetIdentityFromRecords,
   targetIdentityFromRun,
   targetManifestRecord,
+  timestampInfo,
   toolStatus,
 } from "../../lab/observer/static/model.js";
 
 const SESSION = "session_1111aaaabbbb";
 const INTERACTION = "interaction_2222ccccdddd";
 const TURN = "turn_1_3333eeeeffff";
+const itemKey = (item) => item.key;
 
 let nextId = 0;
 
@@ -114,6 +120,111 @@ describe("event accessors", () => {
     assert.equal(elapsed(base, "2026-07-26T23:00:00.000+00:00"), null);
     assert.equal(elapsed("nonsense", base), null);
     assert.equal(elapsed(base, "nonsense"), null);
+  });
+
+  it("classifies persisted timestamps without inventing a timezone", () => {
+    for (const missing of [null, undefined, "", "   "]) {
+      assert.deepEqual(timestampInfo(missing), {
+        state: "missing",
+        raw: "",
+        epochMs: null,
+        iso: "",
+      });
+    }
+    assert.deepEqual(timestampInfo(7), {
+      state: "invalid",
+      raw: "7",
+      epochMs: null,
+      iso: "",
+    });
+    assert.deepEqual(timestampInfo("2026-07-27T01:02:03.000"), {
+      state: "legacy",
+      raw: "2026-07-27T01:02:03.000",
+      epochMs: null,
+      iso: "",
+    });
+    assert.equal(timestampInfo("not a timestamp").state, "invalid");
+    assert.equal(timestampInfo("2026-99-99T01:02:03Z").state, "invalid");
+    assert.deepEqual(timestampInfo(" 2026-07-27T01:02:03+09:00 "), {
+      state: "ready",
+      raw: "2026-07-27T01:02:03+09:00",
+      epochMs: Date.parse("2026-07-27T01:02:03+09:00"),
+      iso: "2026-07-26T16:02:03.000Z",
+    });
+  });
+
+  it("merges cursor pages by identity and bounds memory", () => {
+    const first = { key: "a", value: 1 };
+    const replacement = { key: "a", value: 2 };
+    const second = { key: 2, value: 3 };
+    assert.deepEqual(
+      mergeUniquePage([first], [replacement, second], itemKey, 2),
+      [replacement, second],
+    );
+    assert.deepEqual(mergeUniquePage([first], [second], itemKey, 1), [second]);
+    assert.deepEqual(
+      mergeUniquePage(null, [
+        { key: null },
+        { key: undefined },
+        { key: "" },
+        first,
+      ], itemKey),
+      [first],
+    );
+    const many = Array.from({ length: 121 }, (_, index) => ({ key: index }));
+    assert.equal(mergeUniquePage(many, null, itemKey, 0).length, 121);
+    assert.deepEqual(boundedTail([1, 2, 3], 2), [2, 3]);
+    assert.deepEqual(boundedTail([1, 2], 3), [1, 2]);
+    assert.deepEqual(boundedTail(null), []);
+    assert.equal(boundedTail(Array.from({ length: 121 }), 0).length, 120);
+
+    const later = record("generation.delta", { content: "later" });
+    const earlier = record("generation.delta", { content: "earlier" });
+    later.event.sequence = 2;
+    earlier.event.sequence = 1;
+    assert.deepEqual(mergeArchiveRecords([later], [earlier, later], 2), [earlier, later]);
+  });
+
+  it("keeps archive completeness explicit for new and legacy runs", () => {
+    assert.deepEqual(runCompleteness({ completeness: "complete" }), {
+      state: "complete",
+      label: "기록 완결",
+      detail: "저장소가 이 실행의 완결성을 확인했습니다.",
+      complete: true,
+    });
+    assert.equal(runCompleteness({ complete: true }).state, "complete");
+    assert.deepEqual(runCompleteness({
+      dropped_event_count: 2,
+      has_sequence_gap: true,
+      manifest_state: "missing",
+    }), {
+      state: "incomplete",
+      label: "일부 기록",
+      detail: "누락 이벤트 2개 · producer sequence gap · 실행 manifest 미기록",
+      complete: false,
+    });
+    assert.equal(runCompleteness({ dropped_count: 1 }).state, "incomplete");
+    assert.equal(runCompleteness({ telemetry_dropped_count: 1 }).state, "incomplete");
+    assert.equal(runCompleteness({ dropped_event_count: 0 }).state, "unknown");
+    assert.equal(runCompleteness({ gap_state: "gap" }).state, "incomplete");
+    assert.equal(runCompleteness({ sequence_state: "gap" }).state, "incomplete");
+    assert.equal(
+      runCompleteness({ completeness: "INCOMPLETE" }).detail,
+      "저장소가 불완전한 실행으로 표시했습니다.",
+    );
+    assert.equal(runCompleteness({ completeness: "partial" }).state, "incomplete");
+    assert.deepEqual(runCompleteness({ completeness: "best_effort" }), {
+      state: "best_effort",
+      label: "최선 확인",
+      detail: "관측된 범위에서는 gap이나 dropped event가 없습니다.",
+      complete: false,
+    });
+    assert.equal(
+      runCompleteness({ manifest_state: "missing" }).detail,
+      "legacy 실행: manifest가 기록되지 않았습니다.",
+    );
+    assert.equal(runCompleteness(null).state, "unknown");
+    assert.equal(runCompleteness([]).state, "unknown");
   });
 });
 
@@ -675,7 +786,7 @@ describe("interaction reconstruction", () => {
 
     const ready = normalizeTargetManifest(targetManifest());
     assert.deepEqual(formatTurnIdentity(turn, ready), {
-      text: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers",
+      text: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers · 보고 모델 2개",
       title: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers (hf_transformers) · Transformers 4.55.0 · Torch 2.7.1 · 보고 모델 2개: served-a, served-b",
     });
 
