@@ -498,13 +498,13 @@ describe("target execution identity", () => {
     assert.equal(targetIdentityFromRun({}).state, "missing");
   });
 
-  it("uses stable arrival order only as a fallback for malformed producer sequences", () => {
+  it("uses row id and then stable arrival as fallbacks for malformed producer sequences", () => {
     const first = record(
       TARGET_MANIFEST_KIND,
       targetManifest(),
       { session_id: null, interaction_id: null, turn_id: null },
     );
-    first.event.sequence = "bad";
+    first.event.sequence = 0;
     const second = record(
       TARGET_MANIFEST_KIND,
       targetManifest({ backendAlias: "hf_processor" }),
@@ -512,7 +512,15 @@ describe("target execution identity", () => {
     );
     second.event.sequence = null;
 
-    assert.equal(targetManifestRecord([first, second]), first);
+    assert.equal(targetManifestRecord([second, first]), first);
+
+    const noOrderFirst = {
+      event: { ...first.event, sequence: "bad" },
+    };
+    const noOrderSecond = {
+      event: { ...second.event, sequence: null },
+    };
+    assert.equal(targetManifestRecord([noOrderSecond, noOrderFirst]), noOrderSecond);
   });
 });
 
@@ -577,6 +585,51 @@ describe("session grouping", () => {
       [earlierSession, SESSION],
     );
     assert.deepEqual(interactionModels([]), []);
+    assert.deepEqual(deriveSessions(null), []);
+    assert.deepEqual(interactionModels(null), []);
+  });
+
+  it("uses producer order when row arrival disagrees for session boundaries", () => {
+    const laterSession = "session_later";
+    const laterInteraction = "interaction_later";
+    const secondInteraction = "interaction_second";
+    const storedFirst = record(
+      "interaction.started",
+      { user_message: "stored first, produced last" },
+      { session_id: laterSession, interaction_id: laterInteraction },
+    );
+    storedFirst.event.sequence = 6;
+    const storedSecond = record(
+      "interaction.completed",
+      {},
+      { session_id: SESSION, interaction_id: secondInteraction },
+    );
+    storedSecond.event.sequence = 4;
+    const storedThird = record(
+      "interaction.started",
+      { user_message: "second interaction" },
+      { session_id: SESSION, interaction_id: secondInteraction },
+    );
+    storedThird.event.sequence = 3;
+    const storedFourth = record("interaction.completed", {});
+    storedFourth.event.sequence = 2;
+    const storedLast = record("interaction.started", { user_message: "produced first" });
+    storedLast.event.sequence = 1;
+
+    const records = [storedFirst, storedSecond, storedThird, storedFourth, storedLast];
+    const models = interactionModels(records);
+
+    assert.deepEqual(models.map((session) => session.id), [SESSION, laterSession]);
+    assert.equal(models[0].first, storedLast);
+    assert.equal(models[0].last, storedSecond);
+    assert.deepEqual(
+      models[0].interactions.map((interaction) => interaction.id),
+      [INTERACTION, secondInteraction],
+    );
+    assert.deepEqual(
+      deriveSessions(records).map((session) => session.id),
+      [laterSession, SESSION],
+    );
   });
 });
 

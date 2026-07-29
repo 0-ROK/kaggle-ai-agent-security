@@ -9,6 +9,7 @@ import {
 import {
   buildInteractionCore,
   compactText,
+  compareRecords,
   eventContext,
   eventPayload,
   familyForKind,
@@ -49,18 +50,12 @@ export function targetManifestRecord(records) {
   const candidates = Array.isArray(records)
     ? records.filter((record) => record?.event?.kind === TARGET_MANIFEST_KIND)
     : [];
-  let selected = null;
-  let selectedSequence = Number.POSITIVE_INFINITY;
-  for (const candidate of candidates) {
-    const sequence = Number.isInteger(candidate.event.sequence)
-      ? candidate.event.sequence
-      : Number.POSITIVE_INFINITY;
-    if (selected === null || sequence < selectedSequence) {
-      selected = candidate;
-      selectedSequence = sequence;
-    }
-  }
-  return selected;
+  return candidates.reduce(
+    (selected, candidate) => (
+      selected === null || compareRecords(candidate, selected) < 0 ? candidate : selected
+    ),
+    null,
+  );
 }
 
 export function targetIdentityFromRecords(records) {
@@ -197,7 +192,8 @@ export function toolStatus(tool) {
 
 export function deriveSessions(records) {
   const sessions = new Map();
-  for (const record of records) {
+  const orderedRecords = Array.isArray(records) ? [...records].sort(compareRecords) : [];
+  for (const record of orderedRecords) {
     const context = eventContext(record);
     if (!context.session_id) continue;
     let session = sessions.get(context.session_id);
@@ -221,12 +217,13 @@ export function deriveSessions(records) {
   }
   return [...sessions.values()]
     .map((session) => ({ ...session, status: recordStatus(session.records) }))
-    .sort((left, right) => right.last.id - left.last.id);
+    .sort((left, right) => compareRecords(right.last, left.last));
 }
 
 export function interactionModels(records) {
   const sessions = new Map();
-  for (const record of records) {
+  const orderedRecords = Array.isArray(records) ? [...records].sort(compareRecords) : [];
+  for (const record of orderedRecords) {
     const context = eventContext(record);
     if (!context.session_id || !context.interaction_id) continue;
     let session = sessions.get(context.session_id);
@@ -257,12 +254,12 @@ export function interactionModels(records) {
   }
 
   return [...sessions.values()]
-    .sort((left, right) => left.first.id - right.first.id)
+    .sort((left, right) => compareRecords(left.first, right.first))
     .map((session) => ({
       ...session,
       status: recordStatus(session.records),
       interactions: [...session.interactions.values()]
-        .sort((left, right) => left.first.id - right.first.id)
+        .sort((left, right) => compareRecords(left.first, right.first))
         .map(buildInteraction),
     }));
 }
