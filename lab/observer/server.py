@@ -6,22 +6,28 @@ import argparse
 import json
 import secrets
 import sqlite3
-import threading
 import time
 from collections.abc import Callable
-from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
+from lab.shared.http import (
+    TtlSessionStore,
+    bearer_matches,
+    classify_error,
+    presented_cookie,
+    read_json_body,
+    security_headers,
+    session_cookie,
+)
 from lab.shared.protocol import (
     MAX_INGEST_BYTES,
     MAX_REQUEST_BYTES,
     LabError,
     canonical_json_bytes,
     create_token_file,
-    decode_json_object,
     require_field,
     require_loopback_host,
     resolve_token,
@@ -33,7 +39,6 @@ from lab.telemetry import TelemetryEvent
 
 from .store import ObserverStore
 
-_JSON_CONTENT_TYPE: Final[str] = "application/json"
 _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
@@ -90,48 +95,28 @@ class ObserverHTTPServer(ThreadingHTTPServer):
             or token_matches(self.console_token, self.reader_token)
         ):
             raise ValueError("observer role tokens must be pairwise distinct")
-        self._clock = clock
-        self._sessions: dict[str, float] = {}
-        self._sessions_lock = threading.Lock()
+        self._sessions: TtlSessionStore[None] = TtlSessionStore(
+            ttl_s=_SESSION_TTL_S,
+            value_factory=lambda: secrets.token_urlsafe(32),
+            clock=clock,
+        )
         super().__init__(server_address, ObserverRequestHandler)
 
     def create_console_session(self) -> str:
         """Issue one console session that expires with the cookie it is sent in."""
 
-        value = secrets.token_urlsafe(32)
-        with self._sessions_lock:
-            self._expire_console_sessions()
-            self._sessions[value] = self._clock() + _SESSION_TTL_S
-        return value
+        return self._sessions.create(None)
 
     def valid_console_session(self, value: str | None) -> bool:
-        if value is None:
-            return False
-        with self._sessions_lock:
-            self._expire_console_sessions()
-            return value in self._sessions
+        return self._sessions.contains(value)
 
     def revoke_console_session(self, value: str | None) -> bool:
         """Drop one console session so an explicit logout takes effect at once."""
 
-        if value is None:
-            return False
-        with self._sessions_lock:
-            self._expire_console_sessions()
-            return self._sessions.pop(value, None) is not None
+        return self._sessions.discard(value)
 
     def console_session_count(self) -> int:
-        with self._sessions_lock:
-            self._expire_console_sessions()
-            return len(self._sessions)
-
-    def _expire_console_sessions(self) -> None:
-        """Forget every deadline that has passed; callers already hold the lock."""
-
-        now = self._clock()
-        expired = [value for value, deadline in self._sessions.items() if deadline <= now]
-        for value in expired:
-            del self._sessions[value]
+        return self._sessions.count()
 
 
 def build_observer_server(
@@ -176,7 +161,7 @@ def _ingest_batch(body: dict[str, Any]) -> list[TelemetryEvent]:
 def _console_cookie(value: str, max_age: int) -> str:
     """Render the console session cookie; ``max_age=0`` clears it."""
 
-    return f"{_CONSOLE_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+    return session_cookie(_CONSOLE_COOKIE, value, max_age)
 
 
 class ObserverRequestHandler(BaseHTTPRequestHandler):
@@ -203,6 +188,20 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         del format, args
 
     def _dispatch(self, method: str) -> None:
+        try:
+            self._route(method)
+        except Exception as exc:
+            envelope = classify_error(
+                exc,
+                internal_code="observer_internal_error",
+                internal_message="observer request failed",
+            )
+            if envelope is None:
+                self.close_connection = True
+                return
+            self._error(*envelope)
+
+    def _route(self, method: str) -> None:
         parsed = urlsplit(self.path)
         if method == "GET" and parsed.path in _STATIC_FILES:
             self._static(parsed.path)
@@ -327,14 +326,16 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         filename, content_type = _STATIC_FILES[path]
         try:
             data = (_STATIC_DIR / filename).read_bytes()
-        except OSError:
-            self._error(500, "static_asset_unavailable", "static console asset is unavailable")
-            return
+        except OSError as exc:
+            raise LabError(
+                500,
+                "static_asset_unavailable",
+                "static console asset is unavailable",
+            ) from exc
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self._security_headers()
         self.end_headers()
         self.wfile.write(data)
         self.wfile.flush()
@@ -440,9 +441,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "keep-alive")
+        self._security_headers()
         self.end_headers()
         last_write = time.monotonic()
         try:
@@ -492,9 +493,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "keep-alive")
+        self._security_headers()
         self.end_headers()
         last_write = time.monotonic()
         try:
@@ -536,50 +537,20 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
     def _console_session(self) -> str | None:
         """Return the presented console session only while it is still valid."""
 
-        raw_cookie = self.headers.get("Cookie")
-        if raw_cookie is None:
-            return None
-        try:
-            jar = cookies.SimpleCookie(raw_cookie)
-        except cookies.CookieError:
-            return None
-        morsel = jar.get(_CONSOLE_COOKIE)
-        if morsel is None or not self.observer.valid_console_session(morsel.value):
-            return None
-        return morsel.value
+        value = presented_cookie(self.headers, _CONSOLE_COOKIE)
+        return value if self.observer.valid_console_session(value) else None
 
     def _bearer_matches(self, expected: str) -> bool:
-        values = self.headers.get_all("Authorization", failobj=[])
-        if len(values) != 1:
-            return False
-        scheme, separator, presented = values[0].partition(" ")
-        return separator == " " and scheme == "Bearer" and token_matches(expected, presented)
+        return bearer_matches(self.headers, expected)
+
+    def _security_headers(self) -> None:
+        for name, value in security_headers():
+            self.send_header(name, value)
 
     def _read_json(self, *, max_bytes: int) -> dict[str, Any]:
         """Read one request body through the shared strict JSON boundary."""
 
-        if self.headers.get_all("Transfer-Encoding", failobj=[]):
-            raise LabError(
-                400,
-                "unsupported_transfer_encoding",
-                "transfer-encoded request bodies are not supported",
-            )
-        lengths = self.headers.get_all("Content-Length", failobj=[])
-        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
-            raise LabError(411, "content_length_required", "Content-Length is required")
-        length = int(lengths[0])
-        if length > max_bytes:
-            raise LabError(413, "request_too_large", "request body exceeds the size limit")
-        content_types = self.headers.get_all("Content-Type", failobj=[])
-        if (
-            len(content_types) != 1
-            or content_types[0].split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE
-        ):
-            raise LabError(415, "invalid_content_type", "Content-Type must be application/json")
-        data = self.rfile.read(length)
-        if len(data) != length:
-            raise LabError(400, "incomplete_request_body", "request body is incomplete")
-        return decode_json_object(data, max_bytes=max_bytes)
+        return read_json_body(self.headers, self.rfile, max_bytes=max_bytes)
 
     def _json(
         self,
@@ -594,8 +565,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self._security_headers()
         if extra_headers:
             for name, header_value in extra_headers.items():
                 self.send_header(name, header_value)

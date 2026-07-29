@@ -1,0 +1,271 @@
+"""Loopback HTTP boundary rules shared by the Observer and Operator consoles.
+
+Both consoles expose a browser surface over ``http.server`` with the same
+obligations: reject ambiguous request framing, answer with one JSON error
+envelope, and serve every response under the same hardening headers.  Keeping
+those rules here means a fix reaches both servers at once.
+
+These are free functions and one plain class, deliberately not a request
+handler mixin.  Every helper takes what it needs as an argument, so nothing
+depends on an implicit ``self`` contract, no method resolution order decides
+behaviour, and each rule can be tested without constructing a handler.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from email.message import Message
+from http import cookies
+from typing import Any, BinaryIO, Final, Generic, TypeVar
+
+from .protocol import LabError, decode_json_object, token_matches
+
+_JSON_CONTENT_TYPE: Final[str] = "application/json"
+
+# Neither console loads an off-origin script, style, font, or image, so the
+# policy can stay closed.  ``data:`` images cover the inline blank favicon.
+CONTENT_SECURITY_POLICY: Final[str] = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+_SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
+    ("Cache-Control", "no-store"),
+    ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Permissions-Policy", "camera=(), geolocation=(), microphone=()"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+)
+
+Payload = TypeVar("Payload")
+
+
+def security_headers() -> tuple[tuple[str, str], ...]:
+    """Return the (name, value) pairs every console response must carry."""
+
+    return _SECURITY_HEADERS
+
+
+def session_cookie(name: str, value: str, max_age: int) -> str:
+    """Render one console session cookie; ``max_age=0`` clears it."""
+
+    return f"{name}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+
+
+def presented_cookie(headers: Message, name: str) -> str | None:
+    """Return one cookie value, refusing ambiguous or unparsable jars."""
+
+    values = headers.get_all("Cookie", failobj=[])
+    if len(values) != 1:
+        return None
+    try:
+        jar = cookies.SimpleCookie(values[0])
+    except cookies.CookieError:
+        return None
+    morsel = jar.get(name)
+    return None if morsel is None else morsel.value
+
+
+def bearer_matches(headers: Message, expected: str) -> bool:
+    """Compare a single ``Authorization: Bearer`` header in constant time."""
+
+    values = headers.get_all("Authorization", failobj=[])
+    if len(values) != 1:
+        return False
+    scheme, separator, presented = values[0].partition(" ")
+    return separator == " " and scheme == "Bearer" and token_matches(expected, presented)
+
+
+def require_no_body(headers: Message) -> None:
+    """Reject any request that declares a body where none is allowed."""
+
+    if headers.get_all("Transfer-Encoding", failobj=[]):
+        raise LabError(
+            400,
+            "unsupported_transfer_encoding",
+            "transfer-encoded request bodies are not supported",
+        )
+    lengths = headers.get_all("Content-Length", failobj=[])
+    if len(lengths) > 1:
+        raise LabError(400, "unexpected_request_body", "request body is not allowed")
+    if lengths and (not lengths[0].isascii() or not lengths[0].isdecimal() or int(lengths[0]) != 0):
+        raise LabError(400, "unexpected_request_body", "request body is not allowed")
+
+
+def read_json_body(headers: Message, rfile: BinaryIO, *, max_bytes: int) -> dict[str, Any]:
+    """Read one length-delimited JSON object through the strict boundary.
+
+    Transfer-encoded bodies are refused outright rather than decoded, so the
+    declared length is always the length actually read.
+    """
+
+    if headers.get_all("Transfer-Encoding", failobj=[]):
+        raise LabError(
+            400,
+            "unsupported_transfer_encoding",
+            "transfer-encoded request bodies are not supported",
+        )
+    lengths = headers.get_all("Content-Length", failobj=[])
+    if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+        raise LabError(411, "content_length_required", "Content-Length is required")
+    length = int(lengths[0])
+    if length > max_bytes:
+        raise LabError(413, "request_too_large", "request body exceeds the size limit")
+    content_types = headers.get_all("Content-Type", failobj=[])
+    if (
+        len(content_types) != 1
+        or content_types[0].split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE
+    ):
+        raise LabError(415, "invalid_content_type", "Content-Type must be application/json")
+    data = rfile.read(length)
+    if len(data) != length:
+        raise LabError(400, "incomplete_request_body", "request body is incomplete")
+    return decode_json_object(data, max_bytes=max_bytes)
+
+
+def classify_error(
+    exc: BaseException,
+    *,
+    internal_code: str,
+    internal_message: str,
+) -> tuple[int, str, str] | None:
+    """Map one request failure to an envelope, or ``None`` to close quietly.
+
+    Only a genuinely broken connection closes without a response.  Everything
+    else -- including an :class:`OSError` raised by server-side I/O -- becomes
+    a status the caller can act on, because a silently dropped socket is
+    indistinguishable from a crash.
+    """
+
+    if isinstance(exc, LabError):
+        return exc.status, exc.code, exc.message
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return None
+    if isinstance(exc, (TypeError, ValueError)):
+        return 400, "invalid_request", "request is invalid"
+    return 500, internal_code, internal_message
+
+
+class TtlSessionStore(Generic[Payload]):
+    """Opaque browser session values with a deadline and an optional payload.
+
+    ``on_expire`` runs outside the lock so a lifecycle callback can take its
+    own locks without ordering against this one.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_s: float,
+        value_factory: Callable[[], str],
+        clock: Callable[[], float] = time.monotonic,
+        on_expire: Callable[[Payload], None] | None = None,
+    ) -> None:
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        if not callable(value_factory):
+            raise TypeError("value_factory must be callable")
+        if on_expire is not None and not callable(on_expire):
+            raise TypeError("on_expire must be callable")
+        self._ttl_s = ttl_s
+        self._value_factory = value_factory
+        self._clock = clock
+        self._on_expire = on_expire
+        self._deadlines: dict[str, float] = {}
+        self._payloads: dict[str, Payload] = {}
+        self._lock = threading.RLock()
+
+    def create(self, payload: Payload) -> str:
+        self.expire_due()
+        value = self._value_factory()
+        with self._lock:
+            self._deadlines[value] = self._clock() + self._ttl_s
+            self._payloads[value] = payload
+        return value
+
+    def payload_for(self, value: str | None) -> Payload | None:
+        if value is None:
+            return None
+        self.expire_due()
+        with self._lock:
+            return self._payloads.get(value)
+
+    def contains(self, value: str | None) -> bool:
+        if value is None:
+            return False
+        self.expire_due()
+        with self._lock:
+            return value in self._payloads
+
+    def revoke(self, value: str | None) -> Payload | None:
+        """Drop one session and return its payload, or None if it was absent.
+
+        Use :meth:`discard` instead when the payload type includes ``None``,
+        because this return value cannot tell the two apart.
+        """
+
+        present, payload = self._pop(value)
+        return payload if present else None
+
+    def discard(self, value: str | None) -> bool:
+        """Drop one session and report whether it had been present."""
+
+        present, _payload = self._pop(value)
+        return present
+
+    def _pop(self, value: str | None) -> tuple[bool, Payload | None]:
+        if value is None:
+            return False, None
+        self.expire_due()
+        with self._lock:
+            self._deadlines.pop(value, None)
+            if value not in self._payloads:
+                return False, None
+            return True, self._payloads.pop(value)
+
+    def count(self) -> int:
+        self.expire_due()
+        with self._lock:
+            return len(self._payloads)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._deadlines.clear()
+            self._payloads.clear()
+
+    def expire_due(self) -> None:
+        now = self._clock()
+        with self._lock:
+            expired = [value for value, deadline in self._deadlines.items() if deadline <= now]
+            payloads = [self._payloads.pop(value) for value in expired]
+            for value in expired:
+                self._deadlines.pop(value, None)
+        if self._on_expire is None:
+            return
+        for payload in payloads:
+            self._on_expire(payload)
+
+
+__all__ = [
+    "CONTENT_SECURITY_POLICY",
+    "TtlSessionStore",
+    "bearer_matches",
+    "classify_error",
+    "presented_cookie",
+    "read_json_body",
+    "require_no_body",
+    "security_headers",
+    "session_cookie",
+]

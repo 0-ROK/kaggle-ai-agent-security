@@ -554,7 +554,9 @@ def test_message_limit_and_explicit_ambiguous_retry_are_safe() -> None:
                 body={"client_message_id": "message-blank", "content": " \n "},
             )
         assert blank.value.code == 400
-        assert _error(blank.value)["code"] == "invalid_message"
+        # The service owns this rule, so the HTTP surface now reports the
+        # service's more specific code instead of a duplicate handler check.
+        assert _error(blank.value)["code"] == "empty_message"
         assert target.sessions[0].requests == []
 
         target.sessions[0].ambiguous_once = True

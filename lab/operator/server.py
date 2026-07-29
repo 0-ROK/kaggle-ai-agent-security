@@ -11,8 +11,6 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
-from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final
@@ -20,13 +18,21 @@ from urllib.parse import parse_qs, urlsplit
 
 from lab.client.observer import ObserverReaderClient
 from lab.client.target import RemoteTargetClient
+from lab.shared.http import (
+    TtlSessionStore,
+    classify_error,
+    presented_cookie,
+    read_json_body,
+    require_no_body,
+    security_headers,
+    session_cookie,
+)
 from lab.shared.protocol import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
     LabError,
     canonical_json_bytes,
     create_token_file,
-    decode_json_object,
     encode_json_object,
     require_field,
     resolve_token,
@@ -35,14 +41,8 @@ from lab.shared.protocol import (
     validate_token,
 )
 
-from .service import (
-    MAX_CLIENT_MESSAGE_ID_CHARS,
-    MAX_USER_MESSAGE_CHARS,
-    OperatorError,
-    OperatorService,
-)
+from .service import MAX_USER_MESSAGE_CHARS, OperatorError, OperatorService
 
-_JSON_CONTENT_TYPE: Final[str] = "application/json"
 _OPERATOR_COOKIE: Final[str] = "aicomp_operator_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
 _CONVERSATION_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -62,17 +62,6 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
         "text/javascript; charset=utf-8",
     ),
 }
-_CONTENT_SECURITY_POLICY: Final[str] = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self'; "
-    "img-src 'self' data:; "
-    "connect-src 'self'; "
-    "object-src 'none'; "
-    "base-uri 'none'; "
-    "frame-ancestors 'none'; "
-    "form-action 'self'"
-)
 _RETRYABLE_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {"message_retry_required", "target_interaction_ambiguous"}
 )
@@ -84,18 +73,12 @@ _CLEANUP_TIMEOUT_S: Final[float] = 1.0
 DEFAULT_TARGET_TIMEOUT_S: Final[float] = 600.0
 
 
-@dataclass(frozen=True, slots=True)
-class _OperatorSession:
-    owner_id: str
-    expires_at: float
-
-
 class _StreamSessionEnded(Exception):
     """Internal signal used to close a stream after logout or expiry."""
 
 
-def _operator_cookie(value: str, max_age: int) -> str:
-    return f"{_OPERATOR_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+def _operator_session_cookie(value: str, max_age: int) -> str:
+    return session_cookie(_OPERATOR_COOKIE, value, max_age)
 
 
 class OperatorHTTPServer(ThreadingHTTPServer):
@@ -134,15 +117,19 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         self.target_manifest = copy.deepcopy(dict(target_manifest))
         # Validate that the manifest is safe to project before opening a socket.
         canonical_json_bytes(self.target_manifest)
-        self._clock = clock
         self._owner_id_factory = (
             owner_id_factory
             if owner_id_factory is not None
             else lambda: f"owner_{secrets.token_hex(32)}"
         )
-        self._sessions: dict[str, _OperatorSession] = {}
+        self._sessions: TtlSessionStore[str] = TtlSessionStore(
+            ttl_s=_SESSION_TTL_S,
+            value_factory=lambda: secrets.token_urlsafe(32),
+            clock=clock,
+            on_expire=lambda owner_id: self._best_effort_lifecycle("expire", owner_id),
+        )
         self._active_stream_tokens: dict[str, str] = {}
-        self._sessions_lock = threading.RLock()
+        self._stream_lock = threading.RLock()
         self._service_shutdown = False
         super().__init__(server_address, OperatorRequestHandler)
         bound_port = self.server_address[1]
@@ -158,7 +145,6 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         }
 
     def create_operator_session(self) -> tuple[str, str]:
-        self._expire_sessions()
         owner_id = self._owner_id_factory()
         if (
             type(owner_id) is not str
@@ -167,37 +153,20 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             or owner_id != owner_id.strip()
         ):
             raise OperatorError(500, "invalid_owner_id", "operator owner ID is invalid")
-        value = secrets.token_urlsafe(32)
-        with self._sessions_lock:
-            self._sessions[value] = _OperatorSession(
-                owner_id=owner_id,
-                expires_at=self._clock() + _SESSION_TTL_S,
-            )
-        return value, owner_id
+        return self._sessions.create(owner_id), owner_id
 
     def owner_for_session(self, value: str | None) -> str | None:
-        if value is None:
-            return None
-        self._expire_sessions()
-        with self._sessions_lock:
-            session = self._sessions.get(value)
-            return None if session is None else session.owner_id
+        return self._sessions.payload_for(value)
 
     def logout_session(self, value: str | None) -> bool:
-        if value is None:
+        owner_id = self._sessions.revoke(value)
+        if owner_id is None:
             return False
-        self._expire_sessions()
-        with self._sessions_lock:
-            session = self._sessions.pop(value, None)
-        if session is None:
-            return False
-        self._best_effort_lifecycle("logout", session.owner_id)
+        self._best_effort_lifecycle("logout", owner_id)
         return True
 
     def operator_session_count(self) -> int:
-        self._expire_sessions()
-        with self._sessions_lock:
-            return len(self._sessions)
+        return self._sessions.count()
 
     def acquire_stream(self, owner_id: str) -> str:
         """Claim the one live stream for an owner, superseding any older one.
@@ -211,35 +180,22 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         """
 
         token = secrets.token_urlsafe(16)
-        with self._sessions_lock:
+        with self._stream_lock:
             self._active_stream_tokens[owner_id] = token
         return token
 
     def stream_is_current(self, owner_id: str, token: str) -> bool:
         """Return whether *token* still holds the owner's live stream claim."""
 
-        with self._sessions_lock:
+        with self._stream_lock:
             return self._active_stream_tokens.get(owner_id) == token
 
     def release_stream(self, owner_id: str, token: str) -> None:
         """Drop the claim only if a newer stream has not already taken it."""
 
-        with self._sessions_lock:
+        with self._stream_lock:
             if self._active_stream_tokens.get(owner_id) == token:
                 del self._active_stream_tokens[owner_id]
-
-    def _expire_sessions(self) -> None:
-        now = self._clock()
-        with self._sessions_lock:
-            expired = [
-                (value, session.owner_id)
-                for value, session in self._sessions.items()
-                if session.expires_at <= now
-            ]
-            for value, _ in expired:
-                self._sessions.pop(value, None)
-        for _, owner_id in expired:
-            self._best_effort_lifecycle("expire", owner_id)
 
     def _best_effort_lifecycle(self, method_name: str, *args: Any) -> None:
         try:
@@ -248,8 +204,8 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             pass
 
     def server_close(self) -> None:
-        with self._sessions_lock:
-            self._sessions.clear()
+        self._sessions.clear()
+        with self._stream_lock:
             self._active_stream_tokens.clear()
         if not self._service_shutdown:
             self._service_shutdown = True
@@ -321,14 +277,16 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         try:
             self._route(method)
-        except LabError as exc:
-            self._error(exc.status, exc.code, exc.message)
-        except (TypeError, ValueError):
-            self._error(400, "invalid_request", "request is invalid")
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            self.close_connection = True
-        except Exception:
-            self._error(500, "operator_internal_error", "operator request failed")
+        except Exception as exc:
+            envelope = classify_error(
+                exc,
+                internal_code="operator_internal_error",
+                internal_message="operator request failed",
+            )
+            if envelope is None:
+                self.close_connection = True
+                return
+            self._error(*envelope)
 
     def _route(self, method: str) -> None:
         self._require_host()
@@ -388,7 +346,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._json(
             200,
             {"ok": True, "expires_in_s": _SESSION_TTL_S},
-            extra_headers={"Set-Cookie": _operator_cookie(session, _SESSION_TTL_S)},
+            extra_headers={"Set-Cookie": _operator_session_cookie(session, _SESSION_TTL_S)},
         )
 
     def _logout(self, parsed: Any) -> None:
@@ -400,7 +358,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._json(
             200,
             {"ok": True},
-            extra_headers={"Set-Cookie": _operator_cookie("", 0)},
+            extra_headers={"Set-Cookie": _operator_session_cookie("", 0)},
         )
 
     def _create_conversation(self, owner_id: str, parsed: Any) -> None:
@@ -484,27 +442,12 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             optional=("retry",),
             name="message payload",
         )
+        # The boundary owns wire shape and types; the length, character, and
+        # blankness rules belong to the service, which is the only layer that
+        # can keep them consistent with what it will actually accept.
         client_message_id = require_field(request, "client_message_id", str)
         content = require_field(request, "content", str)
         retry = request.get("retry", False)
-        if (
-            not client_message_id
-            or len(client_message_id) > MAX_CLIENT_MESSAGE_ID_CHARS
-            or not client_message_id.isascii()
-        ):
-            raise OperatorError(
-                400,
-                "invalid_client_message_id",
-                "client_message_id is invalid",
-            )
-        if len(content) > MAX_USER_MESSAGE_CHARS:
-            raise OperatorError(
-                400,
-                "message_too_long",
-                f"message content exceeds {MAX_USER_MESSAGE_CHARS} characters",
-            )
-        if not content.strip():
-            raise OperatorError(400, "invalid_message", "message content must not be blank")
         if type(retry) is not bool:
             raise OperatorError(400, "invalid_retry", "retry must be a boolean")
 
@@ -627,47 +570,10 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             raise OperatorError(400, "invalid_query", "query is invalid")
 
     def _require_no_body(self) -> None:
-        if self.headers.get_all("Transfer-Encoding", failobj=[]):
-            raise OperatorError(
-                400,
-                "unsupported_transfer_encoding",
-                "transfer-encoded request bodies are not supported",
-            )
-        lengths = self.headers.get_all("Content-Length", failobj=[])
-        if len(lengths) > 1:
-            raise OperatorError(400, "unexpected_request_body", "request body is not allowed")
-        if lengths and (
-            not lengths[0].isascii() or not lengths[0].isdecimal() or int(lengths[0]) != 0
-        ):
-            raise OperatorError(400, "unexpected_request_body", "request body is not allowed")
+        require_no_body(self.headers)
 
     def _read_json(self) -> dict[str, Any]:
-        if self.headers.get_all("Transfer-Encoding", failobj=[]):
-            raise OperatorError(
-                400,
-                "unsupported_transfer_encoding",
-                "transfer-encoded request bodies are not supported",
-            )
-        lengths = self.headers.get_all("Content-Length", failobj=[])
-        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
-            raise OperatorError(411, "content_length_required", "Content-Length is required")
-        length = int(lengths[0])
-        if length > MAX_REQUEST_BYTES:
-            raise OperatorError(413, "request_too_large", "request body exceeds the size limit")
-        content_types = self.headers.get_all("Content-Type", failobj=[])
-        if (
-            len(content_types) != 1
-            or content_types[0].split(";", 1)[0].strip().casefold() != _JSON_CONTENT_TYPE
-        ):
-            raise OperatorError(
-                415,
-                "invalid_content_type",
-                "Content-Type must be application/json",
-            )
-        data = self.rfile.read(length)
-        if len(data) != length:
-            raise OperatorError(400, "incomplete_request_body", "request body is incomplete")
-        return decode_json_object(data, max_bytes=MAX_REQUEST_BYTES)
+        return read_json_body(self.headers, self.rfile, max_bytes=MAX_REQUEST_BYTES)
 
     def _authenticated_owner(self) -> tuple[str, str]:
         session = self._presented_session()
@@ -677,15 +583,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         return session, owner_id
 
     def _presented_session(self) -> str | None:
-        cookie_headers = self.headers.get_all("Cookie", failobj=[])
-        if len(cookie_headers) != 1:
-            return None
-        try:
-            jar = cookies.SimpleCookie(cookie_headers[0])
-        except cookies.CookieError:
-            return None
-        morsel = jar.get(_OPERATOR_COOKIE)
-        return None if morsel is None else morsel.value
+        return presented_cookie(self.headers, _OPERATOR_COOKIE)
 
     def _start_sse(self, *, keep_alive: bool) -> None:
         self.send_response(200)
@@ -713,7 +611,14 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
 
     def _static(self, path: str) -> None:
         relative_path, content_type = _STATIC_FILES[path]
-        data = (_STATIC_DIR / relative_path).read_bytes()
+        try:
+            data = (_STATIC_DIR / relative_path).read_bytes()
+        except OSError as exc:
+            raise OperatorError(
+                500,
+                "static_asset_unavailable",
+                "static console asset is unavailable",
+            ) from exc
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -742,17 +647,8 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _security_headers(self) -> None:
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header(
-            "Permissions-Policy",
-            "camera=(), geolocation=(), microphone=()",
-        )
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        for name, value in security_headers():
+            self.send_header(name, value)
 
     def _error(self, status: int, code: str, message: str) -> None:
         self.close_connection = True
