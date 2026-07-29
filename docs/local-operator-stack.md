@@ -51,6 +51,11 @@ directory는 current-user 소유 `0700`, lock·token·config·database 파일은
 `observer-console.token`의 한 줄 값을 사용합니다. 다른 role token을 browser에
 입력하지 않습니다.
 
+state directory에 미리 놓인 symlink, hard link, FIFO와 안전하지 않은 mode의
+SQLite 본체·sidecar는 시작 전에 거부합니다. `0700` directory를 다른 사용자가
+변경할 수 없다는 전제이며, 검증과 SQLite open 사이에 current user가 동시에
+경로를 교체하는 공격은 위협 모델에 포함하지 않습니다.
+
 포그라운드 log는 child별 `[observer]`, `[target]`, `[operator]`와 supervisor의
 `[stack]` prefix로 합쳐집니다. 종료할 때는 launcher terminal에서 `Ctrl+C`를 한
 번 누릅니다. launcher는 Operator → Target → Observer 순으로 정리하고 정상 종료
@@ -67,10 +72,13 @@ directory는 current-user 소유 `0700`, lock·token·config·database 파일은
   --observer-port 8766 \
   --operator-port 8767 \
   --startup-timeout-s 300 \
+  --target-timeout-s 600 \
   --open-browser
 ```
 
 - `--agent`는 `deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`만 받습니다.
+- `--target-timeout-s`는 Operator가 한 Target 상호작용을 기다리는 최대
+  시간이며 기본값은 600초입니다.
 - vLLM alias에는 `--allow-experimental`과 `--provider-config`가 모두
   필요합니다. worker는 launcher가 관리하지 않으므로 먼저 별도 terminal에서
   healthy 상태로 실행해야 합니다.
