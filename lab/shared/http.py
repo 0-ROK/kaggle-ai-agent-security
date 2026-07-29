@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from email.message import Message
 from http import cookies
 from typing import Any, BinaryIO, Final, Generic, TypeVar
@@ -158,6 +158,31 @@ def classify_error(
     return 500, internal_code, internal_message
 
 
+class MethodNotAllowed(LabError):
+    """A 405 that carries the Allow header the status is required to have.
+
+    RFC 9110 obliges an origin server answering 405 to name the methods the
+    target resource does support, so the allowed set is a constructor argument
+    rather than something a caller can forget.
+    """
+
+    __slots__ = ("allow",)
+
+    def __init__(self, allowed: Iterable[str]) -> None:
+        allow = ", ".join(sorted({method for method in allowed}))
+        if not allow:
+            raise ValueError("a 405 must name at least one allowed method")
+        super().__init__(405, "method_not_allowed", "method is not allowed")
+        self.allow = allow
+
+
+def allow_header(exc: BaseException) -> dict[str, str]:
+    """Return the Allow header an error requires, or nothing."""
+
+    allow = getattr(exc, "allow", None)
+    return {"Allow": allow} if type(allow) is str and allow else {}
+
+
 def unhandled_status_error(code: int) -> LabError:
     """Map a status the stdlib handler raised on its own into the lab envelope.
 
@@ -167,10 +192,11 @@ def unhandled_status_error(code: int) -> LabError:
     that carries none of a service's headers or error contract.  Handlers
     override ``send_error`` and render this instead.
 
-    501 there means "this server implements no such method", so 405 states it
-    precisely and matches what the routed paths already return.  Every other
-    status collapses to a generic code with a fixed message, because the
-    stdlib's own text echoes the request back.
+    The status is preserved.  501 there means the server implements the method
+    for no resource at all, which is what 501 is for; 405 is for a method the
+    server does know but does not allow on the target resource, and it obliges
+    the response to carry Allow, which this path cannot populate.  Only the
+    stdlib's message is dropped, because it echoes the request back.
     """
 
     # The stdlib passes an http.HTTPStatus, which is an IntEnum, so this
@@ -179,7 +205,7 @@ def unhandled_status_error(code: int) -> LabError:
         raise TypeError("code must be an integer HTTP status")
     status = int(code)
     if status == 501:
-        return LabError(405, "method_not_allowed", "method is not allowed")
+        return LabError(501, "method_not_implemented", "method is not implemented")
     status = status if 400 <= status <= 599 else 500
     if status < 500:
         return LabError(status, "invalid_request", "request could not be processed")
@@ -288,7 +314,9 @@ class TtlSessionStore(Generic[Payload]):
 
 __all__ = [
     "CONTENT_SECURITY_POLICY",
+    "MethodNotAllowed",
     "TtlSessionStore",
+    "allow_header",
     "bearer_matches",
     "classify_error",
     "presented_cookie",

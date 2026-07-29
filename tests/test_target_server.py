@@ -285,9 +285,10 @@ def test_session_endpoints_cover_interact_trace_snapshots_seed_and_delete():
 
 def test_exact_method_path_and_json_field_allowlists():
     with running_server() as server:
-        status, _, payload = request(server, "GET", "/v1/sessions")
+        status, headers, payload = request(server, "GET", "/v1/sessions")
         assert status == 405
         assert payload["error"]["code"] == "method_not_allowed"
+        assert headers["Allow"] == "POST"
 
         status, _, payload = request(server, "GET", "/v1/models")
         assert status == 404
@@ -311,13 +312,17 @@ def test_exact_method_path_and_json_field_allowlists():
         assert status == 400
         assert payload["error"]["code"] == "invalid_field_type"
 
-        status, _, payload = request(server, "HEAD", "/healthz")
-        assert status == 405
-        assert payload is None
+        # A method the server implements for no resource is 501, not 405;
+        # 405 is for a method it knows but does not allow on this path, and
+        # that answer must name the ones it does allow.
+        status, headers, payload = request(server, "BREW", "/healthz")
+        assert status == 501
+        assert payload["error"]["code"] == "method_not_implemented"
 
-        status, _, payload = request(server, "BREW", "/healthz")
+        status, headers, payload = request(server, "HEAD", "/healthz")
         assert status == 405
-        assert payload["error"]["code"] == "method_not_allowed"
+        assert headers["Allow"] == "GET"
+        assert payload is None
 
 
 def test_transfer_encoding_is_rejected_without_processing_a_body():

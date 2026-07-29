@@ -13,7 +13,9 @@ from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
 from lab.shared.http import (
+    MethodNotAllowed,
     TtlSessionStore,
+    allow_header,
     bearer_matches,
     classify_error,
     presented_cookie,
@@ -187,6 +189,11 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        # HEAD must route exactly as GET and answer with the same status and
+        # headers; only the body is withheld, which _json and _static do.
+        self._dispatch("GET")
+
     def log_message(self, format: str, *args: Any) -> None:
         del format, args
 
@@ -222,7 +229,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             if envelope is None:
                 self.close_connection = True
                 return
-            self._error(*envelope)
+            self._error(*envelope, extra_headers=allow_header(exc))
 
     def _route(self, method: str) -> None:
         parsed = urlsplit(self.path)
@@ -268,8 +275,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._error(401, "reader_unauthorized", "reader authentication is required")
             return
         if method != "GET":
-            self._error(405, "method_not_allowed", "method is not allowed")
-            return
+            raise MethodNotAllowed(["GET"])
         if parsed.path == "/v1/read/health":
             if parsed.query:
                 self._error(400, "invalid_reader_query", "reader query is invalid")
@@ -360,7 +366,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self._security_headers()
         self.end_headers()
-        self.wfile.write(data)
+        # A HEAD response carries the headers its GET would, and no body.
+        if self.command != "HEAD":
+            self.wfile.write(data)
         self.wfile.flush()
 
     def _ingest_events(self) -> None:
@@ -423,8 +431,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 return
         if len(parts) == 5 and parts[:3] == ["", "v1", "runs"] and parts[4] == "events":
             if method != "GET" or not parts[3]:
-                self._error(405, "method_not_allowed", "method is not allowed")
-                return
+                raise MethodNotAllowed(["GET"])
             query = parse_qs(parsed.query, strict_parsing=False)
             try:
                 limit = int(query.get("limit", ["1000"])[0])
@@ -616,7 +623,14 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         self.wfile.flush()
 
-    def _error(self, status: int, code: str, message: str) -> None:
+    def _error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         # An error can be answered without having read the request body -- an
         # unimplemented method, a rejected credential -- and those unread bytes
         # would be parsed as the next request on a reused connection.  Retiring
@@ -626,7 +640,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self._json(
             status,
             LabError(status, code, message).to_dict(),
-            extra_headers={"Connection": "close"},
+            extra_headers={"Connection": "close", **(extra_headers or {})},
         )
 
 

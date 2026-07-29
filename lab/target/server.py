@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from lab.shared.http import unhandled_status_error
+from lab.shared.http import MethodNotAllowed, allow_header, unhandled_status_error
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
@@ -232,18 +232,16 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
                 raise LabError(404, "endpoint_not_found", "endpoint was not found")
             endpoint, arguments, allowed_methods = resolved
             if method not in allowed_methods:
-                raise LabError(405, "method_not_allowed", "method is not allowed for this endpoint")
+                raise MethodNotAllowed(allowed_methods)
 
             body_required = method in {"POST", "PUT"}
             body = self._read_json_body(required=body_required)
             response, status = self._invoke(endpoint, arguments, body)
             self._send_json(status, response)
         except LabError as exc:
-            extra_headers = (
-                {"WWW-Authenticate": f'Bearer realm="{PROTOCOL_NAME}"'}
-                if exc.status == 401
-                else None
-            )
+            extra_headers = allow_header(exc)
+            if exc.status == 401:
+                extra_headers["WWW-Authenticate"] = f'Bearer realm="{PROTOCOL_NAME}"'
             try:
                 self._send_json(exc.status, exc.to_dict(), extra_headers=extra_headers)
             except OSError:

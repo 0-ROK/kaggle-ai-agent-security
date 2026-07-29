@@ -13,7 +13,9 @@ import pytest
 
 from lab.shared.http import (
     CONTENT_SECURITY_POLICY,
+    MethodNotAllowed,
     TtlSessionStore,
+    allow_header,
     bearer_matches,
     classify_error,
     presented_cookie,
@@ -314,13 +316,34 @@ def test_session_store_is_safe_under_concurrent_creation() -> None:
     assert len(set(created)) == 200
 
 
-def test_unhandled_status_error_reports_an_unimplemented_method_as_405() -> None:
+def test_unhandled_status_error_keeps_an_unimplemented_method_as_501() -> None:
+    """501 is the status for a method the server implements nowhere.
+
+    405 would be wrong here twice over: it means the method is known but not
+    allowed on this resource, and it obliges the response to carry Allow,
+    which this path has no allowed set to name.
+    """
+
     # The stdlib raises this one itself when no do_<METHOD> exists, and passes
     # an http.HTTPStatus rather than a plain int.
     for code in (501, HTTPStatus.NOT_IMPLEMENTED):
         error = unhandled_status_error(code)
-        assert (error.status, error.code) == (405, "method_not_allowed")
+        assert (error.status, error.code) == (501, "method_not_implemented")
         assert type(error.status) is int
+
+
+def test_a_405_cannot_be_raised_without_naming_its_allowed_methods() -> None:
+    error = MethodNotAllowed(["POST", "GET", "GET"])
+
+    assert (error.status, error.code) == (405, "method_not_allowed")
+    assert error.allow == "GET, POST"
+    assert allow_header(error) == {"Allow": "GET, POST"}
+
+    with pytest.raises(ValueError):
+        MethodNotAllowed([])
+    # Any other error contributes no Allow header at all.
+    assert allow_header(LabError(404, "missing", "not found")) == {}
+    assert allow_header(ValueError("bad")) == {}
 
 
 def test_unhandled_status_error_keeps_other_statuses_but_not_their_text() -> None:

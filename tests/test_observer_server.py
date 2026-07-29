@@ -589,7 +589,7 @@ def _raw_request(url: str, method: str, path: str = "/v1/runs"):
 
 
 @pytest.mark.parametrize("method", ["PUT", "OPTIONS", "PATCH", "TRACE", "WHATEVER"])
-def test_unsupported_methods_stay_inside_the_console_error_boundary(
+def test_unimplemented_methods_stay_inside_the_console_error_boundary(
     observer,
     method: str,
 ) -> None:
@@ -597,30 +597,42 @@ def test_unsupported_methods_stay_inside_the_console_error_boundary(
 
     Without an explicit send_error, the stdlib replies with an HTML page that
     carries none of the console's hardening headers and none of its JSON error
-    contract.
+    contract.  The status stays 501: the console implements these methods for
+    no resource at all, which is what 501 means.
     """
 
     url, _ = observer
     status, headers, body = _raw_request(url, method)
 
-    assert status == 405
+    assert status == 501
     assert headers["Content-Type"] == "application/json; charset=utf-8"
-    assert json.loads(body)["error"]["code"] == "method_not_allowed"
+    assert json.loads(body)["error"]["code"] == "method_not_implemented"
     assert headers["X-Frame-Options"] == "DENY"
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
 
 
-def test_head_is_rejected_without_a_body(observer) -> None:
-    url, _ = observer
-    status, headers, body = _raw_request(url, "HEAD")
+def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
+    """HEAD shares GET's routing and metadata; only the body is withheld."""
 
-    assert status == 405
+    url, _ = observer
+    unauthenticated, headers, _body = _raw_request(url, "HEAD", "/v1/runs")
+    assert unauthenticated == 401, "HEAD must route as GET, not fall through"
     assert headers["X-Frame-Options"] == "DENY"
-    # A HEAD response must carry the headers of the GET it stands in for, and
-    # no body at all.
-    assert body == b""
-    assert int(headers["Content-Length"]) > 0
+
+    opener, jar = _login(url)
+    del opener
+    session = _session_cookie(jar)
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request("HEAD", "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 200
+        assert int(response.getheader("Content-Length")) > 0
+    finally:
+        connection.close()
 
 
 def _raw_exchange(url: str, payload: bytes) -> bytes:
@@ -667,7 +679,7 @@ def test_an_error_answer_retires_the_connection_it_did_not_drain(observer) -> No
     )
 
     assert len(_status_lines(raw)) == 1, "the request body was executed as a second request"
-    assert raw.startswith(b"HTTP/1.1 405 ")
+    assert raw.startswith(b"HTTP/1.1 501 ")
     assert b"Connection: close" in raw
 
 

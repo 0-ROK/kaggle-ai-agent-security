@@ -799,7 +799,7 @@ def _raw_request(url: str, method: str, path: str = "/v1/capabilities"):
 
 
 @pytest.mark.parametrize("method", ["TRACE", "CONNECT", "WHATEVER"])
-def test_unsupported_methods_stay_inside_the_console_error_boundary(method: str) -> None:
+def test_unimplemented_methods_stay_inside_the_console_error_boundary(method: str) -> None:
     """A method with no do_<METHOD> is answered before _dispatch ever runs.
 
     That is upstream of _require_host too, so without an explicit send_error
@@ -810,10 +810,10 @@ def test_unsupported_methods_stay_inside_the_console_error_boundary(method: str)
     with running_operator() as (url, _server, _target):
         status, headers, body = _raw_request(url, method)
 
-    assert status == 405
+    assert status == 501
     assert headers["Content-Type"] == "application/json; charset=utf-8"
     envelope = json.loads(body)["error"]
-    assert envelope["code"] == "method_not_allowed"
+    assert envelope["code"] == "method_not_implemented"
     assert envelope["retryable"] is False
     assert headers["X-Frame-Options"] == "DENY"
     assert headers["X-Content-Type-Options"] == "nosniff"

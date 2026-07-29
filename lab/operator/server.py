@@ -19,7 +19,9 @@ from urllib.parse import parse_qs, urlsplit
 from lab.client.observer import ObserverReaderClient
 from lab.client.target import RemoteTargetClient
 from lab.shared.http import (
+    MethodNotAllowed,
     TtlSessionStore,
+    allow_header,
     classify_error,
     presented_cookie,
     read_json_body,
@@ -261,7 +263,9 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def do_HEAD(self) -> None:  # noqa: N802
-        self._dispatch("HEAD")
+        # HEAD must route exactly as GET and answer with the same status and
+        # headers; only the body is withheld, which _json and _static do.
+        self._dispatch("GET")
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._dispatch("OPTIONS")
@@ -308,7 +312,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             if envelope is None:
                 self.close_connection = True
                 return
-            self._error(*envelope)
+            self._error(*envelope, extra_headers=allow_header(exc))
 
     def _route(self, method: str) -> None:
         self._require_host()
@@ -328,7 +332,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             if method == "DELETE":
                 self._logout(parsed)
                 return
-            raise OperatorError(405, "method_not_allowed", "method is not allowed")
+            raise MethodNotAllowed(["POST", "DELETE"])
 
         presented_session, owner_id = self._authenticated_owner()
         if parsed.path == "/v1/capabilities":
@@ -344,7 +348,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/conversations":
             if method != "POST":
-                raise OperatorError(405, "method_not_allowed", "method is not allowed")
+                raise MethodNotAllowed(["POST"])
             self._create_conversation(owner_id, parsed)
             return
         if parsed.path.startswith("/v1/conversations/"):
@@ -422,7 +426,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 4:
             if method != "DELETE":
-                raise OperatorError(405, "method_not_allowed", "method is not allowed")
+                raise MethodNotAllowed(["DELETE"])
             if parsed.query:
                 raise OperatorError(
                     400,
@@ -437,12 +441,12 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         action = parts[4]
         if action == "messages":
             if method != "POST":
-                raise OperatorError(405, "method_not_allowed", "method is not allowed")
+                raise MethodNotAllowed(["POST"])
             self._send_message(presented_session, owner_id, conversation_id, parsed)
             return
         if action == "stream":
             if method != "GET":
-                raise OperatorError(405, "method_not_allowed", "method is not allowed")
+                raise MethodNotAllowed(["GET"])
             self._require_no_body()
             self._stream(owner_id, conversation_id, parsed)
             return
@@ -586,7 +590,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
 
     def _require_get(self, method: str, parsed: Any) -> None:
         if method != "GET":
-            raise OperatorError(405, "method_not_allowed", "method is not allowed")
+            raise MethodNotAllowed(["GET"])
         self._require_no_body()
         if parsed.query:
             raise OperatorError(400, "invalid_query", "query is invalid")
@@ -646,7 +650,9 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self._security_headers()
         self.end_headers()
-        self.wfile.write(data)
+        # A HEAD response carries the headers its GET would, and no body.
+        if self.command != "HEAD":
+            self.wfile.write(data)
         self.wfile.flush()
 
     def _json(
@@ -674,7 +680,14 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         for name, value in security_headers():
             self.send_header(name, value)
 
-    def _error(self, status: int, code: str, message: str) -> None:
+    def _error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         # See the Observer's _error: an error answered without reading the
         # request body leaves those bytes to be parsed as the next request.
         self.close_connection = True
@@ -687,7 +700,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                     "retryable": code in _RETRYABLE_ERROR_CODES,
                 }
             },
-            extra_headers={"Connection": "close"},
+            extra_headers={"Connection": "close", **(extra_headers or {})},
         )
 
 
