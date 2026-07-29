@@ -98,15 +98,47 @@ def assert_private_file(path: Path, *, error: ErrorFactory, label: str) -> None:
 
 
 def assert_private_descriptor(fd: int, *, error: ErrorFactory, label: str) -> None:
-    """Check that an open descriptor is a current-user mode-0600 regular file."""
+    """Check that an open descriptor is a private, singly linked regular file."""
 
     metadata = os.fstat(fd)
     if not stat.S_ISREG(metadata.st_mode):
         raise error(f"{label} must be a regular file")
     if metadata.st_uid != current_uid():
         raise error(f"{label} must be owned by the current user")
+    if metadata.st_nlink != 1:
+        raise error(f"{label} must have exactly one hard link")
     if stat.S_IMODE(metadata.st_mode) != PRIVATE_FILE_MODE:
         raise error(f"{label} mode must be 0600")
+
+
+def harden_private_file(path: Path, *, error: ErrorFactory, label: str) -> None:
+    """Secure a newly created file through a validated writable descriptor.
+
+    This is for files created by a trusted library whose create mode the
+    caller cannot control, such as SQLite database companions.  Ownership,
+    type, and link count are checked before fchmod so an unsafe node is never
+    modified through the supplied path.
+    """
+
+    try:
+        fd = os.open(path, open_flags(writable=True))
+    except OSError as exc:
+        raise error(f"{label} is unavailable or unsafe") from exc
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise error(f"{label} must be a regular file")
+        if metadata.st_uid != current_uid():
+            raise error(f"{label} must be owned by the current user")
+        if metadata.st_nlink != 1:
+            raise error(f"{label} must have exactly one hard link")
+        try:
+            os.fchmod(fd, PRIVATE_FILE_MODE)
+        except OSError as exc:
+            raise error(f"{label} permissions cannot be secured") from exc
+        assert_private_descriptor(fd, error=error, label=label)
+    finally:
+        os.close(fd)
 
 
 def path_exists(path: Path, *, error: ErrorFactory, label: str) -> bool:
@@ -174,6 +206,7 @@ __all__ = [
     "create_flags",
     "current_uid",
     "fsync_directory",
+    "harden_private_file",
     "open_flags",
     "path_exists",
     "read_private_bytes",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -322,3 +323,109 @@ def test_an_existing_database_with_a_loose_mode_is_rejected(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="observer database file"):
         ObserverStore(database)
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_database_hard_links_are_rejected_before_sqlite_changes_the_victim(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    candidate = database.with_name(f"{database.name}{suffix}")
+    victim = tmp_path / f"victim{suffix or '-main'}"
+    original = b"outside bytes must remain unchanged"
+    victim.write_bytes(original)
+    victim.chmod(0o600)
+    os.link(victim, candidate)
+
+    with pytest.raises(ValueError, match="exactly one hard link"):
+        ObserverStore(database)
+
+    assert victim.read_bytes() == original
+
+
+def test_a_hard_link_to_a_valid_sqlite_database_leaves_the_victim_unchanged(
+    tmp_path: Path,
+) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    victim = tmp_path / "valid-victim.sqlite3"
+    with sqlite3.connect(victim) as connection:
+        connection.execute("CREATE TABLE sentinel (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sentinel VALUES ('preserve me')")
+    victim.chmod(0o600)
+    original = victim.read_bytes()
+    os.link(victim, database)
+
+    with pytest.raises(ValueError, match="exactly one hard link"):
+        ObserverStore(database)
+
+    assert victim.read_bytes() == original
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_unsafe_database_companions_are_rejected_before_sqlite_opens_them(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    companion = database.with_name(f"{database.name}{suffix}")
+    outside = tmp_path / f"outside{suffix}"
+    companion.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="observer database file"):
+        ObserverStore(database)
+
+    assert not database.exists()
+    assert not outside.exists()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_loose_database_companions_are_rejected_before_sqlite_opens_them(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    companion = database.with_name(f"{database.name}{suffix}")
+    companion.write_bytes(b"preexisting")
+    companion.chmod(0o644)
+
+    with pytest.raises(ValueError, match="mode must be 0600"):
+        ObserverStore(database)
+
+    assert not database.exists()
+    assert companion.read_bytes() == b"preexisting"
+
+
+def test_a_database_companion_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    fifo = database.with_name(f"{database.name}-wal")
+    os.mkfifo(fifo, 0o600)
+    finished = threading.Event()
+    failure: list[BaseException] = []
+
+    def open_store() -> None:
+        try:
+            with pytest.raises(ValueError, match="regular file"):
+                ObserverStore(database)
+        except BaseException as exc:  # pragma: no cover - reported by the assert
+            failure.append(exc)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=open_store, daemon=True)
+    worker.start()
+    assert finished.wait(timeout=5), "opening a database companion FIFO blocked"
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert not failure
+    assert not database.exists()

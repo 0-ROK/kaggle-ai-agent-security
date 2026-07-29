@@ -7,6 +7,7 @@ checked against the file type it must refuse rather than only the happy path.
 from __future__ import annotations
 
 import os
+import stat
 import threading
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from lab.shared.securefs import (
     assert_private_file,
     create_flags,
     fsync_directory,
+    harden_private_file,
     open_flags,
     path_exists,
     read_private_bytes,
@@ -83,6 +85,32 @@ def test_assert_private_file_refuses_a_symlink_to_a_valid_target(tmp_path: Path)
     # O_NOFOLLOW must reject the link itself, even though the target is fine.
     with pytest.raises(Rejected):
         assert_private_file(link, error=Rejected, label="credential")
+
+
+def test_private_files_must_not_have_another_hard_link(tmp_path: Path) -> None:
+    target = _private_file(tmp_path)
+    link = tmp_path / "link"
+    os.link(target, link)
+
+    with pytest.raises(Rejected, match="exactly one hard link"):
+        assert_private_file(link, error=Rejected, label="credential")
+
+
+def test_harden_private_file_validates_before_changing_mode(tmp_path: Path) -> None:
+    created = tmp_path / "created"
+    created.write_bytes(b"created")
+    created.chmod(0o644)
+
+    harden_private_file(created, error=Rejected, label="database file")
+    assert stat.S_IMODE(created.stat().st_mode) == 0o600
+
+    victim = _private_file(tmp_path, name="victim")
+    linked = tmp_path / "linked"
+    os.link(victim, linked)
+    victim.chmod(0o644)
+    with pytest.raises(Rejected, match="exactly one hard link"):
+        harden_private_file(linked, error=Rejected, label="database file")
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
 
 
 def test_assert_private_file_refuses_a_fifo_without_blocking(tmp_path: Path) -> None:

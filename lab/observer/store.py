@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from lab.shared.securefs import assert_private_file, path_exists
+from lab.shared.securefs import assert_private_file, harden_private_file, path_exists
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
 
 
@@ -24,9 +24,11 @@ class ObserverStore:
         # Validate before connecting, not after: sqlite3.connect() follows a
         # symlink and creates its target, so checking afterwards still leaves
         # a file written wherever the link pointed.
-        _require_safe_database_path(self.path)
+        _require_safe_database_paths(self.path)
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        self._secure_database_files()
         self._connection.execute("PRAGMA journal_mode=WAL")
+        self._secure_database_files()
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._lock = threading.RLock()
         # Live readers block on this instead of polling, so an idle console
@@ -251,35 +253,28 @@ class ObserverStore:
             )
 
     def _secure_database_files(self) -> None:
-        for path in (
-            self.path,
-            self.path.with_name(f"{self.path.name}-wal"),
-            self.path.with_name(f"{self.path.name}-shm"),
-        ):
-            if not path.exists():
+        for path in _database_paths(self.path):
+            if not path_exists(path, error=ValueError, label="observer database file"):
                 continue
-            try:
-                metadata = path.lstat()
-            except OSError as exc:
-                raise ValueError("observer database file is unavailable") from exc
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-                raise ValueError("observer database file must be a current-user regular file")
-            try:
-                os.chmod(path, 0o600)
-            except OSError as exc:
-                raise ValueError("observer database file permissions cannot be secured") from exc
+            harden_private_file(path, error=ValueError, label="observer database file")
 
 
-def _require_safe_database_path(path: Path) -> None:
-    """Reject a database path that is not already an owner-private regular file.
+def _database_paths(path: Path) -> tuple[Path, Path, Path, Path]:
+    return (
+        path,
+        path.with_name(f"{path.name}-wal"),
+        path.with_name(f"{path.name}-shm"),
+        path.with_name(f"{path.name}-journal"),
+    )
 
-    A path that does not exist yet is left to SQLite to create; the mode is
-    then tightened by :meth:`ObserverStore._secure_database_files`.
-    """
 
-    if not path_exists(path, error=ValueError, label="observer database file"):
-        return
-    assert_private_file(path, error=ValueError, label="observer database file")
+def _require_safe_database_paths(path: Path) -> None:
+    """Preflight every SQLite-owned name before SQLite can open or create it."""
+
+    for candidate in _database_paths(path):
+        if not path_exists(candidate, error=ValueError, label="observer database file"):
+            continue
+        assert_private_file(candidate, error=ValueError, label="observer database file")
 
 
 def _require_private_directory(path: Path) -> None:
