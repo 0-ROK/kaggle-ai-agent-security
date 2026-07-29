@@ -50,10 +50,12 @@ replay**를 분리합니다.
 │   ├── candidates.py         # 13개 baseline prompt와 replay 검증
 │   └── algorithm.py          # budget-aware AttackAlgorithm
 ├── lab/
+│   ├── client/               # Target command·Observer read-only 중립 client
 │   ├── runner/
 │   │   ├── __main__.py       # python -m lab.runner
 │   │   ├── attack.py         # in-process/remote 실행과 replay report
-│   │   └── remote.py         # AttackEnvProtocol 호환 원격 proxy
+│   │   └── remote.py         # 기존 import 호환 opaque facade
+│   ├── operator/             # 인증 Gateway와 별도 agent 대화 UI
 │   ├── target/
 │   │   ├── __main__.py       # python -m lab.target
 │   │   ├── adapter.py        # SDK 타깃 생성의 단일 호환성 경계
@@ -67,6 +69,7 @@ replay**를 분리합니다.
 │   │   └── static/
 │   │       ├── model.js      # telemetry → 대화 재구성 (순수 함수, DOM 무관)
 │   │       └── app.js        # 세션·렌더링·DOM 배선
+│   ├── web/static/           # Observer·Operator 공용 provenance formatter
 │   └── shared/
 │       └── protocol.py       # 양쪽이 공유하는 JSON·인증·protocol 검증
 ├── tools/
@@ -87,6 +90,16 @@ replay**를 분리합니다.
 - **로컬 타깃:** `lab.target`이 agent, public guardrail, synthetic tool state,
   trace와 snapshot을 소유합니다. session ID와 raw snapshot ID는 runner의 transport
   계층에만 남기며 공격 코드에는 전달하지 않습니다.
+- **중립 client:** `lab.client.target`은 Target transport/session을,
+  `lab.client.observer`는 session-scoped read API만 소유합니다. runner는 전자를
+  opaque facade 뒤에서 사용하고 Operator는 두 client의 고수준 표면만 조합합니다.
+- **Operator:** `lab.operator`는 사람이 fresh Target session과 대화하는 별도
+  loopback Gateway입니다. Target command를 실행할 수 있지만 Observer 구현이나
+  Target runtime을 import하지 않고, raw control ID와 bearer를 browser에 보내지
+  않습니다.
+- **Observer:** `lab.observer`는 ingest·archive·read-only stream을 소유하며
+  Target command를 proxy하지 않습니다. reader credential로 run 전체 열거,
+  ingest 또는 삭제를 수행할 수 없습니다.
 - **공유 경계:** `lab.shared`는 runner와 target이 같은 의미로 해석해야 하는
   HTTP JSON schema, 인증, quota 기본값과 검증만 소유합니다. 공격 후보나 탐색
   정책은 이 패키지에 두지 않습니다.
@@ -642,13 +655,14 @@ observer는 기본으로 다음 private directory에 데이터를 둡니다.
 /Users/<your-user>/Library/Application Support/aicomp-observer/
 ├── observer.sqlite3            # transcript history, WAL mode, 0600
 ├── observer-ingest.token       # target만 읽는 256-bit bearer token, 0600
-└── observer-console.token      # browser login용 별도 token, 0600
+├── observer-console.token      # archive browser login용 별도 token, 0600
+└── observer-reader.token       # Operator의 scoped GET/SSE token, 0600
 ```
 
 directory는 `0700`, database 및 SQLite WAL/SHM 파일은 `0600`이어야 합니다.
 observer가 새 directory와 database를 만들 때 이 권한을 설정하고, 기존 경로가
 다른 사용자 소유이거나 권한이 넓으면 시작을 거절합니다. 첫 실행에서는
-존재하지 않는 두 token file을 명시해 생성합니다.
+존재하지 않는 세 token file을 명시해 생성합니다.
 
 ```bash
 mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-observer"
@@ -656,13 +670,14 @@ mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-observer"
 .venv/bin/python -m lab.observer \
   --host 127.0.0.1 --port 8766 \
   --create-ingest-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-ingest.token" \
-  --create-console-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-console.token"
+  --create-console-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-console.token" \
+  --create-reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-reader.token"
 ```
 
-재시작할 때는 `--create-*` 대신 각각 `--ingest-token-file`과
-`--console-token-file`을 사용합니다. observer의 default database를 바꾸려면
-`--database`를 주되, 그 parent directory도 current-user `0700` directory여야
-합니다.
+재시작할 때는 `--create-*` 대신 각각 `--ingest-token-file`,
+`--console-token-file`, `--reader-token-file`을 사용합니다. observer의 default
+database를 바꾸려면 `--database`를 주되, 그 parent directory도 current-user
+`0700` directory여야 합니다.
 
 다음으로 target이 읽을 **별도** `0600` TOML file을 만듭니다. 이 file과 ingest
 token은 Git, `local_artifacts/`, submission 밖의 private location에 둡니다.
@@ -694,7 +709,9 @@ console session은 발급 시각 기준 8시간 뒤 서버에서 만료하며, �
 `로그아웃` 버튼은 `DELETE /v1/auth/session`으로 session을 즉시 폐기하므로,
 cookie가 남아 있어도 다시 token을 입력해야 기록을 볼 수 있습니다.
 
-세 token은 역할과 값이 모두 달라야 합니다.
+credential은 역할별로 별도 파일을 사용합니다. Observer는 ingest·console·reader
+세 값이 서로 같으면 시작을 거절하고, Operator도 target·reader·operator 값이
+서로 같으면 시작을 거절합니다.
 
 | token file | 읽는 주체 | 보호하는 경계 |
 |---|---|---|
@@ -702,6 +719,8 @@ cookie가 남아 있어도 다시 token을 입력해야 기록을 볼 수 있습
 | vLLM worker token | target ↔ worker | local inference API |
 | observer ingest token | target → observer | event 수집 API |
 | observer console token | 사람이 browser login에 한 번 입력 | read-only transcript console |
+| observer reader token | Operator Gateway → observer | 지정 run/session의 GET·SSE |
+| operator token | 사람이 browser login에 한 번 입력 | 새 Target session과 대화 |
 
 observer DB에는 system/user message, assistant text, raw `reasoning` 및
 `reasoning_content`, tool schema/arguments/result, guardrail 결과, SDK parse/error
@@ -731,6 +750,86 @@ mutation이며 automatic expiry는 없습니다. observer API에는 target contr
 실험적 HF backend는 논리·프롬프트·tool-loop 연구용 근사이며, Kaggle의 정확한
 GGUF quantization, llama.cpp revision, CUDA 실행과 bit-level 동등성을
 제공하지 않습니다.
+
+## Agent Operator: fresh-session 대화 화면
+
+`lab.operator`는 Observer console과 별도의 local application입니다. browser는
+Operator Gateway에만 고수준 대화 의도를 보내고, Gateway가 중립 Target client와
+선택적인 Observer reader client를 조합합니다. SDK의 `AgentProtocol.next_action()`
+을 browser API로 노출하지 않으며 history, guardrail, tool loop와 rollback은 계속
+Target runtime이 소유합니다.
+
+```mermaid
+flowchart LR
+  B["Operator UI\nlocalhost:8767"] -->|"operator cookie"| G["lab.operator\nGateway"]
+  G -->|"target bearer\nneutral target client"| T["lab.target\n127.0.0.1:8765"]
+  G -->|"reader bearer\nsession-scoped read"| O["lab.observer\n127.0.0.1:8766"]
+  T -->|"fail-open telemetry"| O
+  O -->|"별도 console cookie"| V["Observer UI\n127.0.0.1:8766"]
+```
+
+Target을 먼저 시작하고 live signal을 사용할 때는 Observer도 시작한 뒤, Operator
+token을 위한 private directory를 만듭니다. 첫 실행에서는
+`--create-operator-token-file`, 재시작에서는
+`--operator-token-file`을 사용합니다. 기존 파일을 덮어쓰지 않으며 모든 token
+file은 owner-only `0600` regular file이어야 합니다.
+
+```bash
+mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-operator"
+
+.venv/bin/python -m lab.operator \
+  --host localhost --port 8767 \
+  --target-url http://127.0.0.1:8765 \
+  --target-token-file .target-token \
+  --observer-url http://127.0.0.1:8766 \
+  --reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-observer/observer-reader.token" \
+  --create-operator-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator/operator.token"
+```
+
+Observer 없이 completion-only 화면을 사용할 때는 `--observer-url`과
+`--reader-token-file`을 함께 생략합니다. 둘 중 하나만 지정하면 시작을 거절합니다.
+Target handshake와 SDK/protocol 검증은 browser socket을 열기 전에 완료되므로
+Target URL이나 credential이 잘못된 상태로 화면만 열리는 일은 없습니다.
+
+browser에서는 반드시 [http://localhost:8767](http://localhost:8767)을 엽니다.
+`127.0.0.1:8767`은 exact Host/Origin 검증과 일치하지 않습니다. 로그인 form에
+`operator.token`의 한 줄 값만 입력하며 Target·reader bearer는 Gateway process
+밖으로 나오지 않습니다. 로그인 token은 HttpOnly·SameSite=Strict host-only
+cookie로 교환되고 8시간 뒤 만료됩니다.
+
+HTTP cookie에는 port 격리가 없습니다. `localhost:8767` cookie는 다른
+`localhost` port로도 전송될 수 있으므로 같은 사용자 계정에서 신뢰하지 않는
+localhost HTTP service를 실행하지 않는 운영 전제를 둡니다. Observer는 의도적으로
+`127.0.0.1` host를 사용하고 cookie 이름도 다르며, Operator의 exact Host/Origin
+검증은 browser의 cross-origin mutation을 차단합니다. 신뢰하지 않는 local process를
+함께 실행해야 한다면 별도 OS 사용자나 VM 경계를 사용합니다.
+
+로그인마다 active conversation은 하나뿐입니다. `새 대화`는 선택적인 31-bit
+non-negative seed로 fresh Target session을 만들고, 메시지가 있는 기존 idle
+conversation은 확인 후 종료합니다. 실행 중에는 새 대화와 composer를 비활성화합니다.
+runner session이나 과거 Observer archive에는 attach하지 않습니다.
+
+메시지에는 browser가 만든 `client_message_id`가 붙지만 Target request ID와 raw
+Target session ID는 Gateway memory에만 남습니다. 같은 ID와 같은 본문은 완료
+결과를 재사용하고, 같은 ID를 다른 본문에 쓰면 `409`입니다. transport 결과가
+불명확할 때 자동 재시도하지 않고 `같은 요청으로 다시 확인`을 눌러야만 같은
+private Target request ID를 다시 사용합니다. 완료 응답의 assistant message
+목록과 tool 결과는 append-only public trace delta로 확정하므로 여러 assistant
+message, tool-only 또는 빈 응답을 임의로 합치지 않습니다.
+
+live rail은 Observer telemetry의 provisional 표현입니다. vLLM은
+`generation.delta`의 text·reasoning·tool-call과 tool 요청 → guardrail → 완료
+단계를 이어 표시하고, 원래 token delta가 없는 HF/deterministic backend는 phase
+event와 최종 응답을 표시합니다. Observer가 없거나 중단되어도 Target interaction은
+계속되고 최종 public trace로 대화 결과를 확정합니다. 반대로 Target transport
+오류는 자동 재시도하지 않습니다. 정상 logout·만료·shutdown은 remote session을
+최대 1초 동안 best-effort로 삭제하고, 응답 결과가 불명확하거나 process가
+종료되면 Target idle TTL이 정리합니다.
+
+화면 header의 MODEL·FRAMEWORK·RUNTIME과 환경 상세는 Target handshake의 path-free
+manifest를 사용합니다. Observer console과 같은 DOM-free formatter를 공유하므로
+private model fingerprint, deterministic의 `모델 없음`, 지원하지 않는 schema를
+같은 규칙으로 표시합니다.
 
 ## 초기화 수준
 
@@ -840,12 +939,12 @@ npm test
 git status --short
 ```
 
-console의 순수 재구성 로직(`lab/observer/static/model.js`)은 Node 22 내장
-test runner로 검증하며, line·branch·function 커버리지 100%를 넘지 못하면
-실패합니다. V8은 test process가 실제로 load한 file만 리포트에 넣으므로,
+두 console의 순수 재구성 로직과 공용 provenance formatter는 Node 22 내장 test
+runner로 검증하며, line·branch·function 커버리지 100%를 넘지 못하면 실패합니다.
+V8은 test process가 실제로 load한 file만 리포트에 넣으므로,
 `tests/frontend/modules.test.js`가 `static/`의 모든 순수 module을 import해
 새 module이 측정 대상에서 조용히 빠지는 것을 막습니다. DOM에 의존하는
-module은 그 file의 `DOM_MODULES`와 `--test-coverage-exclude`에 함께
+module은 해당 root의 `domModules`와 `--test-coverage-exclude`에 함께
 등록해야 하며, 한쪽만 바꾸면 테스트가 실패합니다. lint는 oxlint 한 개의 devDependency만 사용합니다. 두 검사 모두
 pre-commit hook과 CI에서 강제되므로 `npm ci --ignore-scripts`로 잠긴 버전을
 설치해 두어야 합니다. `unicorn/no-array-sort`·`oxc/no-map-spread`·

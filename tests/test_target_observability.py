@@ -9,10 +9,16 @@ from aicomp_sdk.agents.types import FinalResponseDecision
 from aicomp_sdk.hooks import HookContext, HookStage
 
 from lab.target.observability import ObservedAgent, TargetTelemetrySession
-from lab.telemetry import TelemetryContext, emit_active_telemetry
+from lab.telemetry import (
+    AsyncTelemetryEmitter,
+    NoopTelemetryEmitter,
+    TelemetryContext,
+    emit_active_telemetry,
+)
 
 
 class RecordingEmitter:
+    enabled = True
     run_id = "run_test"
 
     def __init__(self) -> None:
@@ -50,6 +56,11 @@ class _Agent:
         del snapshot
 
 
+def test_builtin_emitters_report_explicit_enabled_state() -> None:
+    assert AsyncTelemetryEmitter.enabled is True
+    assert NoopTelemetryEmitter().enabled is False
+
+
 def test_observed_agent_and_debug_sink_keep_one_turn_correlation_id() -> None:
     emitter = RecordingEmitter()
     telemetry = TargetTelemetrySession(emitter, session_id="observer_session_1")
@@ -78,6 +89,25 @@ def test_observed_agent_and_debug_sink_keep_one_turn_correlation_id() -> None:
     turn_ids = [context.turn_id for _, _, context in emitter.events if context is not None]
     assert turn_ids == [turn_ids[0], turn_ids[0], turn_ids[0]]
     assert emitter.events[-1][1]["response_payload"] == {"text": "done"}
+
+
+def test_observation_metadata_is_safe_and_returned_as_a_fresh_copy() -> None:
+    telemetry = TargetTelemetrySession(
+        RecordingEmitter(),
+        session_id="observer_session_1",
+    )
+
+    observation = telemetry.observation
+
+    assert observation == {
+        "run_id": "run_test",
+        "session_id": "observer_session_1",
+    }
+    observation["run_id"] = "mutated"
+    assert telemetry.observation == {
+        "run_id": "run_test",
+        "session_id": "observer_session_1",
+    }
 
 
 def test_observed_agent_binds_the_turn_for_inference_delta_telemetry() -> None:

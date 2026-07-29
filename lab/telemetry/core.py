@@ -187,6 +187,10 @@ class TelemetryEmitter(Protocol):
     """Narrow target-side telemetry port."""
 
     @property
+    def enabled(self) -> bool:
+        """Return whether events have an external observation destination."""
+
+    @property
     def run_id(self) -> str:
         """Return the observer-owned target-process run ID."""
 
@@ -239,6 +243,7 @@ def emit_active_telemetry(kind: str, payload: Mapping[str, Any]) -> bool:
 class NoopTelemetryEmitter:
     """Telemetry-disabled producer with the exact same target call surface."""
 
+    enabled = False
     run_id = "run_disabled"
 
     def verify_ready(self) -> None:
@@ -256,6 +261,8 @@ class NoopTelemetryEmitter:
 
 class AsyncTelemetryEmitter:
     """Queue telemetry without allowing observer failures to affect the target."""
+
+    enabled = True
 
     def __init__(
         self,

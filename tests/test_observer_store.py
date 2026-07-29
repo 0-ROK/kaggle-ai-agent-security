@@ -141,6 +141,44 @@ def test_store_pages_one_run_by_the_persisted_event_cursor(tmp_path: Path) -> No
         store.close()
 
 
+def test_store_pages_only_the_requested_run_and_session(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        requested = [
+            _event(1, "session.created"),
+            _event(3, "interaction.completed"),
+        ]
+        other_session = TelemetryEvent.create(
+            run_id="run_123",
+            sequence=2,
+            kind="session.created",
+            payload={"text": "other-session"},
+            context=TelemetryContext(session_id="session_other"),
+        )
+        other_run = _event(1, "session.created", run_id="run_456")
+        no_session = _manifest_event(4, "run-level")
+        store.append([requested[0], other_session, requested[1], other_run, no_session])
+
+        first_page = store.events_for_session(
+            "run_123",
+            "session_123",
+            after=0,
+            limit=1,
+        )
+        assert [item["event"]["sequence"] for item in first_page] == [1]
+
+        second_page = store.events_for_session(
+            "run_123",
+            "session_123",
+            after=first_page[-1]["id"],
+        )
+        assert [item["event"]["sequence"] for item in second_page] == [3]
+        assert store.events_for_session("run_123", "session_missing") == []
+        assert store.events_for_session("run_missing", "session_123") == []
+    finally:
+        store.close()
+
+
 def test_store_deletes_one_run_without_removing_other_history(tmp_path: Path) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     try:

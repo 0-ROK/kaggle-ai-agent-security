@@ -147,6 +147,35 @@ class ObserverStore:
             ).fetchall()
         return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
 
+    def events_for_session(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        after: int = 0,
+        limit: int = 1_000,
+    ) -> list[dict[str, Any]]:
+        """Return one observation session without exposing adjacent run events."""
+
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must be a non-empty string")
+        if type(after) is not int or after < 0:
+            raise ValueError("after must be a non-negative event cursor")
+        if type(limit) is not int or not 1 <= limit <= 1_000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT id, event_json FROM events
+                WHERE run_id = ? AND session_id = ? AND id > ?
+                ORDER BY id ASC LIMIT ?
+                """,
+                (run_id, session_id, after, limit),
+            ).fetchall()
+        return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
+
     def delete_run(self, run_id: str) -> bool:
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("run_id must be a non-empty string")

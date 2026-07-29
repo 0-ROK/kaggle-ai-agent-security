@@ -19,10 +19,11 @@ from lab.observer.server import (
     build_observer_server,
 )
 from lab.observer.store import ObserverStore
-from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
+from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
+READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
 CONSOLE_COOKIE = "aicomp_observer_session"
 
 
@@ -52,6 +53,7 @@ def running_observer(
         port=0,
         ingest_token=INGEST_TOKEN,
         console_token=CONSOLE_TOKEN,
+        reader_token=READER_TOKEN,
         clock=clock,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -231,6 +233,7 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
         ("/app.css", "text/css; charset=utf-8"),
         ("/app.js", "text/javascript; charset=utf-8"),
         ("/model.js", "text/javascript; charset=utf-8"),
+        ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
     ):
         with _request(url, path) as response:
             delivered[path] = response.read().decode("utf-8")
@@ -240,7 +243,8 @@ def test_console_serves_static_flight_recorder_and_replays_events_over_sse(obser
 
     assert '<script type="module" src="/app.js">' in delivered["/"]
     assert 'from "/model.js"' in delivered["/app.js"]
-    for asset in ("/app.js", "/model.js"):
+    assert 'from "../../web/static/target-identity.js"' in delivered["/model.js"]
+    for asset in ("/app.js", "/model.js", "/web/static/target-identity.js"):
         for forbidden_control_surface in (
             "/v1/targets",
             "/interact",
@@ -293,6 +297,149 @@ def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observe
     with opener.open(reconnect, timeout=2) as response:
         assert response.readline().decode("utf-8") == "id: 3\n"
         assert b"chunk-3" in response.readline() + response.readline()
+
+
+def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer) -> None:
+    url, _ = observer
+    requested = [
+        TelemetryEvent.create(
+            run_id="run_123",
+            sequence=1,
+            kind="generation.delta",
+            payload={"content": "first"},
+            context=TelemetryContext(session_id="session_123"),
+        ),
+        TelemetryEvent.create(
+            run_id="run_123",
+            sequence=3,
+            kind="generation.delta",
+            payload={"content": "third"},
+            context=TelemetryContext(session_id="session_123"),
+        ),
+    ]
+    other_session = TelemetryEvent.create(
+        run_id="run_123",
+        sequence=2,
+        kind="generation.delta",
+        payload={"content": "private-other-session"},
+        context=TelemetryContext(session_id="session_other"),
+    )
+    other_run = TelemetryEvent.create(
+        run_id="run_456",
+        sequence=1,
+        kind="generation.delta",
+        payload={"content": "private-other-run"},
+        context=TelemetryContext(session_id="session_123"),
+    )
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={
+            "events": [
+                requested[0].to_dict(),
+                other_session.to_dict(),
+                requested[1].to_dict(),
+                other_run.to_dict(),
+            ]
+        },
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ):
+        pass
+
+    for headers in (
+        {},
+        {"Authorization": f"Bearer {INGEST_TOKEN}"},
+        {"Authorization": f"Bearer {CONSOLE_TOKEN}"},
+    ):
+        with pytest.raises(urllib.error.HTTPError) as unauthorized:
+            _request(url, "/v1/read/health", headers=headers)
+        assert unauthorized.value.code == 401
+
+    reader_headers = {"Authorization": f"Bearer {READER_TOKEN}"}
+    with _request(url, "/v1/read/health", headers=reader_headers) as response:
+        assert json.load(response) == {"status": "ok"}
+
+    scope = "run_id=run_123&session_id=session_123"
+    with _request(
+        url,
+        f"/v1/read/events?{scope}&after=0&limit=1",
+        headers=reader_headers,
+    ) as response:
+        first_page = json.load(response)
+    assert [item["event"] for item in first_page["events"]] == [requested[0].to_dict()]
+    assert first_page["next_cursor"] == first_page["events"][0]["id"]
+
+    reconnect = urllib.request.Request(
+        f"{url}/v1/read/stream?{scope}&after=0",
+        headers={
+            **reader_headers,
+            "Last-Event-ID": str(first_page["next_cursor"]),
+        },
+    )
+    with urllib.request.urlopen(reconnect, timeout=2) as response:
+        assert response.readline().decode("utf-8") == "id: 3\n"
+        assert response.readline().decode("utf-8") == "event: telemetry\n"
+        streamed = json.loads(response.readline().decode("utf-8").removeprefix("data: "))
+    assert streamed["event"] == requested[1].to_dict()
+    assert "private-other-session" not in json.dumps(streamed)
+    assert "private-other-run" not in json.dumps(streamed)
+
+    for path, method, body in (
+        ("/v1/runs", "GET", None),
+        ("/v1/runs/run_123", "DELETE", None),
+        ("/v1/ingest/events", "POST", {"events": [requested[0].to_dict()]}),
+    ):
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(
+                url,
+                path,
+                method=method,
+                body=body,
+                headers=reader_headers,
+            )
+        assert denied.value.code == 401
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "run_id=run_123",
+        "session_id=session_123",
+        "run_id=run_123&session_id=session_123&extra=true",
+        "run_id=run_123&run_id=run_456&session_id=session_123",
+        "run_id=run_123&session_id=session_123&after=-1",
+        "run_id=run_123&session_id=session_123&limit=0",
+    ],
+)
+def test_reader_rejects_ambiguous_or_invalid_scope_queries(observer, query: str) -> None:
+    url, _ = observer
+    suffix = f"?{query}" if query else ""
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        _request(
+            url,
+            f"/v1/read/events{suffix}",
+            headers={"Authorization": f"Bearer {READER_TOKEN}"},
+        )
+    assert rejected.value.code == 400
+    assert json.load(rejected.value)["error"]["code"] == "invalid_reader_query"
+
+
+def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        with pytest.raises(ValueError, match="pairwise distinct"):
+            build_observer_server(
+                store,
+                host="127.0.0.1",
+                port=0,
+                ingest_token=INGEST_TOKEN,
+                console_token=CONSOLE_TOKEN,
+                reader_token=INGEST_TOKEN,
+            )
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize(
@@ -421,3 +568,5 @@ def test_observer_defaults_to_the_private_application_support_database() -> None
     args = _build_parser().parse_args([])
 
     assert args.database == DEFAULT_OBSERVER_DATABASE
+    assert args.reader_token_file is None
+    assert args.create_reader_token_file is None

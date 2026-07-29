@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import Sequence
 from typing import Any
@@ -33,6 +34,25 @@ class TargetTelemetrySession:
         self._interaction_id: str | None = None
         self._turn_id: str | None = None
         self._turn_count = 0
+
+    @property
+    def observation(self) -> dict[str, str] | None:
+        """Return safe observer correlation, never a target control identifier."""
+
+        try:
+            if self._emitter.enabled is not True:
+                return None
+            observation = {
+                "run_id": self._emitter.run_id,
+                "session_id": self.session_id,
+            }
+            # Validate both identifiers through the wire context constructors.
+            TelemetryContext(session_id=observation["session_id"])
+            TelemetryContext(session_id=observation["run_id"])
+        except Exception:
+            # A malformed third-party emitter remains observation-only failure.
+            return None
+        return copy.deepcopy(observation)
 
     def begin_interaction(self, interaction_id: str | None = None) -> TelemetryContext:
         self._interaction_id = interaction_id or _new_identifier("interaction")
