@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 from lab.observer.store import ObserverStore
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
@@ -206,5 +210,56 @@ def test_store_creates_owner_only_database_and_data_directory(tmp_path: Path) ->
             companion = db_path.with_name(f"{db_path.name}{suffix}")
             if companion.exists():
                 assert stat.S_IMODE(os.stat(companion).st_mode) == 0o600
+    finally:
+        store.close()
+
+
+def test_wait_for_change_wakes_on_append_instead_of_polling(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        woke = threading.Event()
+
+        def wait() -> None:
+            store.wait_for_change(timeout_s=10.0)
+            woke.set()
+
+        waiter = threading.Thread(target=wait)
+        waiter.start()
+        # Give the waiter time to block before the append that should wake it.
+        time.sleep(0.05)
+        assert not woke.is_set()
+
+        started = time.monotonic()
+        store.append([_event(1, "session.created")])
+        assert woke.wait(timeout=5)
+        # Waking must come from the notification, not from the 10 s timeout.
+        assert time.monotonic() - started < 5
+        waiter.join(timeout=5)
+        assert not waiter.is_alive()
+    finally:
+        store.close()
+
+
+def test_wait_for_change_returns_on_timeout_so_heartbeats_stay_on_schedule(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        started = time.monotonic()
+        store.wait_for_change(timeout_s=0.05)
+        assert time.monotonic() - started >= 0.05
+
+        # A no-op append must not wake waiters, so the timeout still governs.
+        assert store.append([]) == 0
+    finally:
+        store.close()
+
+
+def test_wait_for_change_rejects_an_unbounded_wait(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        for timeout in (0.0, -1.0, None, 1):
+            with pytest.raises(ValueError):
+                store.wait_for_change(timeout_s=timeout)  # type: ignore[arg-type]
     finally:
         store.close()

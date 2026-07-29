@@ -43,6 +43,9 @@ _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
 _STREAM_HEARTBEAT_S: Final[float] = 10.0
+# Bounds how long an idle stream sleeps before it re-checks its heartbeat
+# deadline and whether its console session is still valid.
+_STREAM_IDLE_WAIT_S: Final[float] = 1.0
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
 DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-observer"
@@ -462,11 +465,12 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 if events:
                     self.wfile.flush()
                     last_write = time.monotonic()
-                elif time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
+                    continue
+                if time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                time.sleep(0.1)
+                self.observer.store.wait_for_change(timeout_s=_STREAM_IDLE_WAIT_S)
         except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
             pass
         finally:
@@ -515,11 +519,12 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 if events:
                     self.wfile.flush()
                     last_write = time.monotonic()
-                elif time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
+                    continue
+                if time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                time.sleep(0.1)
+                self.observer.store.wait_for_change(timeout_s=_STREAM_IDLE_WAIT_S)
         except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
             pass
         finally:

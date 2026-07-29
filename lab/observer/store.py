@@ -24,6 +24,9 @@ class ObserverStore:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._lock = threading.RLock()
+        # Live readers block on this instead of polling, so an idle console
+        # costs no queries and a new event reaches it without a poll delay.
+        self._changed = threading.Condition(self._lock)
         self._create_schema()
         self._secure_database_files()
 
@@ -74,7 +77,21 @@ class ObserverStore:
                 )
                 inserted += cursor.rowcount
             self._secure_database_files()
+            if inserted:
+                self._changed.notify_all()
         return inserted
+
+    def wait_for_change(self, *, timeout_s: float) -> None:
+        """Block until :meth:`append` records new events, or until *timeout_s*.
+
+        The timeout still bounds the wait so a caller keeps its own periodic
+        obligations -- heartbeats, session revocation checks -- on schedule.
+        """
+
+        if type(timeout_s) is not float or not timeout_s > 0:
+            raise ValueError("timeout_s must be a positive float")
+        with self._changed:
+            self._changed.wait(timeout_s)
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self._lock:

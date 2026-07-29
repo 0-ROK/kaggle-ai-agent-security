@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 import lab.operator_stack as stack
+from lab.shared import securefs
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION, create_token_file
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
@@ -50,6 +51,14 @@ def _config(
         open_browser=open_browser,
         python_executable="/test/python",
     )
+
+
+def _deps(**overrides: Any) -> stack.RuntimeDeps:
+    """RuntimeDeps with the ports already claimed as free, for state tests."""
+
+    settings: dict[str, Any] = {"port_checker": lambda host, port: True}
+    settings.update(overrides)
+    return stack.RuntimeDeps(**settings)
 
 
 def _paths(state_dir: Path) -> stack.StackPaths:
@@ -227,7 +236,7 @@ def test_parser_rejects_unsupported_aliases_ports_and_timeouts(
 
 def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
     config = _config(tmp_path / "state")
-    first = stack._prepare_state(config, port_checker=lambda host, port: True)
+    first = stack._prepare_state(config, deps=_deps())
     first_values = first.credentials.values()
     paths = first.paths
     try:
@@ -249,7 +258,7 @@ def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
     finally:
         first.close()
 
-    second = stack._prepare_state(config, port_checker=lambda host, port: True)
+    second = stack._prepare_state(config, deps=_deps())
     try:
         assert second.credentials.values() == first_values
         assert tomllib.loads(paths.telemetry_config.read_text(encoding="utf-8")) == {
@@ -271,7 +280,7 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
 
     prepared = stack._prepare_state(
         _config(state_dir),
-        port_checker=lambda host, port: True,
+        deps=_deps(),
     )
     try:
         assert prepared.credentials.target == existing
@@ -304,13 +313,13 @@ def test_existing_private_files_with_unsafe_mode_are_rejected(
     relative_path: str,
 ) -> None:
     config = _config(tmp_path / relative_path.replace(".", "-"))
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     prepared.close()
     unsafe = config.state_dir / relative_path
     unsafe.chmod(0o640)
 
     with pytest.raises(stack.StackError, match="0600"):
-        stack._prepare_state(config, port_checker=lambda host, port: True)
+        stack._prepare_state(config, deps=_deps())
     assert _mode(unsafe) == 0o640
 
 
@@ -319,14 +328,14 @@ def test_state_directory_mode_and_symlinks_are_rejected(tmp_path: Path) -> None:
     unsafe.mkdir(mode=0o700)
     unsafe.chmod(0o755)
     with pytest.raises(stack.StackError, match="0700"):
-        stack._prepare_state(_config(unsafe), port_checker=lambda host, port: True)
+        stack._prepare_state(_config(unsafe), deps=_deps())
 
     real = tmp_path / "real"
     real.mkdir(mode=0o700)
     linked = tmp_path / "linked"
     linked.symlink_to(real, target_is_directory=True)
     with pytest.raises(stack.StackError, match="unsafe"):
-        stack._prepare_state(_config(linked), port_checker=lambda host, port: True)
+        stack._prepare_state(_config(linked), deps=_deps())
 
 
 def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
@@ -340,7 +349,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
     with pytest.raises(stack.StackError, match="unsafe"):
         stack._prepare_state(
             _config(symlink_state),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
 
     collision_state = tmp_path / "collision-state"
@@ -357,7 +366,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
     with pytest.raises(stack.StackError, match="pairwise distinct") as duplicate:
         stack._prepare_state(
             _config(collision_state),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
     assert TARGET_TOKEN not in str(duplicate.value)
     output = io.StringIO()
@@ -400,8 +409,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
 
     prepared = stack._prepare_state(
         _config(retry_state),
-        port_checker=lambda host, port: True,
-        token_creator=retrying_creator,
+        deps=_deps(token_creator=retrying_creator),
     )
     try:
         assert calls == 6
@@ -427,17 +435,17 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
     with pytest.raises(stack.StackError, match="could not create a distinct"):
         stack._prepare_state(
             _config(exhausted_state),
-            port_checker=lambda host, port: True,
-            token_creator=colliding_creator,
+            deps=_deps(token_creator=colliding_creator),
         )
     exhausted_paths = _paths(exhausted_state)
     assert exhausted_calls == 1 + stack._TOKEN_CREATION_ATTEMPTS
     assert exhausted_paths.observer_ingest_token.exists()
     assert not exhausted_paths.observer_console_token.exists()
 
+    # Recovery uses the real creator: the half-written state must be usable.
     recovered = stack._prepare_state(
         _config(exhausted_state),
-        port_checker=lambda host, port: True,
+        deps=_deps(),
     )
     try:
         assert recovered.credentials.observer_ingest == INGEST_TOKEN
@@ -457,7 +465,7 @@ def test_unmanaged_telemetry_config_is_never_overwritten(tmp_path: Path) -> None
     with pytest.raises(stack.StackError, match="ownership marker"):
         stack._prepare_state(
             _config(state_dir),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
     assert config_path.read_text(encoding="utf-8") == original
 
@@ -471,7 +479,8 @@ def test_owner_mismatch_validators_fail_closed(
     private_file = directory / "private.file"
     private_file.write_bytes(b"private")
     private_file.chmod(0o600)
-    monkeypatch.setattr(stack, "_current_uid", lambda: os.geteuid() + 1)
+    # The ownership rule now lives in one place, so the seam is there too.
+    monkeypatch.setattr(securefs, "current_uid", lambda: os.geteuid() + 1)
 
     with pytest.raises(stack.StackError, match="current user"):
         stack._validate_private_directory(directory)
@@ -484,7 +493,7 @@ def test_managed_config_replace_failure_preserves_original_and_cleans_temp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path / "replace-failure")
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     path = prepared.paths.telemetry_config
     original = path.read_bytes()
     prepared.close()
@@ -505,10 +514,10 @@ def test_lock_and_port_conflicts_fail_before_service_state_is_created(
     tmp_path: Path,
 ) -> None:
     config = _config(tmp_path / "locked")
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     try:
         with pytest.raises(stack.StackError, match="already using"):
-            stack._prepare_state(config, port_checker=lambda host, port: True)
+            stack._prepare_state(config, deps=_deps())
     finally:
         prepared.close()
 
@@ -520,7 +529,7 @@ def test_lock_and_port_conflicts_fail_before_service_state_is_created(
 
     conflict_config = _config(tmp_path / "port-conflict")
     with pytest.raises(stack.StackError, match="Observer port 18766"):
-        stack._prepare_state(conflict_config, port_checker=port_checker)
+        stack._prepare_state(conflict_config, deps=_deps(port_checker=port_checker))
     assert checked == [("127.0.0.1", 18765), ("127.0.0.1", 18766)]
     conflict_paths = _paths(conflict_config.state_dir)
     assert conflict_paths.lock.exists()
@@ -654,7 +663,7 @@ config = stack.StackConfig(
 try:
     prepared = stack._prepare_state(
         config,
-        port_checker=lambda host, port: True,
+        deps=stack.RuntimeDeps(port_checker=lambda host, port: True),
     )
 except stack.StackError:
     raise SystemExit(0)
@@ -676,7 +685,7 @@ else:
 def test_special_state_path_round_trips_through_managed_toml(tmp_path: Path) -> None:
     state_dir = tmp_path / '공백과 한글 "quoted" \\ path'
     config = _config(state_dir)
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     try:
         document = tomllib.loads(prepared.paths.telemetry_config.read_text(encoding="utf-8"))
         assert document == {
@@ -832,7 +841,7 @@ def test_supervisor_retries_cleanup_when_output_pump_failure_leaves_child_live(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack.threading, "Thread", FailingThread)
 
@@ -1034,7 +1043,7 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
@@ -1122,7 +1131,7 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
@@ -1268,7 +1277,7 @@ def test_supervisor_does_not_wait_for_browser_and_fails_if_cleanup_is_incomplete
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
     monkeypatch.setattr(

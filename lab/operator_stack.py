@@ -16,7 +16,6 @@ import os
 import secrets
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -39,6 +38,17 @@ from lab.shared.protocol import (
     create_token_file,
     resolve_token,
     token_matches,
+)
+from lab.shared.securefs import (
+    assert_private_descriptor,
+    assert_private_directory,
+    assert_private_file,
+    create_flags,
+    fsync_directory,
+    open_flags,
+    path_exists,
+    read_private_bytes,
+    write_all,
 )
 
 DEFAULT_STACK_STATE_DIR: Final[Path] = (
@@ -298,6 +308,8 @@ class RuntimeDeps:
     signal_sender: Callable[[Any, int], None] = _default_signal_sender
     port_checker: Callable[[str, int], bool] = _port_available
     operator_ipv6_guard_factory: Callable[[int], Any] = _reserve_operator_ipv6_guard
+    token_creator: Callable[[Path], str] = create_token_file
+    token_resolver: Callable[..., str] = resolve_token
     environ: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
     output: TextIO = field(default_factory=lambda: sys.stderr)
     poll_interval_s: float = 0.1
@@ -414,41 +426,8 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
     )
 
 
-def _current_uid() -> int:
-    return os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-
-
-def _open_flags(
-    *,
-    directory: bool = False,
-    writable: bool = False,
-    nonblocking: bool = False,
-) -> int:
-    flags = os.O_RDWR if writable else os.O_RDONLY
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    if directory:
-        flags |= getattr(os, "O_DIRECTORY", 0)
-    if nonblocking:
-        flags |= getattr(os, "O_NONBLOCK", 0)
-    return flags
-
-
 def _validate_private_directory(path: Path) -> None:
-    try:
-        fd = os.open(path, _open_flags(directory=True))
-    except OSError as exc:
-        raise StackError("stack state directory is unavailable or unsafe") from exc
-    try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise StackError("stack state path must be a directory")
-        if metadata.st_uid != _current_uid():
-            raise StackError("stack state directory must be owned by the current user")
-        if stat.S_IMODE(metadata.st_mode) != 0o700:
-            raise StackError("stack state directory mode must be 0700")
-    finally:
-        os.close(fd)
+    assert_private_directory(path, error=StackError, label="stack state directory")
 
 
 def _ensure_private_directory(path: Path) -> None:
@@ -463,7 +442,7 @@ def _ensure_private_directory(path: Path) -> None:
             raise StackError("stack state directory cannot be created") from exc
         else:
             try:
-                fd = os.open(path, _open_flags(directory=True))
+                fd = os.open(path, open_flags(directory=True))
                 try:
                     os.fchmod(fd, 0o700)
                 finally:
@@ -476,24 +455,11 @@ def _ensure_private_directory(path: Path) -> None:
 
 
 def _validate_private_regular(path: Path, *, label: str) -> None:
-    try:
-        fd = os.open(path, _open_flags(nonblocking=True))
-    except OSError as exc:
-        raise StackError(f"{label} is unavailable or unsafe") from exc
-    try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise StackError(f"{label} must be a regular file")
-        if metadata.st_uid != _current_uid():
-            raise StackError(f"{label} must be owned by the current user")
-        if stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise StackError(f"{label} mode must be 0600")
-    finally:
-        os.close(fd)
+    assert_private_file(path, error=StackError, label=label)
 
 
 def _acquire_lock(path: Path) -> int:
-    flags = _open_flags(writable=True)
+    flags = open_flags(writable=True)
     created = False
     try:
         fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -509,11 +475,7 @@ def _acquire_lock(path: Path) -> int:
         if created:
             os.fchmod(fd, 0o600)
             os.fsync(fd)
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != _current_uid():
-            raise StackError("stack lock must be a current-user regular file")
-        if stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise StackError("stack lock mode must be 0600")
+        assert_private_descriptor(fd, error=StackError, label="stack lock")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -529,11 +491,8 @@ def _acquire_lock(path: Path) -> int:
 def _ensure_private_empty_file(path: Path, *, label: str) -> None:
     """Create one empty 0600 file, or strictly validate an existing file."""
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(path, create_flags(), 0o600)
     except FileExistsError:
         _validate_private_regular(path, label=label)
         return
@@ -576,13 +535,7 @@ def _assert_ports_available(
 
 
 def _path_exists(path: Path) -> bool:
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise StackError("stack credential path is unavailable") from exc
-    return True
+    return path_exists(path, error=StackError, label="stack credential path")
 
 
 def _load_token(
@@ -601,11 +554,7 @@ def _remove_new_token(path: Path) -> None:
     _validate_private_regular(path, label="new stack credential file")
     try:
         path.unlink()
-        directory_fd = os.open(path.parent, _open_flags(directory=True))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        fsync_directory(path.parent)
     except OSError as exc:
         raise StackError("colliding new stack credential cannot be removed safely") from exc
 
@@ -660,22 +609,13 @@ def _prepare_credentials(
 
 
 def _read_private_text(path: Path, *, label: str) -> str:
-    try:
-        fd = os.open(path, _open_flags(nonblocking=True))
-    except OSError as exc:
-        raise StackError(f"{label} is unavailable or unsafe") from exc
-    try:
-        metadata = os.fstat(fd)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != _current_uid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-        ):
-            raise StackError(f"{label} must be a current-user mode-0600 regular file")
-        data = os.read(fd, MAX_RESPONSE_BYTES + 1)
-    finally:
-        os.close(fd)
-    if not data or len(data) > MAX_RESPONSE_BYTES:
+    data = read_private_bytes(
+        path,
+        max_bytes=MAX_RESPONSE_BYTES,
+        error=StackError,
+        label=label,
+    )
+    if not data:
         raise StackError(f"{label} is empty or exceeds the size limit")
     try:
         return data.decode("utf-8")
@@ -700,15 +640,6 @@ def _telemetry_config_payload(config: StackConfig, paths: StackPaths) -> bytes:
     return document.encode("utf-8")
 
 
-def _write_all(fd: int, payload: bytes) -> None:
-    offset = 0
-    while offset < len(payload):
-        written = os.write(fd, payload[offset:])
-        if written <= 0:
-            raise OSError("short file write")
-        offset += written
-
-
 def _validate_managed_config(path: Path) -> None:
     if not _path_exists(path):
         return
@@ -722,14 +653,11 @@ def _validate_managed_config(path: Path) -> None:
 def _atomic_write_managed_config(path: Path, payload: bytes) -> None:
     _validate_managed_config(path)
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     try:
-        fd = os.open(temporary, flags, 0o600)
+        fd = os.open(temporary, create_flags(), 0o600)
         os.fchmod(fd, 0o600)
-        _write_all(fd, payload)
+        write_all(fd, payload)
         os.fsync(fd)
         os.close(fd)
         fd = -1
@@ -737,11 +665,7 @@ def _atomic_write_managed_config(path: Path, payload: bytes) -> None:
         # unmanaged file cannot be silently overwritten after the first check.
         _validate_managed_config(path)
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, _open_flags(directory=True))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        fsync_directory(path.parent)
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -753,17 +677,11 @@ def _atomic_write_managed_config(path: Path, payload: bytes) -> None:
     _validate_private_regular(path, label="target telemetry config")
 
 
-def _prepare_state(
-    config: StackConfig,
-    *,
-    port_checker: Callable[[str, int], bool] = _port_available,
-    token_creator: Callable[[Path], str] | None = None,
-    token_resolver: Callable[..., str] | None = None,
-) -> PreparedStack:
+def _prepare_state(config: StackConfig, *, deps: RuntimeDeps | None = None) -> PreparedStack:
     """Create or validate state, acquire its lock, and prepare credentials."""
 
-    token_creator = create_token_file if token_creator is None else token_creator
-    token_resolver = resolve_token if token_resolver is None else token_resolver
+    deps = RuntimeDeps() if deps is None else deps
+    port_checker = deps.port_checker
     _ensure_private_directory(config.state_dir)
     paths = StackPaths.from_state_dir(config.state_dir)
     lock_fd = _acquire_lock(paths.lock)
@@ -772,8 +690,8 @@ def _prepare_state(
         _ensure_private_empty_file(paths.database, label="Observer database")
         credentials = _prepare_credentials(
             paths,
-            token_creator=token_creator,
-            token_resolver=token_resolver,
+            token_creator=deps.token_creator,
+            token_resolver=deps.token_resolver,
         )
         _atomic_write_managed_config(
             paths.telemetry_config,
@@ -1392,7 +1310,7 @@ def _run_supervisor(
     result = 2
     try:
         operator_ipv6_guard = deps.operator_ipv6_guard_factory(config.operator_port)
-        prepared = _prepare_state(config, port_checker=deps.port_checker)
+        prepared = _prepare_state(config, deps=deps)
         redactor = _Redactor(prepared.credentials.values())
         specs = _build_child_specs(config, prepared.paths)
         _assert_argv_has_no_credentials(specs, prepared.credentials)
