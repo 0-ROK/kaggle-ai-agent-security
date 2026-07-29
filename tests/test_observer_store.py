@@ -220,7 +220,7 @@ def test_wait_for_change_wakes_on_append_instead_of_polling(tmp_path: Path) -> N
         woke = threading.Event()
 
         def wait() -> None:
-            store.wait_for_change(timeout_s=10.0)
+            store.wait_for_change(timeout_s=10.0, revision=store.revision())
             woke.set()
 
         waiter = threading.Thread(target=wait)
@@ -240,26 +240,54 @@ def test_wait_for_change_wakes_on_append_instead_of_polling(tmp_path: Path) -> N
         store.close()
 
 
+def test_wait_for_change_does_not_sleep_through_an_append_it_raced(tmp_path: Path) -> None:
+    """The revision a reader already saw is what makes the wait race-free.
+
+    A reader reads the revision, queries, finds nothing, and only then waits.
+    An append landing in that gap notifies nobody, so a bare wait would sleep
+    out its whole timeout with events already sitting in the store.
+    """
+
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        revision = store.revision()
+        # The append happens entirely between the reader's revision read and
+        # its wait, which is exactly the window a plain notify_all misses.
+        store.append([_event(1, "session.created")])
+
+        started = time.monotonic()
+        observed = store.wait_for_change(timeout_s=10.0, revision=revision)
+
+        assert time.monotonic() - started < 1
+        assert observed != revision
+    finally:
+        store.close()
+
+
 def test_wait_for_change_returns_on_timeout_so_heartbeats_stay_on_schedule(
     tmp_path: Path,
 ) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     try:
         started = time.monotonic()
-        store.wait_for_change(timeout_s=0.05)
+        store.wait_for_change(timeout_s=0.05, revision=store.revision())
         assert time.monotonic() - started >= 0.05
 
-        # A no-op append must not wake waiters, so the timeout still governs.
+        # A no-op append must not move the revision, so the timeout governs.
         assert store.append([]) == 0
+        assert store.revision() == 0
     finally:
         store.close()
 
 
-def test_wait_for_change_rejects_an_unbounded_wait(tmp_path: Path) -> None:
+def test_wait_for_change_rejects_an_unbounded_or_unanchored_wait(tmp_path: Path) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     try:
         for timeout in (0.0, -1.0, None, 1):
             with pytest.raises(ValueError):
-                store.wait_for_change(timeout_s=timeout)  # type: ignore[arg-type]
+                store.wait_for_change(timeout_s=timeout, revision=0)  # type: ignore[arg-type]
+        for revision in (None, "0", 1.0):
+            with pytest.raises(ValueError):
+                store.wait_for_change(timeout_s=1.0, revision=revision)  # type: ignore[arg-type]
     finally:
         store.close()

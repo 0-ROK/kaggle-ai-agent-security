@@ -27,6 +27,9 @@ class ObserverStore:
         # Live readers block on this instead of polling, so an idle console
         # costs no queries and a new event reaches it without a poll delay.
         self._changed = threading.Condition(self._lock)
+        # A bare wait would miss an append that lands between a reader's query
+        # and its wait.  The revision lets a reader say what it already saw.
+        self._revision = 0
         self._create_schema()
         self._secure_database_files()
 
@@ -78,11 +81,22 @@ class ObserverStore:
                 inserted += cursor.rowcount
             self._secure_database_files()
             if inserted:
+                self._revision += 1
                 self._changed.notify_all()
         return inserted
 
-    def wait_for_change(self, *, timeout_s: float) -> None:
-        """Block until :meth:`append` records new events, or until *timeout_s*.
+    def revision(self) -> int:
+        """Return a counter that changes whenever :meth:`append` stores events.
+
+        A reader reads this *before* querying, so an append that lands between
+        the query and the wait is still observed rather than slept through.
+        """
+
+        with self._lock:
+            return self._revision
+
+    def wait_for_change(self, *, timeout_s: float, revision: int) -> int:
+        """Block until the revision moves past *revision*, or until *timeout_s*.
 
         The timeout still bounds the wait so a caller keeps its own periodic
         obligations -- heartbeats, session revocation checks -- on schedule.
@@ -90,8 +104,11 @@ class ObserverStore:
 
         if type(timeout_s) is not float or not timeout_s > 0:
             raise ValueError("timeout_s must be a positive float")
+        if type(revision) is not int:
+            raise ValueError("revision must be an integer from revision()")
         with self._changed:
-            self._changed.wait(timeout_s)
+            self._changed.wait_for(lambda: self._revision != revision, timeout_s)
+            return self._revision
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self._lock:

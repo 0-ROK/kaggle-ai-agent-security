@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import sqlite3
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -476,6 +475,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     # An expired or revoked console session must not keep an
                     # already open stream alive.
                     break
+                revision = self.observer.store.revision()
                 events = self.observer.store.events_after(cursor)
                 for item in events:
                     cursor = item["id"]
@@ -491,8 +491,15 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                self.observer.store.wait_for_change(timeout_s=_STREAM_IDLE_WAIT_S)
-        except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
+                self.observer.store.wait_for_change(
+                    timeout_s=_STREAM_IDLE_WAIT_S,
+                    revision=revision,
+                )
+        except Exception:
+            # The 200 and its headers are already on the wire, so there is no
+            # status left to send: letting this reach the request boundary
+            # would write a JSON error envelope into the event stream.  Ending
+            # the stream is the only answer a client can still interpret.
             pass
         finally:
             # The response is delimited by the closed connection, so the client
@@ -525,6 +532,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         last_write = time.monotonic()
         try:
             while True:
+                revision = self.observer.store.revision()
                 events = self.observer.store.events_for_session(
                     run_id,
                     session_id,
@@ -545,8 +553,15 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                self.observer.store.wait_for_change(timeout_s=_STREAM_IDLE_WAIT_S)
-        except (BrokenPipeError, ConnectionResetError, OSError, sqlite3.ProgrammingError):
+                self.observer.store.wait_for_change(
+                    timeout_s=_STREAM_IDLE_WAIT_S,
+                    revision=revision,
+                )
+        except Exception:
+            # The 200 and its headers are already on the wire, so there is no
+            # status left to send: letting this reach the request boundary
+            # would write a JSON error envelope into the event stream.  Ending
+            # the stream is the only answer a client can still interpret.
             pass
         finally:
             self.close_connection = True

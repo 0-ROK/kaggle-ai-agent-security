@@ -5,6 +5,7 @@ import http.client
 import http.cookiejar
 import json
 import socket
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -696,3 +697,44 @@ def test_head_sends_no_body_on_the_wire(observer) -> None:
 
     assert b"Content-Length: " in head
     assert body == b""
+
+
+def test_a_failing_stream_ends_without_writing_a_status_into_it(observer) -> None:
+    """Once the 200 is on the wire there is no status left to send.
+
+    Letting a mid-stream failure reach the request boundary would append a
+    JSON error envelope to the event stream, which no SSE client can parse.
+    """
+
+    url, server = observer
+    _login(url)
+
+    def explode(*args, **kwargs):
+        raise sqlite3.OperationalError("injected mid-stream failure")
+
+    server.store.events_after = explode
+
+    origin = urllib.parse.urlsplit(url)
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    with opener.open(
+        urllib.request.Request(
+            f"{url}/v1/auth/session",
+            data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        ),
+        timeout=2,
+    ) as response:
+        response.read()
+    session = _session_cookie(jar)
+
+    raw = _raw_exchange(
+        f"http://{origin.hostname}:{origin.port}",
+        b"GET /v1/stream?after=0 HTTP/1.1\r\nHost: x\r\n"
+        b"Cookie: " + CONSOLE_COOKIE.encode("ascii") + b"=" + session.encode("ascii") + b"\r\n\r\n",
+    )
+
+    assert len(_status_lines(raw)) == 1, "an HTTP status was written into an open stream"
+    assert raw.startswith(b"HTTP/1.1 200 ")
+    assert b"text/event-stream" in raw

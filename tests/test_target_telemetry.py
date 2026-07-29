@@ -152,3 +152,30 @@ def test_ingest_transport_never_forwards_its_token_to_a_redirect(tmp_path: Path)
         thread.join(timeout=2)
 
     assert _RedirectingCollector.received == [("/v1/ingest/health", f"Bearer {INGEST_TOKEN}")]
+
+
+def test_telemetry_config_rejects_a_fifo_without_blocking(tmp_path: Path) -> None:
+    """A FIFO opened read-only without O_NONBLOCK waits for a writer forever.
+
+    The target loads this config during startup, so a hang here would stop the
+    process before the regular-file check could reject the path.
+    """
+
+    fifo = tmp_path / "telemetry.toml"
+    os.mkfifo(fifo, 0o600)
+    finished = threading.Event()
+    failure: list[BaseException] = []
+
+    def load() -> None:
+        try:
+            with pytest.raises(TargetTelemetryError):
+                load_telemetry_config(fifo)
+        except BaseException as exc:  # pragma: no cover - reported by the assert
+            failure.append(exc)
+        finished.set()
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+
+    assert finished.wait(timeout=5), "loading the telemetry config blocked on a FIFO"
+    assert not failure

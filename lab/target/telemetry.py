@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 import tomllib
 import urllib.error
 import urllib.request
@@ -16,6 +14,7 @@ from urllib.parse import urlsplit
 
 from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import MAX_RESPONSE_BYTES, is_loopback_host, resolve_token
+from lab.shared.securefs import read_private_bytes
 from lab.telemetry import AsyncTelemetryEmitter, TelemetryEvent
 
 _CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
@@ -134,21 +133,17 @@ class HttpObserverTransport:
 
 
 def _read_private_toml(path: Path) -> dict[str, Any]:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise TargetTelemetryError("telemetry config file is unavailable") from exc
-    try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise TargetTelemetryError("telemetry config file must be a mode-0600 regular file")
-        if metadata.st_uid != os.getuid():
-            raise TargetTelemetryError("telemetry config file must be owned by the current user")
-        data = os.read(fd, MAX_RESPONSE_BYTES + 1)
-    finally:
-        os.close(fd)
-    if not data or len(data) > MAX_RESPONSE_BYTES:
+    # Reads through the shared private-file rules.  Doing it by hand here is
+    # what left this path without O_NONBLOCK: opening a FIFO read-only without
+    # it blocks until a writer appears, so the target would hang at startup
+    # before the regular-file check could reject the path.
+    data = read_private_bytes(
+        path,
+        max_bytes=MAX_RESPONSE_BYTES,
+        error=TargetTelemetryError,
+        label="telemetry config file",
+    )
+    if not data:
         raise TargetTelemetryError("telemetry config file is invalid")
     try:
         value = tomllib.loads(data.decode("utf-8"))
