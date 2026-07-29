@@ -26,6 +26,7 @@ from lab.shared.http import (
     require_no_body,
     security_headers,
     session_cookie,
+    unhandled_status_error,
 )
 from lab.shared.protocol import (
     MAX_REQUEST_BYTES,
@@ -273,6 +274,27 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         del format, args
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Answer the stdlib's own failures inside the console's boundary.
+
+        A request with no matching ``do_<METHOD>`` never reaches ``_dispatch``,
+        which is upstream of the Host check as well, so without this it would
+        be served an HTML page from the console origin carrying none of the
+        hardening headers and none of the JSON error contract.
+        """
+
+        del message, explain
+        error = unhandled_status_error(code)
+        try:
+            self._error(error.status, error.code, error.message)
+        except OSError:
+            self.close_connection = True
 
     def _dispatch(self, method: str) -> None:
         try:
@@ -643,7 +665,9 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             for name, header_value in extra_headers.items():
                 self.send_header(name, header_value)
         self.end_headers()
-        self.wfile.write(data)
+        # A HEAD response carries the headers its GET would, and no body.
+        if self.command != "HEAD":
+            self.wfile.write(data)
         self.wfile.flush()
 
     def _security_headers(self) -> None:

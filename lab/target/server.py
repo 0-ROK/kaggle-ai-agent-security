@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from lab.shared.http import unhandled_status_error
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
@@ -209,16 +210,9 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
         """Replace the stdlib HTML error page with a sanitized JSON response."""
 
         del message, explain
-        if code == 501:
-            status = 405
-            error_code = "method_not_allowed"
-            safe_message = "method is not allowed"
-        else:
-            status = code if 400 <= code <= 599 else 500
-            error_code = "invalid_request" if status < 500 else "server_error"
-            safe_message = "request could not be processed" if status < 500 else "server error"
+        error = unhandled_status_error(code)
         try:
-            self._send_json(status, LabError(status, error_code, safe_message).to_dict())
+            self._send_json(error.status, error.to_dict())
         except OSError:
             self.close_connection = True
 

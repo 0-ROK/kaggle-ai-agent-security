@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import http.client
 import http.cookiejar
 import json
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -781,3 +783,38 @@ def test_cli_defaults_pairing_and_credential_distinctness(tmp_path: Path) -> Non
     _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, READER_TOKEN)
     with pytest.raises(ValueError, match="pairwise distinct"):
         _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, TARGET_TOKEN)
+
+
+def _raw_request(url: str, method: str, path: str = "/v1/capabilities"):
+    """Send a method urllib will not, and return (status, headers, body)."""
+
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(method, path)
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("method", ["TRACE", "CONNECT", "WHATEVER"])
+def test_unsupported_methods_stay_inside_the_console_error_boundary(method: str) -> None:
+    """A method with no do_<METHOD> is answered before _dispatch ever runs.
+
+    That is upstream of _require_host too, so without an explicit send_error
+    the stdlib serves an HTML page from the console origin with none of the
+    hardening headers and none of the JSON error contract.
+    """
+
+    with running_operator() as (url, _server, _target):
+        status, headers, body = _raw_request(url, method)
+
+    assert status == 405
+    assert headers["Content-Type"] == "application/json; charset=utf-8"
+    envelope = json.loads(body)["error"]
+    assert envelope["code"] == "method_not_allowed"
+    assert envelope["retryable"] is False
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]

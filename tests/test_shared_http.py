@@ -6,6 +6,7 @@ import io
 import json
 import threading
 from email.message import Message
+from http import HTTPStatus
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from lab.shared.http import (
     require_no_body,
     security_headers,
     session_cookie,
+    unhandled_status_error,
 )
 from lab.shared.protocol import LabError
 
@@ -310,3 +312,38 @@ def test_session_store_is_safe_under_concurrent_creation() -> None:
     assert len(created) == 200
     assert store.count() == 200
     assert len(set(created)) == 200
+
+
+def test_unhandled_status_error_reports_an_unimplemented_method_as_405() -> None:
+    # The stdlib raises this one itself when no do_<METHOD> exists, and passes
+    # an http.HTTPStatus rather than a plain int.
+    for code in (501, HTTPStatus.NOT_IMPLEMENTED):
+        error = unhandled_status_error(code)
+        assert (error.status, error.code) == (405, "method_not_allowed")
+        assert type(error.status) is int
+
+
+def test_unhandled_status_error_keeps_other_statuses_but_not_their_text() -> None:
+    for code in (400, 414, 431, HTTPStatus.REQUEST_URI_TOO_LONG):
+        error = unhandled_status_error(code)
+        assert error.status == int(code)
+        assert error.code == "invalid_request"
+
+    for code in (500, 505):
+        error = unhandled_status_error(code)
+        assert error.status == code
+        assert error.code == "server_error"
+
+    # The stdlib's own message echoes the request line back; ours never does.
+    assert "request could not be processed" == unhandled_status_error(400).message
+
+
+def test_unhandled_status_error_clamps_statuses_LabError_would_reject() -> None:
+    for code in (200, 302, 0, -1, 600, 999):
+        error = unhandled_status_error(code)
+        assert error.status == 500
+        assert error.code == "server_error"
+
+    for code in (None, "501", 501.0, True):
+        with pytest.raises(TypeError):
+            unhandled_status_error(code)  # type: ignore[arg-type]

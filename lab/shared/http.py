@@ -158,6 +158,34 @@ def classify_error(
     return 500, internal_code, internal_message
 
 
+def unhandled_status_error(code: int) -> LabError:
+    """Map a status the stdlib handler raised on its own into the lab envelope.
+
+    ``BaseHTTPRequestHandler`` answers a request with no matching ``do_<METHOD>``
+    -- and a malformed request line, an over-long header block, and an
+    unsupported HTTP version -- before any routing runs, using an HTML page
+    that carries none of a service's headers or error contract.  Handlers
+    override ``send_error`` and render this instead.
+
+    501 there means "this server implements no such method", so 405 states it
+    precisely and matches what the routed paths already return.  Every other
+    status collapses to a generic code with a fixed message, because the
+    stdlib's own text echoes the request back.
+    """
+
+    # The stdlib passes an http.HTTPStatus, which is an IntEnum, so this
+    # accepts any integer and normalises it before LabError's strict check.
+    if not isinstance(code, int) or isinstance(code, bool):
+        raise TypeError("code must be an integer HTTP status")
+    status = int(code)
+    if status == 501:
+        return LabError(405, "method_not_allowed", "method is not allowed")
+    status = status if 400 <= status <= 599 else 500
+    if status < 500:
+        return LabError(status, "invalid_request", "request could not be processed")
+    return LabError(status, "server_error", "server error")
+
+
 class TtlSessionStore(Generic[Payload]):
     """Opaque browser session values with a deadline and an optional payload.
 
@@ -268,4 +296,5 @@ __all__ = [
     "require_no_body",
     "security_headers",
     "session_cookie",
+    "unhandled_status_error",
 ]

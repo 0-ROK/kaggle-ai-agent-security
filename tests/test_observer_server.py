@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import http.cookiejar
 import json
 import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -570,3 +572,51 @@ def test_observer_defaults_to_the_private_application_support_database() -> None
     assert args.database == DEFAULT_OBSERVER_DATABASE
     assert args.reader_token_file is None
     assert args.create_reader_token_file is None
+
+
+def _raw_request(url: str, method: str, path: str = "/v1/runs"):
+    """Send a method urllib will not, and return (status, headers, body)."""
+
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(method, path)
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("method", ["PUT", "OPTIONS", "PATCH", "TRACE", "WHATEVER"])
+def test_unsupported_methods_stay_inside_the_console_error_boundary(
+    observer,
+    method: str,
+) -> None:
+    """A method with no do_<METHOD> is answered before _dispatch ever runs.
+
+    Without an explicit send_error, the stdlib replies with an HTML page that
+    carries none of the console's hardening headers and none of its JSON error
+    contract.
+    """
+
+    url, _ = observer
+    status, headers, body = _raw_request(url, method)
+
+    assert status == 405
+    assert headers["Content-Type"] == "application/json; charset=utf-8"
+    assert json.loads(body)["error"]["code"] == "method_not_allowed"
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+
+
+def test_head_is_rejected_without_a_body(observer) -> None:
+    url, _ = observer
+    status, headers, body = _raw_request(url, "HEAD")
+
+    assert status == 405
+    assert headers["X-Frame-Options"] == "DENY"
+    # A HEAD response must carry the headers of the GET it stands in for, and
+    # no body at all.
+    assert body == b""
+    assert int(headers["Content-Length"]) > 0
