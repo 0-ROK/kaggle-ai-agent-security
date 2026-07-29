@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import re
 import secrets
 import threading
@@ -69,6 +70,11 @@ _RETRYABLE_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {"message_retry_required", "target_interaction_ambiguous"}
 )
 _CLEANUP_TIMEOUT_S: Final[float] = 1.0
+# The transport default suits an unattended batch runner.  A browser request
+# blocks a worker thread and pins the conversation's in-flight flag for the
+# whole window, so the interactive gateway needs a far smaller ceiling to let
+# the service's ambiguous-retry path actually be reachable.
+DEFAULT_TARGET_TIMEOUT_S: Final[float] = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +134,7 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             else lambda: f"owner_{secrets.token_hex(32)}"
         )
         self._sessions: dict[str, _OperatorSession] = {}
-        self._active_stream_owners: set[str] = set()
+        self._active_stream_tokens: dict[str, str] = {}
         self._sessions_lock = threading.RLock()
         self._service_shutdown = False
         super().__init__(server_address, OperatorRequestHandler)
@@ -186,18 +192,34 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         with self._sessions_lock:
             return len(self._sessions)
 
-    def acquire_stream(self, owner_id: str) -> bool:
-        """Reserve the one browser stream allowed for an authenticated owner."""
+    def acquire_stream(self, owner_id: str) -> str:
+        """Claim the one live stream for an owner, superseding any older one.
+
+        A reservation outlives the browser connection that made it: the serving
+        thread only learns that its socket closed when it next writes, which is
+        bounded by the Observer's keepalive interval.  Refusing the new stream
+        would fail an ``EventSource`` permanently, because a non-200 status
+        stops it from reconnecting.  So the newest request always wins and the
+        superseded thread retires itself on its next liveness check.
+        """
+
+        token = secrets.token_urlsafe(16)
+        with self._sessions_lock:
+            self._active_stream_tokens[owner_id] = token
+        return token
+
+    def stream_is_current(self, owner_id: str, token: str) -> bool:
+        """Return whether *token* still holds the owner's live stream claim."""
 
         with self._sessions_lock:
-            if owner_id in self._active_stream_owners:
-                return False
-            self._active_stream_owners.add(owner_id)
-            return True
+            return self._active_stream_tokens.get(owner_id) == token
 
-    def release_stream(self, owner_id: str) -> None:
+    def release_stream(self, owner_id: str, token: str) -> None:
+        """Drop the claim only if a newer stream has not already taken it."""
+
         with self._sessions_lock:
-            self._active_stream_owners.discard(owner_id)
+            if self._active_stream_tokens.get(owner_id) == token:
+                del self._active_stream_tokens[owner_id]
 
     def _expire_sessions(self) -> None:
         now = self._clock()
@@ -221,7 +243,7 @@ class OperatorHTTPServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         with self._sessions_lock:
             self._sessions.clear()
-            self._active_stream_owners.clear()
+            self._active_stream_tokens.clear()
         if not self._service_shutdown:
             self._service_shutdown = True
             self._best_effort_lifecycle("shutdown")
@@ -525,16 +547,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-        if not self.operator.acquire_stream(owner_id):
-            raise OperatorError(
-                409,
-                "stream_already_open",
-                "a live stream is already open for this operator session",
-            )
+        stream_token = self.operator.acquire_stream(owner_id)
         stream: Iterator[dict[str, Any]] | None = None
 
         def heartbeat() -> None:
-            if self.operator.owner_for_session(session) != owner_id:
+            if not self._stream_is_live(session, owner_id, stream_token):
                 raise _StreamSessionEnded
             self._sse_comment("keepalive")
 
@@ -548,7 +565,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 heartbeat=heartbeat,
             )
             for record in stream:
-                if self.operator.owner_for_session(session) != owner_id:
+                if not self._stream_is_live(session, owner_id, stream_token):
                     break
                 cursor = record.get("id")
                 if type(cursor) is not int or cursor <= 0:
@@ -575,8 +592,15 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 close = getattr(stream, "close", None)
                 if callable(close):
                     close()
-            self.operator.release_stream(owner_id)
+            self.operator.release_stream(owner_id, stream_token)
             self.close_connection = True
+
+    def _stream_is_live(self, session: str | None, owner_id: str, token: str) -> bool:
+        """Return whether this stream still owns both its session and its claim."""
+
+        return self.operator.owner_for_session(session) == owner_id and (
+            self.operator.stream_is_current(owner_id, token)
+        )
 
     def _require_host(self) -> None:
         values = self.headers.get_all("Host", failobj=[])
@@ -737,6 +761,16 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         )
 
 
+def _positive_timeout_argument(value: str) -> float:
+    try:
+        resolved = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a number") from exc
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise argparse.ArgumentTypeError("timeout must be finite and positive")
+    return resolved
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the loopback Agent Operator.")
     parser.add_argument("--host", default="localhost")
@@ -747,6 +781,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reader-token-file", type=Path)
     parser.add_argument("--operator-token-file", type=Path)
     parser.add_argument("--create-operator-token-file", type=Path)
+    parser.add_argument(
+        "--target-timeout-s",
+        type=_positive_timeout_argument,
+        default=DEFAULT_TARGET_TIMEOUT_S,
+        help=(
+            "per-interaction target timeout in seconds "
+            f"(default: {DEFAULT_TARGET_TIMEOUT_S:g}); a browser request waits at most this long"
+        ),
+    )
     return parser
 
 
@@ -797,7 +840,11 @@ def main(argv: list[str] | None = None) -> int:
 
         # Construction performs the authenticated Target handshake before the
         # browser-facing socket is opened.
-        target_client = RemoteTargetClient(args.target_url, target_token)
+        target_client = RemoteTargetClient(
+            args.target_url,
+            target_token,
+            timeout_s=args.target_timeout_s,
+        )
         reader_client = (
             None if reader_token is None else ObserverReaderClient(args.observer_url, reader_token)
         )
@@ -810,11 +857,15 @@ def main(argv: list[str] | None = None) -> int:
             target_manifest=target_client.manifest,
             reader_client=reader_client,
         )
-    except (LabError, OSError, TypeError, ValueError):
+    except (LabError, OSError, TypeError, ValueError) as exc:
         if service is not None:
             service.shutdown()
         _best_effort_target_close(target_client)
-        parser.error("Operator startup validation failed")
+        # Every reachable message here is a static contract string or an OS
+        # error; none of them embed credential material, and without them the
+        # supervisor can only report a bare exit status.
+        detail = f"{exc.code}: {exc.message}" if isinstance(exc, LabError) else str(exc)
+        parser.error(f"Operator startup validation failed: {detail}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -826,6 +877,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "DEFAULT_TARGET_TIMEOUT_S",
     "OperatorHTTPServer",
     "OperatorRequestHandler",
     "build_operator_server",

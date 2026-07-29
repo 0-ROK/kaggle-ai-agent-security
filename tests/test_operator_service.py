@@ -722,6 +722,51 @@ def test_logout_during_interaction_defers_close_until_request_finishes() -> None
     assert session.close_calls == 1
 
 
+def test_logout_abandons_when_the_deferred_interaction_ends_ambiguously() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.ambiguous_after_apply_once = True
+    session.entered = threading.Event()
+    session.release = threading.Event()
+    outcome: list[dict[str, Any] | BaseException] = []
+
+    def interact() -> None:
+        try:
+            outcome.append(
+                service.send_message(
+                    "owner-a",
+                    conversation["id"],
+                    client_message_id="blocking-message",
+                    content="wait",
+                )
+            )
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=interact)
+    worker.start()
+    assert session.entered.wait(timeout=5)
+
+    # The logout is recorded before the outcome is known, so it must not fix
+    # the disposal mode: an ambiguous attempt has to be abandoned, exactly as
+    # an idle ambiguous conversation would be.
+    service.logout("owner-a")
+
+    session.release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], OperatorError)
+    assert outcome[0].code == "target_interaction_ambiguous"
+    assert session.close_calls == 0
+    assert session.abandon_calls == 1
+
+    # The retiring owner is released, so a fresh conversation is accepted.
+    assert service.create_conversation("owner-a")["id"] == "conversation-two"
+
+
 def test_shutdown_closes_idle_sessions_and_defers_in_flight_abandon() -> None:
     client = FakeTargetClient()
     service = make_service(client)

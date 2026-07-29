@@ -10,6 +10,7 @@ from .core import (
     TelemetryTransport,
     activate_telemetry,
     emit_active_telemetry,
+    require_identifier,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "TelemetryTransport",
     "activate_telemetry",
     "emit_active_telemetry",
+    "require_identifier",
 ]

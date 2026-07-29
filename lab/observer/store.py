@@ -206,6 +206,8 @@ class ObserverStore:
                     UNIQUE(run_id, sequence)
                 );
                 CREATE INDEX IF NOT EXISTS events_run_sequence_idx ON events(run_id, sequence);
+                CREATE INDEX IF NOT EXISTS events_session_idx
+                    ON events(run_id, session_id, id);
                 """
             )
 

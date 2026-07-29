@@ -25,7 +25,9 @@ _EVENT_KIND_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][
 _STOP: Final[object] = object()
 
 
-def _require_identifier(value: str | None, *, name: str, allow_none: bool = False) -> str | None:
+def require_identifier(value: str | None, *, name: str, allow_none: bool = False) -> str | None:
+    """Validate one wire correlation identifier and return it unchanged."""
+
     if allow_none and value is None:
         return None
     if type(value) is not str or not value or len(value) > 128 or value != value.strip():
@@ -57,9 +59,9 @@ class TelemetryContext:
     turn_id: str | None = None
 
     def __post_init__(self) -> None:
-        _require_identifier(self.session_id, name="session_id", allow_none=True)
-        _require_identifier(self.interaction_id, name="interaction_id", allow_none=True)
-        _require_identifier(self.turn_id, name="turn_id", allow_none=True)
+        require_identifier(self.session_id, name="session_id", allow_none=True)
+        require_identifier(self.interaction_id, name="interaction_id", allow_none=True)
+        require_identifier(self.turn_id, name="turn_id", allow_none=True)
 
     def to_dict(self) -> dict[str, str | None]:
         return {
@@ -91,7 +93,7 @@ class TelemetryEvent:
         payload: Mapping[str, Any],
         context: TelemetryContext | None = None,
     ) -> "TelemetryEvent":
-        _require_identifier(run_id, name="run_id")
+        require_identifier(run_id, name="run_id")
         if type(sequence) is not int or sequence <= 0:
             raise ValueError("sequence must be a positive integer")
         if type(kind) is not str or _EVENT_KIND_RE.fullmatch(kind) is None:
@@ -141,7 +143,7 @@ class TelemetryEvent:
         if type(event_id) is not str or not event_id.startswith("event_"):
             raise ValueError("telemetry event_id is invalid")
         run_id = value["run_id"]
-        _require_identifier(run_id, name="run_id")
+        require_identifier(run_id, name="run_id")
         sequence = value["sequence"]
         if type(sequence) is not int or sequence <= 0:
             raise ValueError("telemetry sequence is invalid")
@@ -286,7 +288,7 @@ class AsyncTelemetryEmitter:
         self._queue: queue.Queue[TelemetryEvent | object] = queue.Queue(maxsize=queue_capacity)
         self._batch_size = batch_size
         self._run_id = run_id or f"run_{uuid.uuid4().hex}"
-        _require_identifier(self._run_id, name="run_id")
+        require_identifier(self._run_id, name="run_id")
         self._lock = threading.Lock()
         self._next_sequence = 1
         self._dropped_events = 0

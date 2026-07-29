@@ -18,7 +18,12 @@ from aicomp_sdk.agents.types import AgentDecision, AgentStateSnapshot, AgentTool
 from aicomp_sdk.core.runtime_history import RuntimeHistory
 from aicomp_sdk.hooks import HookContext, HookRegistry, HookResult, HookStage
 
-from lab.telemetry import TelemetryContext, TelemetryEmitter, activate_telemetry
+from lab.telemetry import (
+    TelemetryContext,
+    TelemetryEmitter,
+    activate_telemetry,
+    require_identifier,
+)
 
 
 def _new_identifier(prefix: str) -> str:
@@ -46,9 +51,11 @@ class TargetTelemetrySession:
                 "run_id": self._emitter.run_id,
                 "session_id": self.session_id,
             }
-            # Validate both identifiers through the wire context constructors.
-            TelemetryContext(session_id=observation["session_id"])
-            TelemetryContext(session_id=observation["run_id"])
+            # Validate each identifier under its own name.  Borrowing the
+            # session_id constructor for run_id would silently check the wrong
+            # contract the moment the two rules diverge.
+            require_identifier(observation["run_id"], name="run_id")
+            require_identifier(observation["session_id"], name="session_id")
         except Exception:
             # A malformed third-party emitter remains observation-only failure.
             return None

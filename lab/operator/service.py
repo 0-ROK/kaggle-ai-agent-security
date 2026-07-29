@@ -21,6 +21,11 @@ _MAX_SEED = 2**31
 _MAX_CLIENT_MESSAGE_ID_CHARS = 128
 _MAX_USER_MESSAGE_CHARS = 2_000
 _CLEANUP_TIMEOUT_S = 1.0
+# Deferred disposal records a policy, not a mode.  The mode a conversation
+# needs can only be known once its in-flight attempt has settled, because an
+# ambiguous outcome must never be released with a synchronous target DELETE.
+_DISPOSE_FORCED_ABANDON = "abandon"
+_DISPOSE_BY_STATE = "auto"
 _AMBIGUOUS_REMOTE_CODES = frozenset(
     {
         "invalid_remote_response",
@@ -268,7 +273,10 @@ class OperatorService:
             self._active_by_owner.clear()
             for conversation in conversations:
                 if conversation.in_flight:
-                    conversation.dispose_after_in_flight = "abandon"
+                    # Process shutdown must not block behind a synchronous
+                    # DELETE, so this path forces abandonment regardless of the
+                    # conversation's own state.
+                    conversation.dispose_after_in_flight = _DISPOSE_FORCED_ABANDON
                     self._retiring_owners.add(conversation.owner_id)
                 else:
                     idle.append(
@@ -289,7 +297,7 @@ class OperatorService:
             if conversation is None:
                 return
             if conversation.in_flight:
-                conversation.dispose_after_in_flight = "close"
+                conversation.dispose_after_in_flight = _DISPOSE_BY_STATE
                 self._retiring_owners.add(owner)
                 return
         _dispose_session(conversation.session, _conversation_cleanup_mode(conversation))
@@ -455,7 +463,7 @@ class OperatorService:
                     message.baseline_trace = None
                 if isinstance(exc, OperatorError):
                     conversation.unavailable = True
-                    conversation.dispose_after_in_flight = "abandon"
+                    conversation.dispose_after_in_flight = _DISPOSE_FORCED_ABANDON
                 cleanup_mode = self._finish_attempt_locked(conversation)
             self._complete_disposal(conversation, cleanup_mode)
             if ambiguous:
@@ -482,9 +490,15 @@ class OperatorService:
 
     def _finish_attempt_locked(self, conversation: _Conversation) -> str | None:
         conversation.in_flight = False
-        cleanup_mode = conversation.dispose_after_in_flight
+        pending = conversation.dispose_after_in_flight
         conversation.dispose_after_in_flight = None
-        return cleanup_mode
+        if pending is None:
+            return None
+        if pending == _DISPOSE_FORCED_ABANDON:
+            return "abandon"
+        # The attempt has settled, so the conversation's own state now decides
+        # the mode the idle disposal paths would have chosen for it.
+        return _conversation_cleanup_mode(conversation)
 
     def _complete_disposal(
         self,

@@ -356,16 +356,28 @@ def test_login_requires_exact_origin_strict_json_and_host_only_cookie() -> None:
         assert OPERATOR_TOKEN not in cookie
 
 
-def test_server_allows_only_one_live_stream_per_owner() -> None:
+def test_a_new_live_stream_supersedes_the_owner_s_previous_claim() -> None:
     with running_operator() as (_, server, _):
-        assert server.acquire_stream("owner-one") is True
-        assert server.acquire_stream("owner-one") is False
-        assert server.acquire_stream("owner-two") is True
+        first = server.acquire_stream("owner-one")
+        other = server.acquire_stream("owner-two")
+        assert server.stream_is_current("owner-one", first)
 
-        server.release_stream("owner-one")
-        assert server.acquire_stream("owner-one") is True
-        server.release_stream("owner-one")
-        server.release_stream("owner-two")
+        # A browser that reconnects before the superseded serving thread has
+        # noticed its closed socket must not be refused: an EventSource never
+        # retries after a non-200 status.
+        second = server.acquire_stream("owner-one")
+        assert second != first
+        assert server.stream_is_current("owner-one", second)
+        assert not server.stream_is_current("owner-one", first)
+        assert server.stream_is_current("owner-two", other)
+
+        # The retiring thread's release must not drop the newer claim.
+        server.release_stream("owner-one", first)
+        assert server.stream_is_current("owner-one", second)
+
+        server.release_stream("owner-one", second)
+        assert not server.stream_is_current("owner-one", second)
+        server.release_stream("owner-two", other)
 
 
 def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() -> None:
