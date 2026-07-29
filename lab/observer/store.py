@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from lab.shared.securefs import assert_private_file, path_exists
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
 
 
@@ -20,6 +21,10 @@ class ObserverStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         _require_private_directory(self.path.parent)
+        # Validate before connecting, not after: sqlite3.connect() follows a
+        # symlink and creates its target, so checking afterwards still leaves
+        # a file written wherever the link pointed.
+        _require_safe_database_path(self.path)
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
@@ -263,6 +268,18 @@ class ObserverStore:
                 os.chmod(path, 0o600)
             except OSError as exc:
                 raise ValueError("observer database file permissions cannot be secured") from exc
+
+
+def _require_safe_database_path(path: Path) -> None:
+    """Reject a database path that is not already an owner-private regular file.
+
+    A path that does not exist yet is left to SQLite to create; the mode is
+    then tightened by :meth:`ObserverStore._secure_database_files`.
+    """
+
+    if not path_exists(path, error=ValueError, label="observer database file"):
+        return
+    assert_private_file(path, error=ValueError, label="observer database file")
 
 
 def _require_private_directory(path: Path) -> None:

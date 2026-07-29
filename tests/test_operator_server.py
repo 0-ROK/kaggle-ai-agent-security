@@ -7,6 +7,7 @@ import copy
 import http.client
 import http.cookiejar
 import json
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -785,13 +786,17 @@ def test_cli_defaults_pairing_and_credential_distinctness(tmp_path: Path) -> Non
         _distinct_credentials(TARGET_TOKEN, OPERATOR_TOKEN, TARGET_TOKEN)
 
 
-def _raw_request(url: str, method: str, path: str = "/v1/capabilities"):
+def _raw_request(url: str, server, method: str, path: str = "/v1/capabilities"):
     """Send a method urllib will not, and return (status, headers, body)."""
 
     origin = urllib.parse.urlsplit(url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
     try:
-        connection.request(method, path)
+        # The socket is bound on 127.0.0.1 but the server requires the exact
+        # Host it was configured with, which every real client sends.
+        connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        connection.putheader("Host", server.expected_host)
+        connection.endheaders()
         response = connection.getresponse()
         return response.status, dict(response.getheaders()), response.read()
     finally:
@@ -807,8 +812,8 @@ def test_unimplemented_methods_stay_inside_the_console_error_boundary(method: st
     hardening headers and none of the JSON error contract.
     """
 
-    with running_operator() as (url, _server, _target):
-        status, headers, body = _raw_request(url, method)
+    with running_operator() as (url, server, _target):
+        status, headers, body = _raw_request(url, server, method)
 
     assert status == 501
     assert headers["Content-Type"] == "application/json; charset=utf-8"
@@ -818,3 +823,48 @@ def test_unimplemented_methods_stay_inside_the_console_error_boundary(method: st
     assert headers["X-Frame-Options"] == "DENY"
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+
+
+def test_an_unimplemented_method_is_still_subject_to_the_host_rule() -> None:
+    """send_error runs upstream of _route, so it checks Host itself.
+
+    Otherwise a request carrying a foreign Host would be answered about its
+    method, past the exact-Host rule that guards against DNS rebinding.
+    """
+
+    with running_operator() as (url, server, _target):
+        origin = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+        try:
+            connection.putrequest("WHATEVER", "/", skip_host=True, skip_accept_encoding=True)
+            connection.putheader("Host", "evil.example")
+            connection.endheaders()
+            response = connection.getresponse()
+            body = response.read()
+        finally:
+            connection.close()
+        del server
+
+    assert response.status == 421
+    assert json.loads(body)["error"]["code"] == "invalid_host"
+
+
+def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
+    """The stdlib rejects this before parse_request, so self.headers is unset."""
+
+    with running_operator() as (url, _server, _target):
+        origin = urllib.parse.urlsplit(url)
+        connection = socket.create_connection((origin.hostname, origin.port), timeout=5)
+        try:
+            connection.sendall(b"GET /" + b"x" * 70_000 + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+            received = b""
+            try:
+                while chunk := connection.recv(4096):
+                    received += chunk
+            except (TimeoutError, OSError):
+                pass
+        finally:
+            connection.close()
+
+    assert received.startswith(b"HTTP/1.1 414 "), received[:80]
+    assert b"application/json" in received

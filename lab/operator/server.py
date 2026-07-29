@@ -294,7 +294,17 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         """
 
         del message, explain
+        # This runs upstream of _route, so the Host check has not happened yet.
+        # Answering about the method first would let a request with a foreign
+        # Host learn something, however little, past the exact-Host rule.
+        # An over-long request line is rejected before headers are parsed at
+        # all, so there may be nothing yet to check.
         error = unhandled_status_error(code)
+        if getattr(self, "headers", None) is not None:
+            try:
+                self._require_host()
+            except LabError as host_error:
+                error = host_error
         try:
             self._error(error.status, error.code, error.message)
         except OSError:

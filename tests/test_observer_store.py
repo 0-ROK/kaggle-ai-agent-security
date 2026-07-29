@@ -291,3 +291,34 @@ def test_wait_for_change_rejects_an_unbounded_or_unanchored_wait(tmp_path: Path)
                 store.wait_for_change(timeout_s=1.0, revision=revision)  # type: ignore[arg-type]
     finally:
         store.close()
+
+
+def test_a_symlinked_database_path_is_rejected_before_anything_is_created(
+    tmp_path: Path,
+) -> None:
+    """sqlite3.connect() follows a symlink and creates its target.
+
+    Validating afterwards would still leave a file written wherever the link
+    pointed, so the check has to come first.
+    """
+
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    outside = tmp_path / "outside.sqlite3"
+    (private / "observer.sqlite3").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="observer database file"):
+        ObserverStore(private / "observer.sqlite3")
+
+    assert not outside.exists(), "the link target was created before validation"
+
+
+def test_an_existing_database_with_a_loose_mode_is_rejected(tmp_path: Path) -> None:
+    private = tmp_path / "state"
+    private.mkdir(mode=0o700)
+    database = private / "observer.sqlite3"
+    database.touch()
+    database.chmod(0o644)
+
+    with pytest.raises(ValueError, match="observer database file"):
+        ObserverStore(database)
