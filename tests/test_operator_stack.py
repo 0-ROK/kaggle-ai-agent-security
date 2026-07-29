@@ -36,6 +36,7 @@ def _config(
     provider_config: Path | None = None,
     allow_experimental: bool = False,
     timeout_s: float = 1.0,
+    target_timeout_s: float = 600.0,
     open_browser: bool = False,
 ) -> stack.StackConfig:
     return stack.StackConfig(
@@ -49,6 +50,7 @@ def _config(
         operator_port=18767,
         startup_timeout_s=timeout_s,
         open_browser=open_browser,
+        target_timeout_s=target_timeout_s,
         python_executable="/test/python",
     )
 
@@ -176,6 +178,7 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert defaults.observer_port == 8766
     assert defaults.operator_port == 8767
     assert defaults.startup_timeout_s == 300
+    assert defaults.target_timeout_s == 600
     assert defaults.open_browser is False
 
     provider = tmp_path / "provider.toml"
@@ -190,6 +193,8 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
                 "--env",
                 "gym",
                 "--open-browser",
+                "--target-timeout-s",
+                "42.5",
             ]
         )
     )
@@ -198,6 +203,7 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert selected.provider_config == provider.absolute()
     assert selected.allow_experimental is True
     assert selected.open_browser is True
+    assert selected.target_timeout_s == 42.5
 
 
 @pytest.mark.parametrize(
@@ -224,6 +230,8 @@ def test_cli_rejects_invalid_target_combinations(arguments: list[str]) -> None:
         ["--operator-port", "65536"],
         ["--startup-timeout-s", "0"],
         ["--startup-timeout-s", "nan"],
+        ["--target-timeout-s", "0"],
+        ["--target-timeout-s", "nan"],
     ],
 )
 def test_parser_rejects_unsupported_aliases_ports_and_timeouts(
@@ -719,6 +727,7 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
     assert str(paths.operator_token) in specs[2].argv
     assert "--create-token-file" not in specs[1].argv
     assert "--create-operator-token-file" not in specs[2].argv
+    assert specs[2].argv[specs[2].argv.index("--target-timeout-s") + 1] == "600.0"
     stack._assert_argv_has_no_credentials(specs, credentials)
     command_text = "\n".join(argument for spec in specs for argument in spec.argv)
     assert all(token not in command_text for token in credentials.values())
@@ -735,6 +744,14 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
     )[1].argv
     assert vllm[vllm.index("--provider-config") + 1] == str(provider)
     assert "--allow-experimental" in vllm
+
+
+def test_child_operator_receives_the_configured_target_timeout(tmp_path: Path) -> None:
+    config = _config(tmp_path / "state", target_timeout_s=42.5)
+
+    operator = stack._build_child_specs(config, _paths(config.state_dir))[2].argv
+
+    assert operator[operator.index("--target-timeout-s") + 1] == "42.5"
 
 
 def test_child_environment_removes_all_stack_secret_material() -> None:

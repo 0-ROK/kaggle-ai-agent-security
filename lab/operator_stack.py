@@ -59,6 +59,7 @@ DEFAULT_TARGET_PORT: Final[int] = 8765
 DEFAULT_OBSERVER_PORT: Final[int] = 8766
 DEFAULT_OPERATOR_PORT: Final[int] = 8767
 DEFAULT_STARTUP_TIMEOUT_S: Final[float] = 300.0
+DEFAULT_TARGET_TIMEOUT_S: Final[float] = 600.0
 _MANAGED_CONFIG_MARKER: Final[str] = (
     "# Managed by lab.operator_stack. Manual edits will be replaced."
 )
@@ -178,6 +179,7 @@ class StackConfig:
     startup_timeout_s: float
     open_browser: bool
     python_executable: str = sys.executable
+    target_timeout_s: float = DEFAULT_TARGET_TIMEOUT_S
 
     @property
     def target_url(self) -> str:
@@ -353,6 +355,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="per-stage readiness timeout in seconds (default: 300)",
     )
     parser.add_argument(
+        "--target-timeout-s",
+        type=_positive_timeout_argument,
+        default=DEFAULT_TARGET_TIMEOUT_S,
+        help="per-interaction target timeout in seconds (default: 600)",
+    )
+    parser.add_argument(
         "--open-browser",
         action="store_true",
         help="open the Operator URL after all three services are ready",
@@ -410,6 +418,7 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
         operator_port=args.operator_port,
         startup_timeout_s=float(args.startup_timeout_s),
         open_browser=args.open_browser,
+        target_timeout_s=float(args.target_timeout_s),
     )
 
 
@@ -759,6 +768,8 @@ def _build_child_specs(config: StackConfig, paths: StackPaths) -> tuple[ChildSpe
             str(paths.observer_reader_token),
             "--operator-token-file",
             str(paths.operator_token),
+            "--target-timeout-s",
+            str(config.target_timeout_s),
         ),
     )
     return observer, target, operator
@@ -1485,6 +1496,7 @@ __all__ = [
     "DEFAULT_OPERATOR_PORT",
     "DEFAULT_STACK_STATE_DIR",
     "DEFAULT_STARTUP_TIMEOUT_S",
+    "DEFAULT_TARGET_TIMEOUT_S",
     "DEFAULT_TARGET_PORT",
     "ChildSpec",
     "PreparedStack",
