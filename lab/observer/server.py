@@ -13,6 +13,7 @@ from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
 from lab.shared.http import (
+    DEFAULT_CLIENT_IO_TIMEOUT_S,
     MethodNotAllowed,
     TtlSessionStore,
     allow_header,
@@ -20,9 +21,12 @@ from lab.shared.http import (
     classify_error,
     presented_cookie,
     read_json_body,
+    require_no_body,
     security_headers,
     session_cookie,
     unhandled_status_error,
+    validate_client_io_timeout,
+    validate_request_headers,
 )
 from lab.shared.protocol import (
     MAX_INGEST_BYTES,
@@ -83,6 +87,7 @@ class ObserverHTTPServer(ThreadingHTTPServer):
         console_token: str,
         reader_token: str,
         clock: Callable[[], float] = time.monotonic,
+        client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
     ) -> None:
         host, port = server_address
         require_loopback_host(host)
@@ -90,6 +95,7 @@ class ObserverHTTPServer(ThreadingHTTPServer):
             raise ValueError("port must be an integer from 0 through 65535")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        self.client_io_timeout_s = validate_client_io_timeout(client_io_timeout_s)
         self.store = store
         self.ingest_token = validate_token(ingest_token)
         self.console_token = validate_token(console_token)
@@ -133,6 +139,7 @@ def build_observer_server(
     console_token: str,
     reader_token: str,
     clock: Callable[[], float] = time.monotonic,
+    client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
 ) -> ObserverHTTPServer:
     """Build the loopback-only observer service without starting it."""
 
@@ -146,6 +153,7 @@ def build_observer_server(
         console_token=console_token,
         reader_token=reader_token,
         clock=clock,
+        client_io_timeout_s=client_io_timeout_s,
     )
 
 
@@ -180,6 +188,10 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             raise RuntimeError("unexpected observer server")
         return self.server
 
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self.observer.client_io_timeout_s)
+
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
 
@@ -190,9 +202,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def do_HEAD(self) -> None:  # noqa: N802
-        # HEAD must route exactly as GET and answer with the same status and
-        # headers; only the body is withheld, which _json and _static do.
-        self._dispatch("GET")
+        self._dispatch("HEAD")
 
     def log_message(self, format: str, *args: Any) -> None:
         del format, args
@@ -212,6 +222,12 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
 
         del message, explain
         error = unhandled_status_error(code)
+        headers = getattr(self, "headers", None)
+        if headers is not None:
+            try:
+                validate_request_headers(headers)
+            except LabError as header_error:
+                error = header_error
         try:
             self._error(error.status, error.code, error.message)
         except OSError:
@@ -219,6 +235,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         try:
+            validate_request_headers(self.headers)
+            if method in {"GET", "HEAD", "DELETE"}:
+                require_no_body(self.headers)
             self._route(method)
         except Exception as exc:
             envelope = classify_error(
@@ -233,49 +252,79 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         parsed = urlsplit(self.path)
-        if method == "GET" and parsed.path in _STATIC_FILES:
+        if parsed.path in _STATIC_FILES:
+            self._require_method(method, {"GET", "HEAD"})
             self._static(parsed.path)
             return
-        if parsed.path == "/v1/ingest/health" and method == "GET":
+        if parsed.path == "/v1/ingest/health":
+            self._require_method(method, {"GET", "HEAD"})
             if not self._ingest_authenticated():
                 self._error(401, "ingest_unauthorized", "ingest authentication is required")
                 return
             self._json(200, {"status": "ok"})
             return
-        if parsed.path == "/v1/ingest/events" and method == "POST":
+        if parsed.path == "/v1/ingest/events":
+            self._require_method(method, {"POST"})
             self._ingest_events()
             return
         if parsed.path.startswith("/v1/read/"):
             self._reader_route(method, parsed)
             return
-        if parsed.path == "/v1/auth/session" and method == "POST":
-            self._login()
+        if parsed.path == "/v1/auth/session":
+            self._require_method(method, {"POST", "DELETE"})
+            if method == "POST":
+                self._login()
+            else:
+                self._logout()
             return
-        if parsed.path == "/v1/auth/session" and method == "DELETE":
-            self._logout()
-            return
-        if parsed.path == "/v1/stream" and method == "GET":
+        if parsed.path == "/v1/stream":
+            self._require_method(method, {"GET", "HEAD"})
             self._stream(parsed)
             return
-        if parsed.path == "/v1/runs" and method == "GET":
+        if parsed.path == "/v1/runs":
+            self._require_method(method, {"GET", "HEAD"})
             if not self._console_authenticated():
                 self._error(401, "console_unauthorized", "console authentication is required")
                 return
             self._json(200, {"runs": self.observer.store.list_runs()})
             return
         if parsed.path.startswith("/v1/runs/"):
+            parts = parsed.path.split("/")
+            if len(parts) == 4 and parts[:3] == ["", "v1", "runs"] and parts[3]:
+                self._require_method(method, {"DELETE"})
+            elif (
+                len(parts) == 5
+                and parts[:3] == ["", "v1", "runs"]
+                and parts[3]
+                and parts[4] == "events"
+            ):
+                self._require_method(method, {"GET", "HEAD"})
+            else:
+                self._error(404, "endpoint_not_found", "endpoint was not found")
+                return
             self._run_route(method, parsed)
             return
         self._error(404, "endpoint_not_found", "endpoint was not found")
 
+    def _require_method(self, method: str, allowed: set[str]) -> None:
+        if method not in allowed:
+            raise MethodNotAllowed(allowed)
+
     def _reader_route(self, method: str, parsed: Any) -> None:
         """Serve the bearer-only, session-scoped Observer reader surface."""
 
+        known = {
+            "/v1/read/health",
+            "/v1/read/events",
+            "/v1/read/stream",
+        }
+        if parsed.path not in known:
+            self._error(404, "endpoint_not_found", "endpoint was not found")
+            return
+        self._require_method(method, {"GET", "HEAD"})
         if not self._reader_authenticated():
             self._error(401, "reader_unauthorized", "reader authentication is required")
             return
-        if method != "GET":
-            raise MethodNotAllowed(["GET"])
         if parsed.path == "/v1/read/health":
             if parsed.query:
                 self._error(400, "invalid_reader_query", "reader query is invalid")
@@ -288,15 +337,15 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     parsed,
                     include_limit=True,
                 )
-                events = self.observer.store.events_for_session(
-                    run_id,
-                    session_id,
-                    after=after,
-                    limit=limit,
-                )
             except (TypeError, ValueError):
                 self._error(400, "invalid_reader_query", "reader query is invalid")
                 return
+            events = self.observer.store.events_for_session(
+                run_id,
+                session_id,
+                after=after,
+                limit=limit,
+            )
             self._json(
                 200,
                 {
@@ -308,7 +357,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/read/stream":
             self._reader_stream(parsed)
             return
-        self._error(404, "endpoint_not_found", "endpoint was not found")
+        raise RuntimeError("unreachable reader route")
 
     def _reader_query(
         self,
@@ -377,13 +426,14 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._read_json(max_bytes=MAX_INGEST_BYTES)
-            accepted = self.observer.store.append(_ingest_batch(body))
+            batch = _ingest_batch(body)
         except LabError as exc:
             self._error(exc.status, exc.code, exc.message)
             return
         except (TypeError, ValueError):
             self._error(400, "invalid_ingest_payload", "ingest payload is invalid")
             return
+        accepted = self.observer.store.append(batch)
         self._json(200, {"accepted": accepted})
 
     def _login(self) -> None:
@@ -426,20 +476,23 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             if not run_id:
                 self._error(404, "endpoint_not_found", "endpoint was not found")
                 return
+            self._require_method(method, {"DELETE"})
             if method == "DELETE":
                 self._json(200, {"deleted": self.observer.store.delete_run(run_id)})
                 return
         if len(parts) == 5 and parts[:3] == ["", "v1", "runs"] and parts[4] == "events":
-            if method != "GET" or not parts[3]:
-                raise MethodNotAllowed(["GET"])
+            if not parts[3]:
+                self._error(404, "endpoint_not_found", "endpoint was not found")
+                return
+            self._require_method(method, {"GET", "HEAD"})
             query = parse_qs(parsed.query, strict_parsing=False)
             try:
                 limit = int(query.get("limit", ["1000"])[0])
                 after = int(query.get("after", ["0"])[0])
-                events = self.observer.store.events_for_run(parts[3], after=after, limit=limit)
             except (TypeError, ValueError):
                 self._error(400, "invalid_events_query", "events query is invalid")
                 return
+            events = self.observer.store.events_for_run(parts[3], after=after, limit=limit)
             self._json(
                 200,
                 {
@@ -469,21 +522,21 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._error(400, "invalid_stream_cursor", "stream cursor is invalid")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "keep-alive")
-        self._security_headers()
-        self.end_headers()
+        if self.command == "HEAD":
+            self._start_sse(keep_alive=False)
+            self.close_connection = True
+            return
+        self._start_sse()
         last_write = time.monotonic()
+        revision = self.observer.store.revision()
+        should_query = True
         try:
             while True:
                 if not self.observer.valid_console_session(session):
                     # An expired or revoked console session must not keep an
                     # already open stream alive.
                     break
-                revision = self.observer.store.revision()
-                events = self.observer.store.events_after(cursor)
+                events = self.observer.store.events_after(cursor) if should_query else []
                 for item in events:
                     cursor = item["id"]
                     encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
@@ -493,15 +546,19 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 if events:
                     self.wfile.flush()
                     last_write = time.monotonic()
-                    continue
+                    if len(events) == 200:
+                        should_query = True
+                        continue
                 if time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                self.observer.store.wait_for_change(
+                changed_revision = self.observer.store.wait_for_change(
                     timeout_s=_STREAM_IDLE_WAIT_S,
                     revision=revision,
                 )
+                should_query = changed_revision != revision
+                revision = changed_revision
         except Exception:
             # The 200 and its headers are already on the wire, so there is no
             # status left to send: letting this reach the request boundary
@@ -530,21 +587,25 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._error(400, "invalid_stream_cursor", "stream cursor is invalid")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "keep-alive")
-        self._security_headers()
-        self.end_headers()
+        if self.command == "HEAD":
+            self._start_sse(keep_alive=False)
+            self.close_connection = True
+            return
+        self._start_sse()
         last_write = time.monotonic()
+        revision = self.observer.store.revision()
+        should_query = True
         try:
             while True:
-                revision = self.observer.store.revision()
-                events = self.observer.store.events_for_session(
-                    run_id,
-                    session_id,
-                    after=cursor,
-                    limit=200,
+                events = (
+                    self.observer.store.events_for_session(
+                        run_id,
+                        session_id,
+                        after=cursor,
+                        limit=200,
+                    )
+                    if should_query
+                    else []
                 )
                 for item in events:
                     cursor = item["id"]
@@ -555,15 +616,19 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 if events:
                     self.wfile.flush()
                     last_write = time.monotonic()
-                    continue
+                    if len(events) == 200:
+                        should_query = True
+                        continue
                 if time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
-                self.observer.store.wait_for_change(
+                changed_revision = self.observer.store.wait_for_change(
                     timeout_s=_STREAM_IDLE_WAIT_S,
                     revision=revision,
                 )
+                should_query = changed_revision != revision
+                revision = changed_revision
         except Exception:
             # The 200 and its headers are already on the wire, so there is no
             # status left to send: letting this reach the request boundary
@@ -594,6 +659,14 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
     def _security_headers(self) -> None:
         for name, value in security_headers():
             self.send_header(name, value)
+
+    def _start_sse(self, *, keep_alive: bool = True) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "keep-alive" if keep_alive else "close")
+        self._security_headers()
+        self.end_headers()
 
     def _read_json(self, *, max_bytes: int) -> dict[str, Any]:
         """Read one request body through the shared strict JSON boundary."""

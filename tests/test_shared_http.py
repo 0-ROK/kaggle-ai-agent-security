@@ -6,7 +6,7 @@ import io
 import json
 import threading
 from email.message import Message
-from http import HTTPStatus
+from http import HTTPStatus, client
 from typing import Any
 
 import pytest
@@ -24,6 +24,8 @@ from lab.shared.http import (
     security_headers,
     session_cookie,
     unhandled_status_error,
+    validate_client_io_timeout,
+    validate_request_headers,
 )
 from lab.shared.protocol import LabError
 
@@ -66,6 +68,15 @@ def test_security_headers_close_the_console_to_framing_and_off_origin_code() -> 
     assert isinstance(security_headers(), tuple)
 
 
+def test_client_io_timeout_must_be_a_finite_positive_number() -> None:
+    assert validate_client_io_timeout(30) == 30.0
+    assert validate_client_io_timeout(0.25) == 0.25
+
+    for value in (True, 0, -1, float("inf"), float("nan"), "30"):
+        with pytest.raises((TypeError, ValueError)):
+            validate_client_io_timeout(value)
+
+
 def test_session_cookie_is_http_only_and_same_site_strict() -> None:
     rendered = session_cookie("aicomp_console", "value-1", 3600)
 
@@ -95,6 +106,28 @@ def test_bearer_matches_requires_exactly_one_well_formed_header() -> None:
         _headers(("Authorization", f"Bearer {TOKEN}"), ("Authorization", f"Bearer {TOKEN}")),
         TOKEN,
     )
+
+
+def test_request_headers_require_rfc_tokens_and_unfolded_raw_values() -> None:
+    accepted = client.parse_headers(
+        io.BytesIO(b"X!#$%&'*+-.^_`|~: value\r\nContent-Length: 0\r\n\r\n")
+    )
+    validate_request_headers(accepted)
+
+    malformed_blocks = (
+        b"Content-Length : 10\r\n\r\n",
+        b"Transfer-Encoding : chunked\r\n\r\n",
+        b"Content-Length@: 10\r\n\r\n",
+        b"Bad{Name}: value\r\n\r\n",
+        b"Content-Length:\r\n 10\r\n\r\n",
+        b"Transfer-Encoding:\r\n chunked\r\n\r\n",
+    )
+    for block in malformed_blocks:
+        headers = client.parse_headers(io.BytesIO(block))
+        with pytest.raises(LabError) as exc_info:
+            validate_request_headers(headers)
+        assert exc_info.value.status == 400
+        assert exc_info.value.code == "invalid_request_headers"
 
 
 def test_require_no_body_rejects_any_declared_payload() -> None:
@@ -149,19 +182,20 @@ def test_classify_error_answers_everything_except_a_broken_connection() -> None:
         "not found",
     )
     assert classify_error(ValueError("bad"), **kwargs) == (
-        400,
-        "invalid_request",
-        "request is invalid",
+        500,
+        "console_internal_error",
+        "request failed",
     )
     assert classify_error(TypeError("bad"), **kwargs) == (
-        400,
-        "invalid_request",
-        "request is invalid",
+        500,
+        "console_internal_error",
+        "request failed",
     )
 
-    # A dropped socket is the only case with nobody left to answer.
+    # A dropped socket or an incomplete timed-out request has nobody to answer.
     assert classify_error(BrokenPipeError(), **kwargs) is None
     assert classify_error(ConnectionResetError(), **kwargs) is None
+    assert classify_error(TimeoutError(), **kwargs) is None
 
     # Server-side I/O failures must not be mistaken for a dropped socket: a
     # silently closed connection is indistinguishable from a crash.

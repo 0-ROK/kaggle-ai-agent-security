@@ -13,6 +13,7 @@ behaviour, and each rule can be tested without constructing a handler.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -23,6 +24,10 @@ from typing import Any, BinaryIO, Final, Generic, TypeVar
 from .protocol import LabError, decode_json_object, token_matches
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
+DEFAULT_CLIENT_IO_TIMEOUT_S: Final[float] = 30.0
+_HTTP_FIELD_NAME_CHARS: Final[frozenset[str]] = frozenset(
+    "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 # Neither console loads an off-origin script, style, font, or image, so the
 # policy can stay closed.  ``data:`` images cover the inline blank favicon.
@@ -50,6 +55,17 @@ _SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 Payload = TypeVar("Payload")
+
+
+def validate_client_io_timeout(value: int | float) -> float:
+    """Return a finite positive accepted-socket inactivity timeout."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("client_io_timeout_s must be a number")
+    resolved = float(value)
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise ValueError("client_io_timeout_s must be finite and positive")
+    return resolved
 
 
 def security_headers() -> tuple[tuple[str, str], ...]:
@@ -86,6 +102,25 @@ def bearer_matches(headers: Message, expected: str) -> bool:
         return False
     scheme, separator, presented = values[0].partition(" ")
     return separator == " " and scheme == "Bearer" and token_matches(expected, presented)
+
+
+def validate_request_headers(headers: Message) -> None:
+    """Reject malformed parsed headers before routing or body framing.
+
+    ``BaseHTTPRequestHandler`` delegates to the permissive email parser.  That
+    parser can discard a line such as ``Content-Length : 10`` and continue as
+    though no body were declared, or preserve obsolete line folding inside a
+    raw value.  Either result is unsafe on a persistent connection because the
+    unread bytes can become a second request.
+    """
+
+    if headers.defects:
+        raise LabError(400, "invalid_request_headers", "request headers are malformed")
+    for name, raw_value in headers.raw_items():
+        if not name or any(character not in _HTTP_FIELD_NAME_CHARS for character in name):
+            raise LabError(400, "invalid_request_headers", "request headers are malformed")
+        if "\r" in raw_value or "\n" in raw_value:
+            raise LabError(400, "invalid_request_headers", "request headers are malformed")
 
 
 def require_no_body(headers: Message) -> None:
@@ -143,18 +178,16 @@ def classify_error(
 ) -> tuple[int, str, str] | None:
     """Map one request failure to an envelope, or ``None`` to close quietly.
 
-    Only a genuinely broken connection closes without a response.  Everything
-    else -- including an :class:`OSError` raised by server-side I/O -- becomes
-    a status the caller can act on, because a silently dropped socket is
-    indistinguishable from a crash.
+    A broken connection or an accepted-socket inactivity timeout closes
+    without a response.  Everything else -- including an :class:`OSError`
+    raised by server-side I/O -- becomes a status the caller can act on,
+    because a silently dropped socket is indistinguishable from a crash.
     """
 
     if isinstance(exc, LabError):
         return exc.status, exc.code, exc.message
-    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
         return None
-    if isinstance(exc, (TypeError, ValueError)):
-        return 400, "invalid_request", "request is invalid"
     return 500, internal_code, internal_message
 
 
@@ -314,6 +347,7 @@ class TtlSessionStore(Generic[Payload]):
 
 __all__ = [
     "CONTENT_SECURITY_POLICY",
+    "DEFAULT_CLIENT_IO_TIMEOUT_S",
     "MethodNotAllowed",
     "TtlSessionStore",
     "allow_header",
@@ -325,4 +359,6 @@ __all__ = [
     "security_headers",
     "session_cookie",
     "unhandled_status_error",
+    "validate_client_io_timeout",
+    "validate_request_headers",
 ]

@@ -10,7 +10,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from lab.shared.http import MethodNotAllowed, allow_header, unhandled_status_error
+from lab.shared.http import (
+    DEFAULT_CLIENT_IO_TIMEOUT_S,
+    MethodNotAllowed,
+    allow_header,
+    unhandled_status_error,
+    validate_client_io_timeout,
+    validate_request_headers,
+)
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
@@ -42,7 +49,6 @@ from .runtime import TargetRuntime
 from .telemetry import TargetTelemetryError, build_telemetry_emitter
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
-_CLIENT_IO_TIMEOUT_S: Final[float] = 30.0
 _SESSION_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 )
@@ -110,6 +116,7 @@ class TargetHTTPServer(HTTPServer):
         *,
         bearer_token: str | None,
         insecure_loopback: bool = False,
+        client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
     ) -> None:
         host, port = server_address
         require_loopback_host(host)
@@ -117,6 +124,7 @@ class TargetHTTPServer(HTTPServer):
             raise ValueError("port must be an integer from 0 through 65535")
         if type(insecure_loopback) is not bool:
             raise TypeError("insecure_loopback must be a boolean")
+        self.client_io_timeout_s = validate_client_io_timeout(client_io_timeout_s)
         if not insecure_loopback:
             if bearer_token is None:
                 raise LabError(500, "token_missing", "authenticated mode requires a bearer token")
@@ -138,6 +146,7 @@ def build_server(
     port: int = 8765,
     bearer_token: str | None = None,
     insecure_loopback: bool = False,
+    client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
 ) -> TargetHTTPServer:
     """Build, but do not start, a loopback target server."""
 
@@ -153,6 +162,7 @@ def build_server(
         runtime,
         bearer_token=bearer_token,
         insecure_loopback=insecure_loopback,
+        client_io_timeout_s=client_io_timeout_s,
     )
 
 
@@ -172,7 +182,7 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        self.connection.settimeout(_CLIENT_IO_TIMEOUT_S)
+        self.connection.settimeout(self.target_server.client_io_timeout_s)
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -211,6 +221,12 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
 
         del message, explain
         error = unhandled_status_error(code)
+        headers = getattr(self, "headers", None)
+        if headers is not None:
+            try:
+                validate_request_headers(headers)
+            except LabError as header_error:
+                error = header_error
         try:
             self._send_json(error.status, error.to_dict())
         except OSError:
@@ -224,6 +240,7 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         self.close_connection = True
         try:
+            validate_request_headers(self.headers)
             if not self._authenticated():
                 raise LabError(401, "unauthorized", "valid bearer authentication is required")
             path = self._request_path()
@@ -246,6 +263,8 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(exc.status, exc.to_dict(), extra_headers=extra_headers)
             except OSError:
                 self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
         except Exception:
             try:
                 error = LabError(500, "server_error", "server error")

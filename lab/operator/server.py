@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from lab.client.observer import ObserverReaderClient
 from lab.client.target import RemoteTargetClient
 from lab.shared.http import (
+    DEFAULT_CLIENT_IO_TIMEOUT_S,
     MethodNotAllowed,
     TtlSessionStore,
     allow_header,
@@ -29,6 +30,8 @@ from lab.shared.http import (
     security_headers,
     session_cookie,
     unhandled_status_error,
+    validate_client_io_timeout,
+    validate_request_headers,
 )
 from lab.shared.protocol import (
     MAX_REQUEST_BYTES,
@@ -99,6 +102,7 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         reader_client: ObserverReaderClient | None = None,
         clock: Callable[[], float] = time.monotonic,
         owner_id_factory: Callable[[], str] | None = None,
+        client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
     ) -> None:
         host, port = server_address
         if host != "localhost":
@@ -113,6 +117,7 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             raise TypeError("clock must be callable")
         if owner_id_factory is not None and not callable(owner_id_factory):
             raise TypeError("owner_id_factory must be callable")
+        self.client_io_timeout_s = validate_client_io_timeout(client_io_timeout_s)
 
         self.service = service
         self.operator_token = validate_token(operator_token)
@@ -226,6 +231,7 @@ def build_operator_server(
     port: int = 8767,
     clock: Callable[[], float] = time.monotonic,
     owner_id_factory: Callable[[], str] | None = None,
+    client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
 ) -> OperatorHTTPServer:
     """Build the loopback Operator service without starting its request loop."""
 
@@ -239,6 +245,7 @@ def build_operator_server(
         reader_client=reader_client,
         clock=clock,
         owner_id_factory=owner_id_factory,
+        client_io_timeout_s=client_io_timeout_s,
     )
 
 
@@ -253,6 +260,10 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             raise RuntimeError("unexpected Operator server")
         return self.server
 
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self.operator.client_io_timeout_s)
+
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
 
@@ -263,9 +274,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def do_HEAD(self) -> None:  # noqa: N802
-        # HEAD must route exactly as GET and answer with the same status and
-        # headers; only the body is withheld, which _json and _static do.
-        self._dispatch("GET")
+        self._dispatch("HEAD")
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._dispatch("OPTIONS")
@@ -305,6 +314,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 self._require_host()
             except LabError as host_error:
                 error = host_error
+            else:
+                try:
+                    validate_request_headers(self.headers)
+                except LabError as header_error:
+                    error = header_error
         try:
             self._error(error.status, error.code, error.message)
         except OSError:
@@ -328,6 +342,9 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._require_host()
         if method in {"POST", "DELETE"}:
             self._require_origin()
+        validate_request_headers(self.headers)
+        if method in {"GET", "HEAD", "DELETE"}:
+            self._require_no_body()
         parsed = urlsplit(self.path)
 
         if parsed.path in _STATIC_FILES:
@@ -455,9 +472,8 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self._send_message(presented_session, owner_id, conversation_id, parsed)
             return
         if action == "stream":
-            if method != "GET":
-                raise MethodNotAllowed(["GET"])
-            self._require_no_body()
+            if method not in {"GET", "HEAD"}:
+                raise MethodNotAllowed(["GET", "HEAD"])
             self._stream(owner_id, conversation_id, parsed)
             return
         raise OperatorError(404, "endpoint_not_found", "endpoint was not found")
@@ -521,9 +537,13 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             if not value.isascii() or not value.isdecimal():
                 raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
             last_event_id = int(value)
+        observation = self.operator.service.observation(owner_id, conversation_id)
+        if self.command == "HEAD":
+            self._start_sse(keep_alive=False)
+            self.close_connection = True
+            return
 
         session = self._presented_session()
-        observation = self.operator.service.observation(owner_id, conversation_id)
         if self.operator.reader_client is None or observation is None:
             self._start_sse(keep_alive=False)
             self._sse(
@@ -599,9 +619,8 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             raise OperatorError(403, "invalid_origin", "request Origin is invalid")
 
     def _require_get(self, method: str, parsed: Any) -> None:
-        if method != "GET":
-            raise MethodNotAllowed(["GET"])
-        self._require_no_body()
+        if method not in {"GET", "HEAD"}:
+            raise MethodNotAllowed(["GET", "HEAD"])
         if parsed.query:
             raise OperatorError(400, "invalid_query", "query is invalid")
 

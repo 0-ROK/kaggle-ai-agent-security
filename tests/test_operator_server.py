@@ -165,6 +165,7 @@ def running_operator(
     reader: FakeReader | None = None,
     observed: bool = True,
     clock: ManualClock | None = None,
+    client_io_timeout_s: float = 30.0,
 ) -> Iterator[tuple[str, object, FakeTargetClient]]:
     target = FakeTargetClient(observed=observed)
     conversation_ids = iter(("conversation-one", "conversation-two", "conversation-three"))
@@ -190,6 +191,7 @@ def running_operator(
         reader_client=reader,
         clock=ManualClock() if clock is None else clock,
         owner_id_factory=lambda: next(owner_ids),
+        client_io_timeout_s=client_io_timeout_s,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -803,6 +805,29 @@ def _raw_request(url: str, server, method: str, path: str = "/v1/capabilities"):
         connection.close()
 
 
+def _raw_exchange_until_close(url: str, payload: bytes) -> bytes:
+    """Return a raw response only after the Operator retires the connection."""
+
+    origin = urllib.parse.urlsplit(url)
+    connection = socket.create_connection((origin.hostname, origin.port), timeout=2)
+    try:
+        connection.sendall(payload)
+        received = b""
+        while True:
+            try:
+                chunk = connection.recv(4096)
+            except TimeoutError:
+                pytest.fail("Operator did not close the rejected request connection")
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            received += chunk
+        return received
+    finally:
+        connection.close()
+
+
 @pytest.mark.parametrize("method", ["TRACE", "CONNECT", "WHATEVER"])
 def test_unimplemented_methods_stay_inside_the_console_error_boundary(method: str) -> None:
     """A method with no do_<METHOD> is answered before _dispatch ever runs.
@@ -868,3 +893,253 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
 
     assert received.startswith(b"HTTP/1.1 414 "), received[:80]
     assert b"application/json" in received
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "allow"),
+    [
+        ("/", "POST", "GET, HEAD"),
+        ("/app.css", "POST", "GET, HEAD"),
+        ("/app.js", "POST", "GET, HEAD"),
+        ("/auth-probe.js", "POST", "GET, HEAD"),
+        ("/model.js", "POST", "GET, HEAD"),
+        ("/web/static/target-identity.js", "POST", "GET, HEAD"),
+        ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
+        ("/v1/auth/session", "GET", "DELETE, POST"),
+        ("/v1/capabilities", "POST", "GET, HEAD"),
+        ("/v1/conversation", "POST", "GET, HEAD"),
+        ("/v1/conversations", "GET", "POST"),
+        ("/v1/conversations/conversation-one", "GET", "DELETE"),
+        ("/v1/conversations/conversation-one/messages", "GET", "POST"),
+        ("/v1/conversations/conversation-one/stream", "POST", "GET, HEAD"),
+    ],
+)
+def test_every_known_operator_path_reports_its_exact_method_set(
+    path: str,
+    method: str,
+    allow: str,
+) -> None:
+    with running_operator() as (url, server, _target):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _request(opener, url, server, path, method=method)
+
+    assert caught.value.code == 405
+    assert caught.value.headers["Allow"] == allow
+    assert _error(caught.value)["code"] == "method_not_allowed"
+
+
+def test_head_live_stream_sends_headers_without_reader_or_stream_claim() -> None:
+    reader = FakeReader()
+    with running_operator(reader=reader) as (url, server, _target):
+        opener, session = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+        claims = 0
+
+        def forbidden_claim(owner_id):
+            nonlocal claims
+            del owner_id
+            claims += 1
+            raise AssertionError("HEAD must not acquire a stream")
+
+        server.acquire_stream = forbidden_claim
+        origin = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+        try:
+            connection.putrequest(
+                "HEAD",
+                f"/v1/conversations/{conversation_id}/stream?after=0",
+                skip_host=True,
+                skip_accept_encoding=True,
+            )
+            connection.putheader("Host", server.expected_host)
+            connection.putheader("Cookie", f"{COOKIE_NAME}={session}")
+            connection.endheaders()
+            response = connection.getresponse()
+            assert response.status == 200
+            assert response.getheader("Content-Type").startswith("text/event-stream")
+            assert response.read() == b""
+        finally:
+            connection.close()
+
+    assert claims == 0
+    assert reader.calls == []
+
+
+def test_head_live_stream_still_validates_the_conversation_resource() -> None:
+    with running_operator(reader=FakeReader()) as (url, server, _target):
+        _opener, session = _login(url, server)
+        origin = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+        try:
+            connection.putrequest(
+                "HEAD",
+                "/v1/conversations/missing-conversation/stream",
+                skip_host=True,
+                skip_accept_encoding=True,
+            )
+            connection.putheader("Host", server.expected_host)
+            connection.putheader("Cookie", f"{COOKIE_NAME}={session}")
+            connection.endheaders()
+            response = connection.getresponse()
+            assert response.status == 404
+            assert response.getheader("Content-Type") == "application/json; charset=utf-8"
+            assert response.read() == b""
+        finally:
+            connection.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/v1/capabilities"),
+        ("HEAD", "/v1/capabilities"),
+        ("DELETE", "/v1/auth/session"),
+    ],
+)
+def test_operator_bodyless_methods_reject_smuggling_and_close(
+    method: str,
+    path: str,
+) -> None:
+    with running_operator() as (url, server, _target):
+        _opener, session = _login(url, server)
+        smuggled = (
+            b"GET /app.css HTTP/1.1\r\nHost: " + server.expected_host.encode("ascii") + b"\r\n\r\n"
+        )
+        headers = [
+            b"Host: " + server.expected_host.encode("ascii"),
+            b"Cookie: " + COOKIE_NAME.encode("ascii") + b"=" + session.encode("ascii"),
+        ]
+        if method == "DELETE":
+            headers.append(b"Origin: " + server.expected_origin.encode("ascii"))
+        headers.append(b"Content-Length: " + str(len(smuggled)).encode("ascii"))
+        received = _raw_exchange_until_close(
+            url,
+            method.encode("ascii")
+            + b" "
+            + path.encode("ascii")
+            + b" HTTP/1.1\r\n"
+            + b"\r\n".join(headers)
+            + b"\r\n\r\n"
+            + smuggled,
+        )
+
+    assert received.count(b"HTTP/1.1") == 1
+    assert received.startswith(b"HTTP/1.1 400 ")
+    assert b"Connection: close" in received
+
+
+@pytest.mark.parametrize(
+    "malformed_header",
+    [
+        b"Content-Length : 40\r\n",
+        b"Transfer-Encoding : chunked\r\n",
+        b"Content-Length@: 40\r\n",
+        b"Bad{Name}: value\r\n",
+        b"Content-Length:\r\n 40\r\n",
+        b"Transfer-Encoding:\r\n chunked\r\n",
+    ],
+)
+def test_malformed_parsed_headers_cannot_smuggle_a_second_operator_request(
+    malformed_header: bytes,
+) -> None:
+    with running_operator() as (url, server, _target):
+        expected_host = server.expected_host.encode("ascii")
+        smuggled = (
+            b"GET /app.css HTTP/1.1\r\nHost: " + expected_host + b"\r\nConnection: close\r\n\r\n"
+        )
+        received = _raw_exchange_until_close(
+            url,
+            b"GET /app.css HTTP/1.1\r\nHost: "
+            + expected_host
+            + b"\r\n"
+            + malformed_header
+            + b"\r\n"
+            + smuggled,
+        )
+
+    assert received.count(b"HTTP/1.1") == 1
+    assert received.startswith(b"HTTP/1.1 400 ")
+    assert b'"code":"invalid_request_headers"' in received
+    assert b"Connection: close" in received
+
+
+@pytest.mark.parametrize(
+    ("method", "boundary_headers", "expected_status", "expected_code"),
+    [
+        ("GET", [b"Host: evil.example"], 421, b"invalid_host"),
+        (
+            "POST",
+            [b"Host: {host}", b"Origin: http://evil.example"],
+            403,
+            b"invalid_origin",
+        ),
+    ],
+)
+def test_host_and_origin_errors_precede_strict_header_errors(
+    method: str,
+    boundary_headers: list[bytes],
+    expected_status: int,
+    expected_code: bytes,
+) -> None:
+    with running_operator() as (url, server, _target):
+        resolved_headers = [
+            header.replace(b"{host}", server.expected_host.encode("ascii"))
+            for header in boundary_headers
+        ]
+        received = _raw_exchange_until_close(
+            url,
+            method.encode("ascii")
+            + b" /v1/auth/session HTTP/1.1\r\n"
+            + b"\r\n".join(resolved_headers)
+            + b"\r\nContent-Length : 40\r\n\r\n"
+            + b"GET /app.css HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        )
+
+    assert received.count(b"HTTP/1.1") == 1
+    assert received.startswith(f"HTTP/1.1 {expected_status} ".encode())
+    assert b'"code":"' + expected_code + b'"' in received
+    assert b"Connection: close" in received
+
+
+def test_operator_exposes_a_validated_client_io_timeout() -> None:
+    with running_operator(client_io_timeout_s=0.25) as (_url, server, _target):
+        assert server.client_io_timeout_s == 0.25
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        with running_operator(client_io_timeout_s=0):
+            pass
+
+
+def test_operator_closes_an_incomplete_request_after_the_io_timeout() -> None:
+    with running_operator(client_io_timeout_s=0.05) as (url, server, _target):
+        origin = urllib.parse.urlsplit(url)
+        for payload in (
+            (
+                b"GET /app.css HTTP/1.1\r\nHost: "
+                + server.expected_host.encode("ascii")
+                + b"\r\nX-Partial:"
+            ),
+            (
+                b"POST /v1/auth/session HTTP/1.1\r\nHost: "
+                + server.expected_host.encode("ascii")
+                + b"\r\nOrigin: "
+                + server.expected_origin.encode("ascii")
+                + b"\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"
+            ),
+        ):
+            client = socket.create_connection((origin.hostname, origin.port), timeout=2)
+            try:
+                client.sendall(payload)
+                client.settimeout(1)
+                assert client.recv(4096) == b""
+            finally:
+                client.close()

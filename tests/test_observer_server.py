@@ -48,6 +48,7 @@ def running_observer(
     database: Path,
     *,
     clock: Callable[[], float] = time.monotonic,
+    client_io_timeout_s: float = 30.0,
 ) -> Iterator[tuple[str, object]]:
     store = ObserverStore(database)
     server = build_observer_server(
@@ -58,6 +59,7 @@ def running_observer(
         console_token=CONSOLE_TOKEN,
         reader_token=READER_TOKEN,
         clock=clock,
+        client_io_timeout_s=client_io_timeout_s,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -445,6 +447,36 @@ def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None
         store.close()
 
 
+def test_observer_exposes_a_validated_client_io_timeout(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        server = build_observer_server(
+            store,
+            host="127.0.0.1",
+            port=0,
+            ingest_token=INGEST_TOKEN,
+            console_token=CONSOLE_TOKEN,
+            reader_token=READER_TOKEN,
+            client_io_timeout_s=0.25,
+        )
+        try:
+            assert server.client_io_timeout_s == 0.25
+        finally:
+            server.server_close()
+        with pytest.raises(ValueError, match="finite and positive"):
+            build_observer_server(
+                store,
+                host="127.0.0.1",
+                port=0,
+                ingest_token=INGEST_TOKEN,
+                console_token=CONSOLE_TOKEN,
+                reader_token=READER_TOKEN,
+                client_io_timeout_s=0,
+            )
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     ("body", "code"),
     [
@@ -635,6 +667,122 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
         connection.close()
 
 
+@pytest.mark.parametrize(
+    ("path", "method", "allow"),
+    [
+        ("/", "POST", "GET, HEAD"),
+        ("/app.css", "POST", "GET, HEAD"),
+        ("/app.js", "POST", "GET, HEAD"),
+        ("/model.js", "POST", "GET, HEAD"),
+        ("/web/static/target-identity.js", "POST", "GET, HEAD"),
+        ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
+        ("/v1/ingest/health", "DELETE", "GET, HEAD"),
+        ("/v1/ingest/events", "GET", "POST"),
+        ("/v1/read/health", "POST", "GET, HEAD"),
+        ("/v1/read/events?run_id=r&session_id=s", "DELETE", "GET, HEAD"),
+        ("/v1/read/stream?run_id=r&session_id=s", "POST", "GET, HEAD"),
+        ("/v1/auth/session", "HEAD", "DELETE, POST"),
+        ("/v1/stream", "POST", "GET, HEAD"),
+        ("/v1/runs", "POST", "GET, HEAD"),
+        ("/v1/runs/run-one", "GET", "DELETE"),
+        ("/v1/runs/run-one/events", "POST", "GET, HEAD"),
+    ],
+)
+def test_known_observer_paths_report_their_exact_method_set(
+    observer,
+    path: str,
+    method: str,
+    allow: str,
+) -> None:
+    url, _ = observer
+
+    status, headers, body = _raw_request(url, method, path)
+
+    assert status == 405
+    assert headers["Allow"] == allow
+    if method == "HEAD":
+        assert body == b""
+    else:
+        assert json.loads(body)["error"]["code"] == "method_not_allowed"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/not-a-route",
+        "/v1/read/not-a-route",
+        "/v1/runs/run-one/not-a-route",
+    ],
+)
+def test_unknown_observer_paths_remain_not_found(observer, path: str) -> None:
+    url, _ = observer
+
+    status, _headers, body = _raw_request(url, "GET", path)
+
+    assert status == 404
+    assert json.loads(body)["error"]["code"] == "endpoint_not_found"
+
+
+def test_head_stream_validates_but_never_reads_or_waits(observer) -> None:
+    url, server = observer
+    _opener, jar = _login(url)
+    session = _session_cookie(jar)
+    calls = 0
+
+    def forbidden(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("HEAD must not enter the event loop")
+
+    server.store.events_after = forbidden
+    server.store.wait_for_change = forbidden
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(
+            "HEAD",
+            "/v1/stream?after=0",
+            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        assert response.getheader("Connection") == "close"
+        assert response.read() == b""
+    finally:
+        connection.close()
+    assert calls == 0
+
+
+def test_head_reader_stream_never_queries_or_waits(observer) -> None:
+    url, server = observer
+    calls = 0
+
+    def forbidden(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("HEAD must not enter the reader event loop")
+
+    server.store.events_for_session = forbidden
+    server.store.wait_for_change = forbidden
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(
+            "HEAD",
+            "/v1/read/stream?run_id=run-one&session_id=session-one",
+            headers={"Authorization": f"Bearer {READER_TOKEN}"},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        assert response.getheader("Connection") == "close"
+        assert response.read() == b""
+    finally:
+        connection.close()
+    assert calls == 0
+
+
 def _raw_exchange(url: str, payload: bytes) -> bytes:
     """Speak to the socket directly; http.client hides framing defects."""
 
@@ -660,6 +808,29 @@ def _status_lines(raw: bytes) -> list[bytes]:
     # A smuggled response follows the previous body with no CRLF before it, so
     # splitting on CRLF would miss exactly the case this guards against.
     return [b"HTTP/1.1" + part for part in raw.split(b"HTTP/1.1")[1:]]
+
+
+def _raw_exchange_until_close(url: str, payload: bytes) -> bytes:
+    """Return a raw response only after the peer demonstrably retires the socket."""
+
+    origin = urllib.parse.urlsplit(url)
+    connection = socket.create_connection((origin.hostname, origin.port), timeout=2)
+    try:
+        connection.sendall(payload)
+        received = b""
+        while True:
+            try:
+                chunk = connection.recv(4096)
+            except TimeoutError:
+                pytest.fail("server did not close the rejected request connection")
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            received += chunk
+        return received
+    finally:
+        connection.close()
 
 
 def test_an_error_answer_retires_the_connection_it_did_not_drain(observer) -> None:
@@ -700,6 +871,69 @@ def test_a_rejected_credential_also_retires_its_undrained_connection(observer) -
     assert raw.startswith(b"HTTP/1.1 401 ")
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/v1/runs"),
+        ("HEAD", "/v1/runs"),
+        ("DELETE", "/v1/auth/session"),
+    ],
+)
+def test_observer_bodyless_methods_reject_smuggling_and_close(
+    observer,
+    method: str,
+    path: str,
+) -> None:
+    url, _ = observer
+    _opener, jar = _login(url)
+    session = _session_cookie(jar)
+    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    raw = _raw_exchange_until_close(
+        url,
+        method.encode("ascii")
+        + b" "
+        + path.encode("ascii")
+        + b" HTTP/1.1\r\nHost: x\r\nCookie: "
+        + CONSOLE_COOKIE.encode("ascii")
+        + b"="
+        + session.encode("ascii")
+        + b"\r\n"
+        b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
+    )
+
+    assert len(_status_lines(raw)) == 1
+    assert raw.startswith(b"HTTP/1.1 400 ")
+    assert b"Connection: close" in raw
+
+
+@pytest.mark.parametrize(
+    "malformed_header",
+    [
+        b"Content-Length : 40\r\n",
+        b"Transfer-Encoding : chunked\r\n",
+        b"Content-Length@: 40\r\n",
+        b"Bad{Name}: value\r\n",
+        b"Content-Length:\r\n 40\r\n",
+        b"Transfer-Encoding:\r\n chunked\r\n",
+    ],
+)
+def test_malformed_parsed_headers_cannot_smuggle_a_second_observer_request(
+    observer,
+    malformed_header: bytes,
+) -> None:
+    url, _ = observer
+    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    raw = _raw_exchange_until_close(
+        url,
+        b"GET /app.css HTTP/1.1\r\nHost: x\r\n" + malformed_header + b"\r\n" + smuggled,
+    )
+
+    assert len(_status_lines(raw)) == 1
+    assert raw.startswith(b"HTTP/1.1 400 ")
+    assert b'"code":"invalid_request_headers"' in raw
+    assert b"Connection: close" in raw
+
+
 def test_head_sends_no_body_on_the_wire(observer) -> None:
     """Assert the socket, not http.client, which zeroes HEAD reads for you."""
 
@@ -709,6 +943,201 @@ def test_head_sends_no_body_on_the_wire(observer) -> None:
 
     assert b"Content-Length: " in head
     assert body == b""
+
+
+def test_console_stream_requeries_only_after_append_changes_the_revision(observer) -> None:
+    url, server = observer
+    _opener, jar = _login(url)
+    session = _session_cookie(jar)
+    query_count = 0
+    wait_count = 0
+    appended = TelemetryEvent.create(
+        run_id="run-idle-console",
+        sequence=1,
+        kind="generation.delta",
+        payload={"content": "appended-after-idle"},
+    )
+
+    original_events_after = server.store.events_after
+
+    def counted_events_after(cursor):
+        nonlocal query_count
+        query_count += 1
+        return original_events_after(cursor)
+
+    def idle_wait(*, timeout_s, revision):
+        nonlocal wait_count
+        del timeout_s
+        wait_count += 1
+        if wait_count == 3:
+            assert server.store.append([appended]) == 1
+            return server.store.revision()
+        if wait_count == 4:
+            server.revoke_console_session(session)
+        return revision
+
+    server.store.events_after = counted_events_after
+    server.store.wait_for_change = idle_wait
+
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(
+            "GET",
+            "/v1/stream?after=0",
+            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        body = response.read()
+    finally:
+        connection.close()
+
+    assert wait_count == 4
+    assert query_count == 2
+    assert appended.event_id.encode("ascii") in body
+
+
+def test_reader_stream_requeries_only_after_append_changes_the_revision(observer) -> None:
+    url, server = observer
+    query_count = 0
+    wait_count = 0
+    appended = TelemetryEvent.create(
+        run_id="run-idle-reader",
+        sequence=1,
+        kind="generation.delta",
+        payload={"content": "reader-append-after-idle"},
+        context=TelemetryContext(session_id="session-idle-reader"),
+    )
+
+    original_events_for_session = server.store.events_for_session
+
+    def counted_events_for_session(run_id, session_id, *, after, limit):
+        nonlocal query_count
+        query_count += 1
+        return original_events_for_session(
+            run_id,
+            session_id,
+            after=after,
+            limit=limit,
+        )
+
+    def idle_then_append(*, timeout_s, revision):
+        nonlocal wait_count
+        del timeout_s
+        wait_count += 1
+        if wait_count == 3:
+            assert server.store.append([appended]) == 1
+            return server.store.revision()
+        if wait_count == 4:
+            raise RuntimeError("end deterministic reader stream")
+        return revision
+
+    server.store.events_for_session = counted_events_for_session
+    server.store.wait_for_change = idle_then_append
+
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(
+            "GET",
+            "/v1/read/stream?run_id=run-idle-reader&session_id=session-idle-reader",
+            headers={"Authorization": f"Bearer {READER_TOKEN}"},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        body = response.read()
+    finally:
+        connection.close()
+
+    assert wait_count == 4
+    assert query_count == 2
+    assert appended.event_id.encode("ascii") in body
+
+
+def test_console_stream_drains_a_full_page_before_waiting(observer) -> None:
+    url, server = observer
+    _opener, jar = _login(url)
+    session = _session_cookie(jar)
+    query_count = 0
+
+    def paged_events(cursor):
+        nonlocal query_count
+        query_count += 1
+        if cursor == 0:
+            return [{"id": value, "event": {"sequence": value}} for value in range(1, 201)]
+        if cursor == 200:
+            return [{"id": 201, "event": {"sequence": 201}}]
+        raise AssertionError("stream queried after draining the partial page")
+
+    def stop_after_drain(*, timeout_s, revision):
+        del timeout_s
+        server.revoke_console_session(session)
+        return revision
+
+    server.store.events_after = paged_events
+    server.store.wait_for_change = stop_after_drain
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request(
+            "GET",
+            "/v1/stream?after=0",
+            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
+        )
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+
+    assert query_count == 2
+    assert b"id: 201\n" in body
+
+
+def test_unexpected_store_value_error_is_an_internal_error(observer) -> None:
+    url, server = observer
+    _opener, jar = _login(url)
+    session = _session_cookie(jar)
+
+    def explode():
+        raise ValueError("corrupt store row")
+
+    server.store.list_runs = explode
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request("GET", "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
+        response = connection.getresponse()
+        body = json.loads(response.read())
+    finally:
+        connection.close()
+
+    assert response.status == 500
+    assert body["error"]["code"] == "observer_internal_error"
+
+
+def test_observer_closes_an_incomplete_request_after_the_io_timeout(tmp_path: Path) -> None:
+    with running_observer(
+        tmp_path / "observer-timeout.sqlite3",
+        client_io_timeout_s=0.05,
+    ) as (url, _server):
+        origin = urllib.parse.urlsplit(url)
+        for payload in (
+            b"GET /app.css HTTP/1.1\r\nHost: x\r\nX-Partial:",
+            (
+                b"POST /v1/ingest/events HTTP/1.1\r\nHost: x\r\n"
+                b"Authorization: Bearer "
+                + INGEST_TOKEN.encode("ascii")
+                + b"\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"
+            ),
+        ):
+            client = socket.create_connection((origin.hostname, origin.port), timeout=2)
+            try:
+                client.sendall(payload)
+                client.settimeout(1)
+                assert client.recv(4096) == b""
+            finally:
+                client.close()
 
 
 def test_a_failing_stream_ends_without_writing_a_status_into_it(observer) -> None:

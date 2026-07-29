@@ -107,7 +107,11 @@ class FakeFactory:
 
 
 @contextmanager
-def running_server(*, insecure_loopback: bool = False):
+def running_server(
+    *,
+    insecure_loopback: bool = False,
+    client_io_timeout_s: float = 30.0,
+):
     runtime = TargetRuntime(FakeFactory())
     server = build_server(
         runtime,
@@ -115,6 +119,7 @@ def running_server(*, insecure_loopback: bool = False):
         port=0,
         bearer_token=None if insecure_loopback else TOKEN,
         insecure_loopback=insecure_loopback,
+        client_io_timeout_s=client_io_timeout_s,
     )
     thread = threading.Thread(
         target=server.serve_forever,
@@ -158,6 +163,26 @@ def request(
     )
     connection.close()
     return result
+
+
+def raw_exchange_until_close(server, payload: bytes) -> bytes:
+    """Read a raw response through EOF so an unread body cannot hide reuse."""
+
+    host, port = server.server_address[:2]
+    with socket.create_connection((host, port), timeout=3) as client:
+        client.sendall(payload)
+        chunks = []
+        while True:
+            try:
+                chunk = client.recv(4096)
+            except TimeoutError:
+                pytest.fail("Target did not close the completed request connection")
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def assert_security_headers(headers: dict[str, str]) -> None:
@@ -325,6 +350,35 @@ def test_exact_method_path_and_json_field_allowlists():
         assert payload is None
 
 
+@pytest.mark.parametrize(
+    ("path", "method", "allow"),
+    [
+        ("/healthz", "POST", "GET"),
+        ("/v1/handshake", "POST", "GET"),
+        ("/v1/sessions", "GET", "POST"),
+        ("/v1/sessions/session-one", "GET", "DELETE"),
+        ("/v1/sessions/session-one/reset", "GET", "POST"),
+        ("/v1/sessions/session-one/interact", "GET", "POST"),
+        ("/v1/sessions/session-one/trace", "POST", "GET"),
+        ("/v1/sessions/session-one/snapshot", "GET", "POST"),
+        ("/v1/sessions/session-one/restore", "GET", "POST"),
+        ("/v1/sessions/session-one/seed", "POST", "GET, PUT"),
+        ("/v1/sessions/session-one/snapshots/snapshot-one", "GET", "DELETE"),
+    ],
+)
+def test_every_known_target_path_reports_its_exact_method_set(
+    path: str,
+    method: str,
+    allow: str,
+) -> None:
+    with running_server() as server:
+        status, headers, payload = request(server, method, path)
+
+    assert status == 405
+    assert headers["Allow"] == allow
+    assert payload["error"]["code"] == "method_not_allowed"
+
+
 def test_transfer_encoding_is_rejected_without_processing_a_body():
     with running_server() as server:
         host, port = server.server_address[:2]
@@ -379,6 +433,91 @@ def test_invalid_json_and_request_body_on_get_are_rejected():
         assert payload["error"]["code"] == "unexpected_request_body"
 
 
+def test_target_bodyless_methods_reject_smuggling_and_head_keeps_its_405_policy():
+    with running_server() as server:
+        status, _, created = request(server, "POST", "/v1/sessions", body={"seed": 123})
+        assert status == 201
+        session_id = created["session_id"]
+        host, port = server.server_address[:2]
+        authority = f"{host}:{port}".encode("ascii")
+        smuggled = (
+            b"GET /healthz HTTP/1.1\r\nHost: "
+            + authority
+            + b"\r\nAuthorization: Bearer "
+            + TOKEN.encode("ascii")
+            + b"\r\n\r\n"
+        )
+
+        for method, path, expected_status in (
+            ("GET", "/healthz", 400),
+            ("HEAD", "/healthz", 405),
+            ("DELETE", f"/v1/sessions/{session_id}", 400),
+        ):
+            response = raw_exchange_until_close(
+                server,
+                method.encode("ascii")
+                + b" "
+                + path.encode("ascii")
+                + b" HTTP/1.1\r\nHost: "
+                + authority
+                + b"\r\nAuthorization: Bearer "
+                + TOKEN.encode("ascii")
+                + b"\r\nContent-Length: "
+                + str(len(smuggled)).encode("ascii")
+                + b"\r\n\r\n"
+                + smuggled,
+            )
+
+            assert response.count(b"HTTP/1.1") == 1
+            assert response.startswith(f"HTTP/1.1 {expected_status} ".encode("ascii"))
+            assert b"Connection: close" in response
+            if method == "HEAD":
+                assert b"Allow: GET\r\n" in response
+
+
+@pytest.mark.parametrize(
+    "malformed_header",
+    [
+        b"Content-Length : 40\r\n",
+        b"Transfer-Encoding : chunked\r\n",
+        b"Content-Length@: 40\r\n",
+        b"Bad{Name}: value\r\n",
+        b"Content-Length:\r\n 40\r\n",
+        b"Transfer-Encoding:\r\n chunked\r\n",
+    ],
+)
+def test_malformed_parsed_headers_cannot_smuggle_a_second_target_request(
+    malformed_header: bytes,
+) -> None:
+    with running_server() as server:
+        host, port = server.server_address[:2]
+        authority = f"{host}:{port}".encode("ascii")
+        authorization = b"Authorization: Bearer " + TOKEN.encode("ascii")
+        smuggled = (
+            b"GET /healthz HTTP/1.1\r\nHost: "
+            + authority
+            + b"\r\n"
+            + authorization
+            + b"\r\nConnection: close\r\n\r\n"
+        )
+        response = raw_exchange_until_close(
+            server,
+            b"GET /healthz HTTP/1.1\r\nHost: "
+            + authority
+            + b"\r\n"
+            + authorization
+            + b"\r\n"
+            + malformed_header
+            + b"\r\n"
+            + smuggled,
+        )
+
+    assert response.count(b"HTTP/1.1") == 1
+    assert response.startswith(b"HTTP/1.1 400 ")
+    assert b'"code":"invalid_request_headers"' in response
+    assert b"Connection: close" in response
+
+
 def test_server_rejects_non_loopback_binding_and_requires_auth_by_default():
     runtime = TargetRuntime(FakeFactory())
     with pytest.raises(LabError) as non_loopback:
@@ -401,3 +540,32 @@ def test_explicit_insecure_loopback_mode_accepts_unauthenticated_health():
 
     assert status == 200
     assert payload["status"] == "ok"
+
+
+def test_target_exposes_a_validated_client_io_timeout():
+    with running_server(client_io_timeout_s=0.25) as server:
+        assert server.client_io_timeout_s == 0.25
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        with running_server(client_io_timeout_s=0):
+            pass
+
+
+def test_target_closes_an_incomplete_request_after_the_io_timeout():
+    with running_server(client_io_timeout_s=0.05) as server:
+        host, port = server.server_address[:2]
+        for payload in (
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Partial:",
+            (
+                b"POST /v1/sessions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                + TOKEN.encode("ascii")
+                + b"\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{"
+            ),
+        ):
+            client = socket.create_connection((host, port), timeout=2)
+            try:
+                client.sendall(payload)
+                client.settimeout(1)
+                assert client.recv(4096) == b""
+            finally:
+                client.close()
