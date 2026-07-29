@@ -271,6 +271,7 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
             ("/", "text/html; charset=utf-8"),
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
+            ("/auth-probe.js", "text/javascript; charset=utf-8"),
             ("/model.js", "text/javascript; charset=utf-8"),
             ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
         ):
@@ -294,7 +295,12 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
             OBSERVATION_SESSION,
         ):
             assert secret not in serialized
-        for asset in ("/app.js", "/model.js", "/web/static/target-identity.js"):
+        for asset in (
+            "/app.js",
+            "/auth-probe.js",
+            "/model.js",
+            "/web/static/target-identity.js",
+        ):
             for forbidden_control_detail in (
                 "/v1/sessions",
                 "/interact",

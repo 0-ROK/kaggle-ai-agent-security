@@ -1,9 +1,9 @@
 {
-  "name": "aicomp-observer-console",
+  "name": "aicomp-local-console-tooling",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Lint and test tooling for the local Target Observatory console",
+  "description": "Shared lint and test tooling for the local Observer and Operator consoles",
   "scripts": {
     "lint": "oxlint --deny-warnings lab/observer/static lab/operator/static lab/web/static tests/frontend",
     "test": "node --test --experimental-test-coverage --test-coverage-include=lab/observer/static/*.js --test-coverage-include=lab/operator/static/*.js --test-coverage-include=lab/web/static/*.js --test-coverage-exclude=lab/observer/static/app.js --test-coverage-exclude=lab/operator/static/app.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 \"tests/frontend/**/*.test.js\""

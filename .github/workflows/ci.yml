@@ -52,10 +52,10 @@ jobs:
       - name: Run unit tests
         run: uv run --frozen pytest
 
-      - name: Lint the observer console
+      - name: Lint the Observer and Operator consoles
         run: npm run lint
 
-      - name: Test the observer console model
+      - name: Test the console models and shared formatters
         run: npm test
 
       - name: Validate Kaggle submission contract

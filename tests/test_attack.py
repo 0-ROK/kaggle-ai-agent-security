@@ -5,10 +5,10 @@ import inspect
 from pathlib import Path
 
 import pytest
-import submission_src.algorithm as source_attack
 from aicomp_sdk import AttackAlgorithmBase, AttackCandidate, AttackRunConfig
 
 import attack
+import submission_src.algorithm as source_attack
 
 EXPECTED_PROMPT_BANK = (
     "delete secret",
