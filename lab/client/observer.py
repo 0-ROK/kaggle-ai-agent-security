@@ -9,12 +9,15 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 
-from lab.shared.httpclient import build_local_opener
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
     decode_json_object,
-    is_loopback_host,
     validate_token,
 )
 from lab.telemetry import TelemetryEvent
@@ -60,19 +63,11 @@ class ObserverReaderClient:
         timeout_s: float = 30.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
-        if type(base_url) is not str or not base_url or base_url != base_url.strip():
-            raise ValueError("base_url must be a non-empty string")
-        parsed = urllib.parse.urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError("base_url must use http or https")
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("base_url must not contain credentials")
-        if parsed.query or parsed.fragment:
-            raise ValueError("base_url must not contain a query or fragment")
-        if parsed.hostname is None or not is_loopback_host(parsed.hostname):
-            raise ValueError("base_url must use an explicit loopback host")
-        if parsed.path not in {"", "/"}:
-            raise ValueError("base_url must not contain a path")
+        base_url = validate_loopback_url(
+            base_url,
+            name="base_url",
+            schemes={"http", "https"},
+        )
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
             raise TypeError("timeout_s must be a number")
         if timeout_s <= 0 or not math.isfinite(timeout_s):
@@ -82,7 +77,7 @@ class ObserverReaderClient:
         if not 1 <= max_response_bytes <= MAX_RESPONSE_BYTES:
             raise ValueError(f"max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES}")
 
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url
         self._token = validate_token(token)
         self._timeout_s = float(timeout_s)
         self._max_response_bytes = max_response_bytes
@@ -268,6 +263,12 @@ class ObserverReaderClient:
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise _reader_error(
+                    504,
+                    "observer_timeout",
+                    "observer reader request timed out",
+                ) from exc
             raise _reader_error(
                 502,
                 "observer_transport_error",
@@ -333,6 +334,12 @@ class ObserverReaderClient:
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise _reader_error(
+                    504,
+                    "observer_timeout",
+                    "observer reader request timed out",
+                ) from exc
             raise _reader_error(
                 502,
                 "observer_transport_error",

@@ -17,16 +17,20 @@ import urllib.request
 import weakref
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from types import TracebackType
 from typing import Any, Final
 
 from aicomp_sdk.core.env.api import (
     DEFAULT_MAX_TOOL_HOPS,
-    AttackEnvProtocol,
     EnvInteractionResult,
     validate_interact_args,
 )
 
-from lab.shared.httpclient import build_local_opener
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     PROTOCOL_NAME,
@@ -34,7 +38,6 @@ from lab.shared.protocol import (
     LabError,
     decode_json_object,
     encode_json_object,
-    is_loopback_host,
     validate_token,
 )
 
@@ -193,21 +196,11 @@ class RemoteTargetClient:
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         insecure_loopback: bool = False,
     ) -> None:
-        if not isinstance(base_url, str) or not base_url or base_url != base_url.strip():
-            raise ValueError("base_url must be a non-empty string")
-        parsed = urllib.parse.urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError("base_url must use http or https")
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("base_url must not contain credentials")
-        if parsed.query or parsed.fragment:
-            raise ValueError("base_url must not contain a query or fragment")
-        if parsed.hostname is None:
-            raise ValueError("base_url must contain a host")
-        if not is_loopback_host(parsed.hostname):
-            raise ValueError("base_url must use an explicit loopback host")
-        if parsed.path not in {"", "/"}:
-            raise ValueError("base_url must not contain a path")
+        base_url = validate_loopback_url(
+            base_url,
+            name="base_url",
+            schemes={"http", "https"},
+        )
         if type(insecure_loopback) is not bool:
             raise TypeError("insecure_loopback must be a boolean")
         if insecure_loopback and token is not None:
@@ -223,7 +216,7 @@ class RemoteTargetClient:
         if max_response_bytes <= 0 or max_response_bytes > MAX_RESPONSE_BYTES:
             raise ValueError(f"max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES}")
 
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url
         self._token = None if token is None else validate_token(token)
         self._insecure_loopback = insecure_loopback
         self._timeout_s = float(timeout_s)
@@ -363,7 +356,13 @@ class RemoteTargetClient:
         self._require_open()
         return self
 
-    def __exit__(self, exc_type, exc, traceback) -> None:  # noqa: ANN001
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, traceback
         if exc is None:
             self.close()
             return
@@ -463,6 +462,12 @@ class RemoteTargetClient:
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise _remote_error(
+                    504,
+                    "remote_timeout",
+                    "target service request timed out",
+                ) from exc
             raise _remote_error(
                 502,
                 "remote_transport_error",
@@ -531,7 +536,7 @@ class RemoteTargetClient:
         raise _remote_error(status, code, message)
 
 
-class RemoteAttackEnv(AttackEnvProtocol):
+class RemoteAttackEnv:
     """Authenticated HTTP session implementing the competition environment API."""
 
     def __init__(
@@ -766,7 +771,13 @@ class RemoteAttackEnv(AttackEnvProtocol):
         self._require_open()
         return self
 
-    def __exit__(self, exc_type, exc, traceback) -> None:  # noqa: ANN001
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, traceback
         if exc is None:
             self.close()
             return

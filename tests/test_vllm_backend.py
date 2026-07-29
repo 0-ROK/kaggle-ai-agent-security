@@ -941,6 +941,22 @@ def test_backend_maps_connection_failures_without_leaking_the_worker_token(
     assert TOKEN not in str(exc_info.value)
 
 
+def test_backend_maps_a_urllib_wrapped_timeout_as_a_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = VllmOpenAIChatBackend(_provider(tmp_path))
+
+    def fake_open(request, timeout):  # noqa: ANN001
+        del request, timeout
+        raise urllib.error.URLError(TimeoutError())
+
+    monkeypatch.setattr(backend._opener, "open", fake_open)
+
+    with pytest.raises(VllmBackendError, match="timed out"):
+        backend.generate(_request())
+
+
 def test_verify_ready_uses_models_endpoint_and_requires_served_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

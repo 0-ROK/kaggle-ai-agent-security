@@ -10,7 +10,11 @@ from collections.abc import Iterator
 
 import pytest
 
-from lab.shared.httpclient import build_local_opener
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 
 
 class _Redirector(http.server.BaseHTTPRequestHandler):
@@ -149,3 +153,50 @@ def test_the_opener_ignores_an_ambient_proxy(
     assert _RecordingProxy.seen == [
         (f"{redirecting_server}/followed", "Bearer local-secret"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("url", "schemes", "expected"),
+    [
+        ("http://127.0.0.1:8765", {"http"}, "http://127.0.0.1:8765"),
+        ("https://[::1]:443/", {"http", "https"}, "https://[::1]:443"),
+        ("http://localhost/", {"http"}, "http://localhost"),
+    ],
+)
+def test_loopback_url_validator_accepts_only_named_local_service_origins(
+    url: str,
+    schemes: set[str],
+    expected: str,
+) -> None:
+    assert validate_loopback_url(url, name="endpoint", schemes=schemes) == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        " http://127.0.0.1:8765",
+        "http://@127.0.0.1:8765",
+        "http://:@127.0.0.1:8765",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:8765/path",
+        "http://127.0.0.1:8765?",
+        "http://127.0.0.1:8765?query=true",
+        "http://127.0.0.1:8765#",
+        "http://127.0.0.1:8765#fragment",
+        "http://192.0.2.1:8765",
+    ],
+)
+def test_loopback_url_validator_rejects_ambiguous_or_unsafe_origins(url: str) -> None:
+    with pytest.raises(ValueError):
+        validate_loopback_url(url, name="endpoint", schemes={"http", "https"})
+
+
+def test_url_timeout_recognizes_urllib_wrapped_timeouts() -> None:
+    assert is_url_timeout(TimeoutError())
+    assert is_url_timeout(urllib.error.URLError(TimeoutError()))
+    assert not is_url_timeout(urllib.error.URLError("connection refused"))

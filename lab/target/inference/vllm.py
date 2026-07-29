@@ -13,7 +13,6 @@ import os
 import re
 import tomllib
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -22,12 +21,15 @@ from typing import Any, Final
 
 from aicomp_sdk.agents import HFBackendConfig, HFGenerationRequest, HFGenerationResponse
 
-from lab.shared.httpclient import build_local_opener
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
     decode_json_object,
-    is_loopback_host,
     resolve_token,
 )
 from lab.telemetry import emit_active_telemetry
@@ -123,22 +125,11 @@ def _absolute_path(value: Any, *, name: str) -> Path:
 
 def _validate_endpoint(value: Any) -> str:
     endpoint = _nonempty_string(value, name="endpoint")
-    parsed = urllib.parse.urlsplit(endpoint)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("endpoint must use http or https")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("endpoint must not contain credentials")
-    if parsed.hostname is None or not is_loopback_host(parsed.hostname):
-        raise ValueError("endpoint must use an explicit loopback host")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("endpoint has an invalid port") from exc
-    if port is not None and not 1 <= port <= 65535:
-        raise ValueError("endpoint has an invalid port")
-    if parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
-        raise ValueError("endpoint must not contain a path, query, or fragment")
-    return endpoint.rstrip("/")
+    return validate_loopback_url(
+        endpoint,
+        name="endpoint",
+        schemes={"http", "https"},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +407,8 @@ class VllmOpenAIChatBackend:
             status = exc.code if 400 <= exc.code <= 599 else 502
             raise VllmBackendError(f"vLLM request failed with HTTP status {status}") from exc
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise VllmBackendError("vLLM request timed out") from exc
             raise VllmBackendError("vLLM request failed") from exc
         except TimeoutError as exc:
             raise VllmBackendError("vLLM request timed out") from exc

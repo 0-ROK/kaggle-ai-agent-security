@@ -49,6 +49,40 @@ def test_target_telemetry_config_is_private_and_loopback_only(tmp_path: Path) ->
     assert os.stat(config_path).st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://@127.0.0.1:8766",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "https://127.0.0.1:8766",
+        "http://127.0.0.1:8766/path",
+    ],
+)
+def test_target_telemetry_rejects_ambiguous_or_non_http_origins(
+    tmp_path: Path,
+    endpoint: str,
+) -> None:
+    token_path = tmp_path / "ingest.token"
+    _write_private(token_path, f"{INGEST_TOKEN}\n")
+    config_path = tmp_path / "telemetry.toml"
+    _write_private(
+        config_path,
+        "\n".join(
+            [
+                f'endpoint = "{endpoint}"',
+                f'ingest_token_file = "{token_path}"',
+                "queue_capacity = 32",
+                "",
+            ]
+        ),
+    )
+
+    with pytest.raises(TargetTelemetryError, match="http loopback URL"):
+        load_telemetry_config(config_path)
+
+
 def test_target_emitter_delivers_only_to_authenticated_observer(tmp_path: Path) -> None:
     store = ObserverStore(tmp_path / "observer.sqlite3")
     server = build_observer_server(

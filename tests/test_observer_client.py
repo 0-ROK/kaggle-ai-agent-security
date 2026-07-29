@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import urllib.error
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -127,6 +128,10 @@ def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> N
         " http://127.0.0.1:8766",
         "ftp://127.0.0.1:8766",
         "http://reader:secret@127.0.0.1:8766",
+        "http://@127.0.0.1:8766",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
         "http://127.0.0.1:8766/path",
         "http://127.0.0.1:8766?query=true",
         "http://example.com:8766",
@@ -135,6 +140,22 @@ def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> N
 def test_reader_client_accepts_only_explicit_loopback_service_urls(url: str) -> None:
     with pytest.raises(ValueError):
         ObserverReaderClient(url, READER_TOKEN)
+
+
+def test_reader_client_maps_a_urllib_wrapped_timeout_to_504() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    class TimeoutOpener:
+        def open(self, request, timeout):  # noqa: ANN001
+            del request, timeout
+            raise urllib.error.URLError(TimeoutError())
+
+    client._opener = TimeoutOpener()
+    with pytest.raises(ObserverReaderError) as exc_info:
+        client.health()
+
+    assert exc_info.value.status == 504
+    assert exc_info.value.code == "observer_timeout"
 
 
 def test_reader_client_rejects_redirect_without_forwarding_token() -> None:

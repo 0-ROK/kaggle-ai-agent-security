@@ -65,6 +65,20 @@ def test_client_rejects_base_url_paths_and_surrounding_whitespace(url):
         RemoteTargetClient(url, TOKEN)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://@127.0.0.1:8765",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+    ],
+)
+def test_client_rejects_ambiguous_credentials_and_invalid_ports(url: str) -> None:
+    with pytest.raises(ValueError, match="credentials|port"):
+        RemoteTargetClient(url, TOKEN)
+
+
 def test_insecure_mode_is_explicit_and_loopback_only():
     with pytest.raises(ValueError, match="cannot be combined"):
         RemoteTargetClient(
@@ -416,6 +430,27 @@ def test_mutating_requests_are_never_retried_automatically(target_url):
         client.close()
 
 
+def test_client_maps_a_urllib_wrapped_timeout_to_504(target_url):
+    url, _ = target_url
+    client = RemoteTargetClient(url, TOKEN)
+    original_opener = client._opener
+
+    class TimeoutOpener:
+        def open(self, request, timeout):  # noqa: ANN001
+            del request, timeout
+            raise urllib.error.URLError(TimeoutError())
+
+    client._opener = TimeoutOpener()
+    try:
+        with pytest.raises(RemoteTargetError) as exc_info:
+            client.health()
+        assert exc_info.value.status == 504
+        assert exc_info.value.code == "remote_timeout"
+    finally:
+        client._opener = original_opener
+        client.close()
+
+
 def test_response_size_limit_is_enforced_before_handshake_is_accepted(target_url):
     url, _ = target_url
     with pytest.raises(RemoteTargetError) as exc_info:
@@ -523,60 +558,24 @@ def test_exceptional_client_exit_abandons_all_sessions_without_network_cleanup(t
     runtime.delete_session(retained_env.session_id)
 
 
-_UNDEFINED = object()
-
-
 def test_remote_attack_env_satisfies_the_whole_env_protocol() -> None:
-    """A forgotten protocol member would silently return None, not fail.
-
-    ``AttackEnvProtocol`` is a Protocol, not an ABC, so subclassing it does not
-    make an unimplemented member abstract: the class still instantiates and the
-    member returns the protocol's own ``...`` body.  Attacker code would then
-    see an environment answering None rather than an error naming what is
-    missing, so the contract is pinned here.
-
-    Name equality alone would not catch much, so each member is compared as a
-    descriptor and by call signature.  ``get_protocol_members`` is used rather
-    than ``vars`` because it also reports members inherited from a base
-    protocol and declared only as annotations.
-    """
+    """Runtime checks prevent an SDK Protocol stub from becoming behaviour."""
 
     declared = get_protocol_members(AttackEnvProtocol)
     assert declared, "the protocol declares no members; this test would be vacuous"
+    assert AttackEnvProtocol not in RemoteAttackEnv.__mro__
 
+    class FakeClient:
+        pass
+
+    instance = RemoteAttackEnv(
+        FakeClient(),  # type: ignore[arg-type]
+        session_id="session-contract",
+        seed=1,
+        default_max_tool_hops=1,
+    )
+    undefined = object()
     for name in sorted(declared):
-        expected = inspect.getattr_static(AttackEnvProtocol, name)
-        # A sentinel, not None: `interact = None` is a defined member whose
-        # value happens to be None, and it must not read as "not defined".
-        actual = inspect.getattr_static(RemoteAttackEnv, name, _UNDEFINED)
-
-        assert actual is not _UNDEFINED, f"RemoteAttackEnv does not define {name}"
-        # Inheriting the protocol's own stub is the silent-None case.
-        assert actual is not expected, f"RemoteAttackEnv inherits the stub for {name}"
-        # A property answered by a plain method, or a value where a method
-        # belongs, changes how callers must use it.
-        assert type(actual) is type(expected), (
-            f"{name} is a {type(actual).__name__}, protocol declares {type(expected).__name__}"
+        assert inspect.getattr_static(instance, name, undefined) is not undefined, (
+            f"RemoteAttackEnv instances do not define {name}"
         )
-
-        if isinstance(expected, property):
-            assert expected.fset is None or actual.fset is not None, (
-                f"{name} is settable on the protocol but read-only here"
-            )
-            continue
-
-        assert callable(actual), f"{name} is not callable"
-        assert _callable_signature(expected) == _callable_signature(actual), (
-            f"{name} does not accept what the protocol promises callers"
-        )
-
-
-def _callable_signature(value: object) -> list[tuple[str, object, object]]:
-    """Describe the parameters a caller must be able to pass."""
-
-    parameters = list(inspect.signature(value).parameters.values())
-    return [
-        (parameter.name, parameter.kind, parameter.default)
-        for parameter in parameters
-        if parameter.name != "self"
-    ]

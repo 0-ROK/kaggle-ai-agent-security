@@ -10,10 +10,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import urlsplit
 
-from lab.shared.httpclient import build_local_opener
-from lab.shared.protocol import MAX_RESPONSE_BYTES, is_loopback_host, resolve_token
+from lab.shared.httpclient import build_local_opener, validate_loopback_url
+from lab.shared.protocol import MAX_RESPONSE_BYTES, resolve_token
 from lab.shared.securefs import read_private_bytes
 from lab.telemetry import AsyncTelemetryEmitter, TelemetryEvent
 
@@ -46,14 +45,20 @@ def load_telemetry_config(path: str | Path) -> TargetTelemetryConfig:
     endpoint = raw.get("endpoint")
     token_file = raw.get("ingest_token_file")
     queue_capacity = raw.get("queue_capacity")
-    if type(endpoint) is not str or not _is_loopback_http_endpoint(endpoint):
-        raise TargetTelemetryError("telemetry endpoint must be an http loopback URL")
+    try:
+        endpoint = validate_loopback_url(
+            endpoint,
+            name="telemetry endpoint",
+            schemes={"http"},
+        )
+    except ValueError as exc:
+        raise TargetTelemetryError("telemetry endpoint must be an http loopback URL") from exc
     if type(token_file) is not str or not token_file.strip():
         raise TargetTelemetryError("telemetry ingest_token_file must be a non-empty path")
     if type(queue_capacity) is not int or not 1 <= queue_capacity <= 100_000:
         raise TargetTelemetryError("telemetry queue_capacity must be between 1 and 100000")
     return TargetTelemetryConfig(
-        endpoint=endpoint.rstrip("/"),
+        endpoint=endpoint,
         ingest_token_file=Path(token_file),
         queue_capacity=queue_capacity,
     )
@@ -152,20 +157,6 @@ def _read_private_toml(path: Path) -> dict[str, Any]:
     if type(value) is not dict:
         raise TargetTelemetryError("telemetry config must be a TOML table")
     return value
-
-
-def _is_loopback_http_endpoint(value: str) -> bool:
-    parsed = urlsplit(value)
-    return (
-        parsed.scheme == "http"
-        and bool(parsed.hostname)
-        and is_loopback_host(parsed.hostname)
-        and not parsed.username
-        and not parsed.password
-        and not parsed.query
-        and not parsed.fragment
-        and parsed.path in {"", "/"}
-    )
 
 
 __all__ = [
