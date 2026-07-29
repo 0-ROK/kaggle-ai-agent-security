@@ -705,7 +705,10 @@ cookie가 남아 있어도 다시 token을 입력해야 기록을 볼 수 있습
 
 observer DB에는 system/user message, assistant text, raw `reasoning` 및
 `reasoning_content`, tool schema/arguments/result, guardrail 결과, SDK parse/error
-debug payload를 영구 보존합니다. vLLM profile은 OpenAI SSE stream을 엄격하게
+debug payload를 영구 보존합니다. target process는 session event보다 먼저 path-free
+`target.manifest`를 run당 한 번 기록하므로, observer는 canonical model ID와
+`hf_transformers`·`hf_processor`·`vllm_metal` 같은 inference backend 및 안전한
+runtime version을 같은 run에 연결할 수 있습니다. vLLM profile은 OpenAI SSE stream을 엄격하게
 재조립하며 text/reasoning/tool-call delta를 즉시 관측기에 전송한 뒤, 완성된 단일
 응답만 기존 SDK tool loop에 넘깁니다. HF/deterministic profile은 SDK phase와
 완료 transcript를 기록합니다. target의 raw session ID/snapshot ID, target·worker
@@ -715,7 +718,11 @@ token, worker endpoint, absolute model/config path는 telemetry contract에 넣�
 UI의 좌측은 과거 run archive, 중앙은 live/recorded timeline, 우측은 선택 event의
 raw JSON inspector입니다. text delta는 실행 중 하나의 assistant card에 이어 쓰고,
 reasoning은 기본 접힘 상태이며, tool은 생성 → guardrail → result를 하나의
-확장 카드로 표시합니다. run 삭제는 UI에서 명시적으로 수행하는 유일한 data
+확장 카드로 표시합니다. run 목록과 assistant turn에는 canonical model과 inference
+backend를 함께 표시하고, 대화 header의 환경 상세에서 revision·fingerprint·parser와
+runtime provenance 원문을 확인할 수 있습니다. manifest가 없는 과거 run은 debug
+event로 framework를 추측하지 않고 `실행 정보 미기록`으로 표시합니다. run 삭제는
+UI에서 명시적으로 수행하는 유일한 data
 mutation이며 automatic expiry는 없습니다. observer API에는 target control endpoint가
 없습니다.
 

@@ -5,12 +5,17 @@ import {
   eventContext,
   eventPayload,
   familyForKind,
+  formatTargetSummary,
+  formatTurnIdentity,
   guardrailSummary,
   interactionModels,
   previewRecord,
   recordStatus,
   shortId,
   statusLabel,
+  targetIdentityFromRecords,
+  targetIdentityFromRun,
+  targetManifestRecord,
   toolStatus,
 } from "/model.js";
 
@@ -50,6 +55,11 @@ const elements = {
   detailJson: $("#detail-json"),
   detailTitle: $("#detail-title"),
   eventLog: $("#event-log"),
+  executionDetail: $("#execution-detail"),
+  executionFramework: $("#execution-framework"),
+  executionIdentity: $("#execution-identity"),
+  executionModel: $("#execution-model"),
+  executionRuntime: $("#execution-runtime"),
   followLive: $("#follow-live"),
   loginError: $("#login-error"),
   loginPanel: $("#login-panel"),
@@ -214,11 +224,22 @@ function recordsForSelection() {
   );
 }
 
+function activeTargetIdentity() {
+  return targetIdentityFromRecords(state.records);
+}
+
 function renderRunList() {
   const query = elements.runSearch.value.trim().toLocaleLowerCase();
   const runs = state.runs.filter((run) => {
     if (!query) return true;
-    return `${run.run_id} ${run.first_occurred_at} ${run.last_occurred_at}`
+    const identity = targetIdentityFromRun(run);
+    return [
+      run.run_id,
+      run.first_occurred_at,
+      run.last_occurred_at,
+      identity.searchText,
+    ]
+      .join(" ")
       .toLocaleLowerCase()
       .includes(query);
   });
@@ -230,16 +251,22 @@ function renderRunList() {
     const button = createElement("button", "run-button");
     button.type = "button";
     button.setAttribute("aria-current", String(run.run_id === state.activeRun));
-    button.title = run.run_id;
+    const identity = targetIdentityFromRun(run);
+    const summary = formatTargetSummary(identity);
+    button.title = `${run.run_id} · ${summary.title}`;
 
     const name = createElement("span", "run-name", `Run ${shortId(run.run_id)}`);
+    const identityLine = createElement("span", "run-identity", summary.text);
+    identityLine.dataset.state = summary.state;
+    identityLine.title = summary.title;
+    identityLine.setAttribute("aria-label", summary.title);
     const meta = createElement("span", "run-meta");
     meta.append(
       createElement("span", "", `${run.event_count.toLocaleString()} events`),
       createElement("span", "", "·"),
       createElement("span", "", relativeTime(run.last_occurred_at)),
     );
-    button.append(name, meta);
+    button.append(name, identityLine, meta);
     button.addEventListener("click", () => openRun(run.run_id, { manual: true }));
     item.append(button);
     elements.runList.append(item);
@@ -302,12 +329,17 @@ function updateHeader() {
   if (!state.activeRun) {
     elements.conversationName.textContent = "대화를 선택하세요";
     elements.conversationMeta.textContent = "저장된 run과 session을 선택하면 메시지가 표시됩니다.";
+    elements.executionIdentity.hidden = true;
+    elements.executionDetail.hidden = true;
     elements.runStatus.dataset.state = "idle";
     elements.runStatus.textContent = "대기";
     return;
   }
 
   const selectedRecords = recordsForSelection();
+  const identity = activeTargetIdentity();
+  const identitySummary = formatTargetSummary(identity);
+  const manifestRecord = targetManifestRecord(state.records);
   const sessions = deriveSessions(state.records);
   const session = sessions.find((candidate) => candidate.id === state.activeSession);
   const status = recordStatus(selectedRecords);
@@ -317,16 +349,40 @@ function updateHeader() {
   const interactions = new Set(
     selectedRecords.map((record) => eventContext(record).interaction_id).filter(Boolean),
   );
-  const model = selectedRecords
-    .map((record) => eventPayload(record).model)
-    .find((value) => typeof value === "string" && value);
   const parts = [
-    model,
     `${interactions.size} interactions`,
     `${selectedRecords.length.toLocaleString()} events`,
     session ? `마지막 ${relativeTime(session.last.event.occurred_at)}` : null,
   ].filter(Boolean);
   elements.conversationMeta.textContent = parts.join(" · ");
+
+  elements.executionIdentity.hidden = false;
+  elements.executionIdentity.dataset.state = identity.state;
+  elements.executionIdentity.title = identitySummary.title;
+  elements.executionIdentity.setAttribute(
+    "aria-label",
+    `실행 환경: ${identitySummary.title}`,
+  );
+  const identityFields = [
+    [elements.executionModel, "모델", identity.modelLabel, identity.modelTitle],
+    [
+      elements.executionFramework,
+      "프레임워크",
+      identity.frameworkLabel,
+      identity.frameworkTitle,
+    ],
+    [elements.executionRuntime, "런타임", identity.runtimeLabel, identity.runtimeTitle],
+  ];
+  for (const [element, label, value, title] of identityFields) {
+    element.textContent = value;
+    element.title = title;
+    element.setAttribute("aria-label", `${label}: ${title}`);
+  }
+  elements.executionDetail.hidden = !manifestRecord;
+  elements.executionDetail.title = manifestRecord
+    ? "저장된 전체 target manifest 보기"
+    : "";
+
   elements.runStatus.dataset.state = status;
   elements.runStatus.textContent = statusLabel(status);
 }
@@ -374,6 +430,8 @@ async function openRun(runId, { manual = true } = {}) {
   $("#delete-run").disabled = false;
   elements.conversationName.textContent = `Run ${shortId(runId)} 불러오는 중`;
   elements.conversationMeta.textContent = "저장된 telemetry를 대화 흐름으로 정리하고 있습니다.";
+  elements.executionIdentity.hidden = true;
+  elements.executionDetail.hidden = true;
   renderRunList();
   closeArchive();
 
@@ -460,10 +518,19 @@ function copyButton(value) {
   return button;
 }
 
-function appendAssistantTurn(turn) {
+function turnIdentityNode(turnIdentity) {
+  const label = createElement("span", "turn-index", turnIdentity.text);
+  label.title = turnIdentity.title;
+  label.setAttribute("aria-label", turnIdentity.title);
+  return label;
+}
+
+function appendAssistantTurn(turn, identity) {
   const representative = turn.records.toReversed().find(
     (record) => record.event.kind === "generation.completed",
   ) || turn.last;
+  const turnIdentity = formatTurnIdentity(turn, identity);
+  let identityRendered = false;
 
   if (turn.reasoning) {
     const reasoningItem = createElement("li", "thread-entry");
@@ -501,13 +568,8 @@ function appendAssistantTurn(turn) {
     const content = createElement("div", "message-content", turn.content);
     if (turn.streaming) content.classList.add("streaming-caret");
     const footer = createElement("footer", "message-footer");
-    footer.append(
-      createElement(
-        "span",
-        "turn-index",
-        [turn.model, `turn ${turn.index}`].filter(Boolean).join(" · "),
-      ),
-    );
+    footer.append(turnIdentityNode(turnIdentity));
+    identityRendered = true;
     if (turn.content) footer.append(copyButton(turn.content));
     footer.append(infoButton(representative));
     card.append(heading, content, footer);
@@ -517,6 +579,13 @@ function appendAssistantTurn(turn) {
 
   for (const tool of turn.tools) appendToolCard(tool);
   for (const error of turn.errors) appendError(error);
+  if (!identityRendered) {
+    const marker = createElement("li", "turn-identity-marker");
+    const footer = createElement("footer", "turn-identity-footer");
+    footer.append(turnIdentityNode(turnIdentity));
+    marker.append(footer);
+    elements.thread.append(marker);
+  }
 }
 
 function toolStep(label, value, stateName) {
@@ -631,7 +700,7 @@ function appendError(record) {
   elements.thread.append(item);
 }
 
-function appendInteraction(interaction, index) {
+function appendInteraction(interaction, index, identity) {
   const block = createElement("li", "interaction-block");
   const divider = createElement(
     "div",
@@ -641,7 +710,7 @@ function appendInteraction(interaction, index) {
   block.append(divider);
   elements.thread.append(block);
   appendUserMessage(interaction.userRecord);
-  for (const turn of interaction.turns) appendAssistantTurn(turn);
+  for (const turn of interaction.turns) appendAssistantTurn(turn, identity);
 
   if (interaction.terminalRecord) {
     const terminalAlreadyRendered = interaction.turns.some(
@@ -665,12 +734,15 @@ function appendInteraction(interaction, index) {
 
 function renderConversation() {
   elements.thread.replaceChildren();
+  const identity = activeTargetIdentity();
   const sessions = interactionModels(recordsForSelection());
   elements.welcome.hidden = sessions.some((session) => session.interactions.length > 0);
   if (!elements.welcome.hidden) return;
   for (const session of sessions) {
     appendSessionBreak(session);
-    session.interactions.forEach(appendInteraction);
+    session.interactions.forEach((interaction, index) => {
+      appendInteraction(interaction, index, identity);
+    });
   }
 }
 
@@ -801,6 +873,7 @@ function scheduleRunRefresh() {
 function acceptStreamRecord(record) {
   if (!record || !Number.isInteger(record.id) || !record.event) return;
   state.cursor = Math.max(state.cursor, record.id);
+  scheduleRunRefresh();
   if (!state.activeRun) {
     openRun(record.event.run_id, { manual: false });
     return;
@@ -808,14 +881,12 @@ function acceptStreamRecord(record) {
   if (record.event.run_id !== state.activeRun) {
     if (!state.manualRunSelection) openRun(record.event.run_id, { manual: false });
     else showToast(`새 run ${shortId(record.event.run_id)}에 이벤트가 도착했습니다.`);
-    scheduleRunRefresh();
     return;
   }
   if (state.recordIds.has(record.id)) return;
   state.recordIds.add(record.id);
   state.records.push(record);
   scheduleRender();
-  scheduleRunRefresh();
 }
 
 function openStream() {
@@ -962,6 +1033,9 @@ $("#close-archive").addEventListener("click", closeArchive);
 $("#archive-backdrop").addEventListener("click", closeArchive);
 $("#close-detail").addEventListener("click", closeDetail);
 $("#drawer-backdrop").addEventListener("click", closeDetail);
+elements.executionDetail.addEventListener("click", () => {
+  openDetail(targetManifestRecord(state.records));
+});
 
 $("#copy-detail").addEventListener("click", async () => {
   if (!state.selectedRecord) return;

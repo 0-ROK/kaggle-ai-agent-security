@@ -97,6 +97,24 @@
                 <h2 id="conversation-name">대화를 선택하세요</h2>
                 <span class="run-status" id="run-status" data-state="idle">대기</span>
               </div>
+              <div class="execution-identity" id="execution-identity" data-state="missing" hidden
+                   aria-label="실행 환경">
+                <span class="identity-field">
+                  <small>MODEL</small>
+                  <strong id="execution-model">실행 정보 미기록</strong>
+                </span>
+                <span class="identity-field">
+                  <small>FRAMEWORK</small>
+                  <strong id="execution-framework">미기록</strong>
+                </span>
+                <span class="identity-field">
+                  <small>RUNTIME</small>
+                  <strong id="execution-runtime">미기록</strong>
+                </span>
+                <button class="identity-detail" id="execution-detail" type="button" hidden>
+                  환경 상세
+                </button>
+              </div>
               <p id="conversation-meta">저장된 run과 session을 선택하면 메시지가 표시됩니다.</p>
             </div>
             <div class="conversation-actions">
