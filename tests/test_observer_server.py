@@ -620,3 +620,79 @@ def test_head_is_rejected_without_a_body(observer) -> None:
     # no body at all.
     assert body == b""
     assert int(headers["Content-Length"]) > 0
+
+
+def _raw_exchange(url: str, payload: bytes) -> bytes:
+    """Speak to the socket directly; http.client hides framing defects."""
+
+    origin = urllib.parse.urlsplit(url)
+    connection = socket.create_connection((origin.hostname, origin.port), timeout=2)
+    try:
+        connection.sendall(payload)
+        received = b""
+        try:
+            while chunk := connection.recv(4096):
+                received += chunk
+        except (TimeoutError, OSError):
+            # A server that wrongly keeps the connection open never sends EOF.
+            # Return what it did send so the assertion reports the real defect
+            # rather than a timeout.
+            pass
+        return received
+    finally:
+        connection.close()
+
+
+def _status_lines(raw: bytes) -> list[bytes]:
+    # A smuggled response follows the previous body with no CRLF before it, so
+    # splitting on CRLF would miss exactly the case this guards against.
+    return [b"HTTP/1.1" + part for part in raw.split(b"HTTP/1.1")[1:]]
+
+
+def test_an_error_answer_retires_the_connection_it_did_not_drain(observer) -> None:
+    """An error answered without reading the body must not reuse the socket.
+
+    The unread bytes would otherwise be parsed as the next request on the
+    connection, so a body can smuggle a whole second request past the handler
+    that rejected the first one.
+    """
+
+    url, _ = observer
+    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    raw = _raw_exchange(
+        url,
+        b"WHATEVER /v1/runs HTTP/1.1\r\nHost: x\r\n"
+        b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
+    )
+
+    assert len(_status_lines(raw)) == 1, "the request body was executed as a second request"
+    assert raw.startswith(b"HTTP/1.1 405 ")
+    assert b"Connection: close" in raw
+
+
+def test_a_rejected_credential_also_retires_its_undrained_connection(observer) -> None:
+    """The same rule covers a routed error that never reads the body."""
+
+    url, _ = observer
+    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    raw = _raw_exchange(
+        url,
+        b"POST /v1/ingest/events HTTP/1.1\r\nHost: x\r\n"
+        b"Authorization: Bearer " + b"z" * 32 + b"\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
+    )
+
+    assert len(_status_lines(raw)) == 1, "the request body was executed as a second request"
+    assert raw.startswith(b"HTTP/1.1 401 ")
+
+
+def test_head_sends_no_body_on_the_wire(observer) -> None:
+    """Assert the socket, not http.client, which zeroes HEAD reads for you."""
+
+    url, _ = observer
+    raw = _raw_exchange(url, b"HEAD /v1/runs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    head, _separator, body = raw.partition(b"\r\n\r\n")
+
+    assert b"Content-Length: " in head
+    assert body == b""

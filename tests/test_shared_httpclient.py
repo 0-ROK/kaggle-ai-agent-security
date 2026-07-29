@@ -85,15 +85,54 @@ def test_a_default_opener_would_have_followed_it(redirecting_server: str) -> Non
     ]
 
 
+class _RecordingProxy(http.server.BaseHTTPRequestHandler):
+    """A proxy that records the absolute-form requests routed through it."""
+
+    protocol_version = "HTTP/1.1"
+    seen: list[tuple[str, str | None]] = []
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def do_GET(self) -> None:  # noqa: N802
+        type(self).seen.append((self.path, self.headers.get("Authorization")))
+        body = b"via-proxy"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def recording_proxy(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Point every proxy variable at a proxy that records what reaches it."""
+
+    _RecordingProxy.seen = []
+    proxy = http.server.HTTPServer(("127.0.0.1", 0), _RecordingProxy)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    host, port = proxy.server_address[:2]
+
+    # A bypass rule inherited from the environment would make this test pass
+    # without proving anything, so clear every variable urllib consults.
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", f"http://{host}:{port}")
+    monkeypatch.setenv("HTTP_PROXY", f"http://{host}:{port}")
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join(timeout=2)
+
+
 def test_the_opener_ignores_an_ambient_proxy(
     redirecting_server: str,
-    monkeypatch: pytest.MonkeyPatch,
+    recording_proxy: str,
 ) -> None:
     """A proxy from the environment would carry the credential off-host."""
 
-    # Port 1 is reserved and refuses connections, so a proxied request fails
-    # loudly instead of silently succeeding through a real proxy.
-    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     request = urllib.request.Request(
         f"{redirecting_server}/followed",
         headers={"Authorization": "Bearer local-secret"},
@@ -101,7 +140,12 @@ def test_the_opener_ignores_an_ambient_proxy(
 
     with build_local_opener().open(request, timeout=5) as response:
         assert response.read() == b"followed"
+    assert _RecordingProxy.seen == [], "the request was routed through the proxy"
 
-    # Pin the behaviour the empty ProxyHandler exists to override.
-    with pytest.raises(urllib.error.URLError):
-        urllib.request.build_opener().open(request, timeout=5)
+    # Pin the behaviour the empty ProxyHandler exists to override: a default
+    # opener sends the same credential to whatever the environment names.
+    with urllib.request.build_opener().open(request, timeout=5) as response:
+        assert response.read() == b"via-proxy"
+    assert _RecordingProxy.seen == [
+        (f"{redirecting_server}/followed", "Bearer local-secret"),
+    ]

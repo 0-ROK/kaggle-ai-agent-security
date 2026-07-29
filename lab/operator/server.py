@@ -675,6 +675,8 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
 
     def _error(self, status: int, code: str, message: str) -> None:
+        # See the Observer's _error: an error answered without reading the
+        # request body leaves those bytes to be parsed as the next request.
         self.close_connection = True
         self._json(
             status,
@@ -685,6 +687,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                     "retryable": code in _RETRYABLE_ERROR_CODES,
                 }
             },
+            extra_headers={"Connection": "close"},
         )
 
 

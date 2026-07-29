@@ -144,6 +144,9 @@ def test_ingest_transport_never_forwards_its_token_to_a_redirect(tmp_path: Path)
         with pytest.raises(TargetTelemetryError):
             emitter.verify_ready()
     finally:
+        # The emitter owns a worker thread; leaving it running would outlive
+        # the test and hold the collector socket.
+        emitter.close()
         collector.shutdown()
         collector.server_close()
         thread.join(timeout=2)

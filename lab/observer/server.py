@@ -602,7 +602,17 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _error(self, status: int, code: str, message: str) -> None:
-        self._json(status, LabError(status, code, message).to_dict())
+        # An error can be answered without having read the request body -- an
+        # unimplemented method, a rejected credential -- and those unread bytes
+        # would be parsed as the next request on a reused connection.  Retiring
+        # the connection is the only framing-safe answer, and it is why the
+        # stdlib's own error path sends Connection: close.
+        self.close_connection = True
+        self._json(
+            status,
+            LabError(status, code, message).to_dict(),
+            extra_headers={"Connection": "close"},
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
