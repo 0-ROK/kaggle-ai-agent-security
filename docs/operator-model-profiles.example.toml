@@ -1,0 +1,32 @@
+# Safe, non-secret template for lab.operator_stack --model-profiles.
+#
+# This file is intentionally not runnable as committed. Copy it into an
+# owner-private 0700 directory, replace every /ABSOLUTE/PRIVATE/... path, and
+# chmod the copied file to 0600. Provider configs contain their own private
+# worker token_file paths; never put token values in this registry.
+
+schema_version = 1
+default_profile = "deterministic"
+
+[[profiles]]
+id = "deterministic"
+label = "Deterministic rules"
+agent = "deterministic"
+environment = "sandbox"
+
+[[profiles]]
+id = "gpt-oss-local"
+label = "GPT-OSS 20B · vLLM-Metal"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+
+[[profiles]]
+id = "gemma4-local"
+label = "Gemma 4 E2B · vLLM-Metal"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"

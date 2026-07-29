@@ -1,8 +1,10 @@
 # vLLM-Metal worker 운영
 
-이 문서는 macOS arm64에서 별도 vLLM-Metal worker를 실행하고
-`gpt_oss_vllm`·`gemma_4_vllm` Target에 연결하는 절차를 설명합니다. 두 alias는
-모두 experimental이며 `--allow-experimental`이 필요합니다.
+이 문서는 macOS arm64에서 vLLM-Metal worker를 준비하고
+`gpt_oss_vllm`·`gemma_4_vllm` Target에 연결하는 절차를 설명합니다. 고정
+호환 모드에서는 worker를 별도 실행하고 `--allow-experimental`로 opt-in합니다.
+`--model-profiles` 관리형 모드에서는 launcher가 preflight된 worker를 직접
+시작·종료하며, browser는 allowlist된 profile ID만 선택합니다.
 
 현재 지원되는 backend 이름은 다음처럼 구분합니다.
 
@@ -24,11 +26,12 @@ vLLM-Metal worker가 loopback OpenAI-compatible `/v1/chat/completions` API를
 이 경계를 지나도 Target runtime이 계속 소유합니다.
 
 vLLM은 이 저장소의 project dependency가 아닙니다. worker runtime은 project
-Python 3.11 밖에서 별도로 provision하며, Target과 `lab.operator_stack`은 worker를
-시작·종료·재시작하지 않습니다. worker를 먼저 healthy 상태로 실행해야 합니다.
-Target은 시작 시 `/v1/models`에 인증 요청을 보내 선택한
-`served_model_name`을 확인하며, 실패하면 HF·llama.cpp로 전환하지 않고 시작을
-거절합니다.
+Python 3.11 밖에서 별도로 provision합니다. 고정 모드의 Target과
+`lab.operator_stack`은 이미 실행 중인 worker를 시작·종료·재시작하지 않습니다.
+관리형 모드에서는 stack supervisor만 worker·Target lifecycle을 소유하며 외부
+worker를 adopt하지 않습니다. 두 모드 모두 Target은 시작 시 `/v1/models`에 인증
+요청을 보내 선택한 `served_model_name`을 확인하고, 실패하면 HF·llama.cpp로
+전환하지 않고 시작을 거절합니다.
 
 Gemma의 `enable_thinking`은 worker의 `--default-chat-template-kwargs`와 매 Chat
 Completions request의 `chat_template_kwargs`에 같은 boolean으로 전달됩니다.
@@ -124,7 +127,8 @@ provision이 source checkout과 package 설치 뒤 manifest를 쓰기 전에 중
 worker에는 한 번에 모델 하나만 올립니다. pinned M4 worker는 8,192 context,
 `max_num_seqs = 1`, `gpu_memory_utilization = 0.8`을 **정확히** 요구합니다.
 `max_num_seqs = 2`로 올리는 구성은 지원하지 않습니다. 모델을 바꿀 때는 기존
-worker를 종료한 뒤 다른 profile을 시작합니다.
+worker를 종료한 뒤 다른 profile을 시작합니다. 관리형 mode가 이 순서를
+supervisor 안에서 수행하고, 고정 mode에서는 사용자가 직접 수행합니다.
 
 각 worker에는 Git에 넣지 않는 strict TOML을 만듭니다. `model_revision`은 정확히
 40자리 Hugging Face commit SHA여야 하고, `model_path`는 이미 내려받은 local
@@ -166,8 +170,9 @@ enable_thinking = false
 # enable_thinking = true
 ```
 
-`token_file`은 launcher가 worker process의 `VLLM_API_KEY`로 전달하는
-current-user `0600` regular file입니다. token은 process argv에 넣지 않습니다.
+`token_file`은 worker CLI 또는 관리형 stack이 worker process의
+`VLLM_API_KEY`로 전달하는 current-user `0600` regular file입니다. token은
+process argv에 넣지 않습니다.
 config는 loopback endpoint만 받아들이며 token, endpoint, 절대 model/config path,
 prompt 본문은 Target manifest에 기록하지 않습니다. 대신 model ID/revision,
 artifact hash, served model, runtime/template version, parser, paged/thinking mode,
@@ -177,7 +182,7 @@ GPT-OSS는 `paged_attention = false`, Gemma는 `paged_attention = true`만
 허용합니다. worker launcher는 이를 각각
 `VLLM_METAL_USE_PAGED_ATTENTION=0/1`과 일치시킵니다.
 
-## worker 시작
+## 고정 모드: worker를 별도 시작
 
 worker launcher는 호출 shell의 credential과 `PYTHONPATH`를 allowlist 밖에서
 제거하고 API key, model artifact path, private template path를 terminal에
@@ -203,7 +208,7 @@ Gemma는 다른 worker를 완전히 종료한 뒤, hash가 config의
   --chat-template "/Users/<your-user>/Library/Application Support/aicomp-vllm/runtimes/vllm-metal-v0.3.0.dev20260727065722-vllm-v0.26.0/build/vllm/examples/tool_chat_template_gemma4.jinja"
 ```
 
-worker가 healthy 상태가 된 뒤 통합 stack을 시작합니다.
+worker가 healthy 상태가 된 뒤 고정 통합 stack을 시작합니다.
 
 ```bash
 .venv/bin/python -m lab.operator_stack \
@@ -217,6 +222,84 @@ worker가 healthy 상태가 된 뒤 통합 stack을 시작합니다.
 Gemma는 `--agent gemma_4_vllm`과 해당 provider config를 사용합니다. launcher는
 외부 worker를 소유하지 않으므로 stack 종료 시에도 worker는 자동으로 종료되지
 않습니다.
+
+## 관리형 모드: browser에서 profile 전환
+
+관리형 mode는 worker를 미리 띄우지 않습니다. 대신 owner-private model registry가
+startup allowlist와 모든 private launch material을 연결합니다. 복사 가능한
+[예시 registry](operator-model-profiles.example.toml)는 deterministic,
+GPT-OSS vLLM, Gemma vLLM의 exact field 구성을 보여주지만 실제 path나 secret을
+포함하지 않아 그대로는 실행되지 않습니다. 실제 path를 채운 private 복사본은
+Git에 추가하지 않습니다.
+
+```toml
+schema_version = 1
+default_profile = "deterministic"
+
+[[profiles]]
+id = "deterministic"
+label = "Deterministic rules"
+agent = "deterministic"
+environment = "sandbox"
+
+[[profiles]]
+id = "gpt-oss-local"
+label = "GPT-OSS 20B · vLLM-Metal"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "/absolute/private/config/vllm-gpt-oss.toml"
+runtime_root = "/absolute/private/runtimes/vllm-metal"
+
+[[profiles]]
+id = "gemma4-local"
+label = "Gemma 4 E2B · vLLM-Metal"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "/absolute/private/config/vllm-gemma4.toml"
+runtime_root = "/absolute/private/runtimes/vllm-metal"
+chat_template = "/absolute/private/templates/gemma4.jinja"
+```
+
+registry는 exact schema만 허용합니다. GPT-OSS에는 `chat_template`을 쓸 수 없고
+Gemma에는 반드시 있어야 합니다. 각 `provider_config`는 앞 절의 strict
+`[vllm]` document이며 provider endpoint는 explicit
+`http://127.0.0.1:<port>`여야 합니다. worker port는 Target·Observer·Operator
+port와 달라야 하지만 한 번에 하나만 실행되므로 profile들이 같은 worker port를
+재사용할 수 있습니다.
+
+registry·provider config·chat template은 current-user `0600` regular file이고
+각 parent와 runtime root는 `0700` directory여야 합니다. runtime manifest까지
+preflight되므로 registry에 한 profile이라도 잘못된 path, runtime attestation,
+model/parser 조합이 있으면 public Operator socket을 열기 전에 전체 startup이
+실패합니다. 모든 profile의 worker token은 서로 다르고 stack의 Target·Observer·
+Operator token과도 달라야 합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack \
+  --model-profiles "/absolute/private/model-profiles.toml" \
+  --open-browser
+```
+
+관리형 명령에는 고정 `--agent`, `--env`, `--provider-config`,
+`--allow-experimental` option을 함께 주지 않습니다. `--target-port`,
+`--observer-port`, `--operator-port`, timeout과 state directory option은 그대로
+사용할 수 있습니다.
+
+launcher는 `default_profile`의 worker와 Target을 시작하고 readiness, Target
+handshake와 manifest를 확인한 뒤 통합 Operator 페이지 하나만 엽니다. browser가
+다른 profile을 요청하면 supervisor는 현재 대화와 telemetry를 안전하게 정리하고
+기존 Target·worker를 제한 시간 안에 종료한 뒤 새 worker·Target을 검증합니다.
+Operator는 supervisor와 같은 config fingerprint를 확인한 경우에만 새 Target
+client로 원자적으로 교체합니다.
+
+전환 중에는 화면의 handoff rail이 요청/갱신/완료/마지막 전환 시각, elapsed
+time, generation과 bounded 단계별 duration을 표시하고 새 대화를 잠급니다. 새
+profile 기동이 실패하면 이전 profile을 fresh worker·Target으로 복구합니다.
+복구 성공은 `failed_recovered`,
+기존 Target을 내리기 전 실패는 `failed`, 복구까지 실패한 사용 불가 상태는
+`failed_unavailable`입니다. 자동으로 다른 backend, model, context 또는 memory
+설정으로 fallback하지 않습니다. 자세한 단계와 종료 의미는
+[Local Operator stack 운영 가이드](local-operator-stack.md)를 따릅니다.
 
 Target 또는 in-process runner만 연결할 수도 있습니다.
 
