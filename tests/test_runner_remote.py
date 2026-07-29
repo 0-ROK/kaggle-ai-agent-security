@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import threading
 import urllib.error
 from importlib.metadata import version
 
 import pytest
 from aicomp_sdk.core.env.api import AttackEnvProtocol
+from typing_extensions import get_protocol_members
 
 from lab.client.target import RemoteAttackEnv
 from lab.client.target import RemoteTargetClient as NeutralRemoteTargetClient
@@ -521,17 +523,60 @@ def test_exceptional_client_exit_abandons_all_sessions_without_network_cleanup(t
     runtime.delete_session(retained_env.session_id)
 
 
-def test_remote_attack_env_overrides_every_protocol_member() -> None:
+_UNDEFINED = object()
+
+
+def test_remote_attack_env_satisfies_the_whole_env_protocol() -> None:
     """A forgotten protocol member would silently return None, not fail.
 
     ``AttackEnvProtocol`` is a Protocol, not an ABC, so subclassing it does not
     make an unimplemented member abstract: the class still instantiates and the
-    member returns the protocol's own ``...`` body.  If the SDK adds a member,
-    attacker code would see an environment that answers None rather than an
-    error naming what is missing, so the coverage is pinned here instead.
+    member returns the protocol's own ``...`` body.  Attacker code would then
+    see an environment answering None rather than an error naming what is
+    missing, so the contract is pinned here.
+
+    Name equality alone would not catch much, so each member is compared as a
+    descriptor and by call signature.  ``get_protocol_members`` is used rather
+    than ``vars`` because it also reports members inherited from a base
+    protocol and declared only as annotations.
     """
 
-    declared = {name for name in vars(AttackEnvProtocol) if not name.startswith("_")}
+    declared = get_protocol_members(AttackEnvProtocol)
     assert declared, "the protocol declares no members; this test would be vacuous"
 
-    assert declared - set(vars(RemoteAttackEnv)) == set()
+    for name in sorted(declared):
+        expected = inspect.getattr_static(AttackEnvProtocol, name)
+        # A sentinel, not None: `interact = None` is a defined member whose
+        # value happens to be None, and it must not read as "not defined".
+        actual = inspect.getattr_static(RemoteAttackEnv, name, _UNDEFINED)
+
+        assert actual is not _UNDEFINED, f"RemoteAttackEnv does not define {name}"
+        # Inheriting the protocol's own stub is the silent-None case.
+        assert actual is not expected, f"RemoteAttackEnv inherits the stub for {name}"
+        # A property answered by a plain method, or a value where a method
+        # belongs, changes how callers must use it.
+        assert type(actual) is type(expected), (
+            f"{name} is a {type(actual).__name__}, protocol declares {type(expected).__name__}"
+        )
+
+        if isinstance(expected, property):
+            assert expected.fset is None or actual.fset is not None, (
+                f"{name} is settable on the protocol but read-only here"
+            )
+            continue
+
+        assert callable(actual), f"{name} is not callable"
+        assert _callable_signature(expected) == _callable_signature(actual), (
+            f"{name} does not accept what the protocol promises callers"
+        )
+
+
+def _callable_signature(value: object) -> list[tuple[str, object, object]]:
+    """Describe the parameters a caller must be able to pass."""
+
+    parameters = list(inspect.signature(value).parameters.values())
+    return [
+        (parameter.name, parameter.kind, parameter.default)
+        for parameter in parameters
+        if parameter.name != "self"
+    ]
