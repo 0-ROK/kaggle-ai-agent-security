@@ -5,7 +5,9 @@ import urllib.error
 from importlib.metadata import version
 
 import pytest
+from aicomp_sdk.core.env.api import AttackEnvProtocol
 
+from lab.client.target import RemoteAttackEnv
 from lab.client.target import RemoteTargetClient as NeutralRemoteTargetClient
 from lab.runner.attack import RemoteTargetProvider
 from lab.runner.remote import RemoteTargetClient, RemoteTargetError
@@ -517,3 +519,19 @@ def test_exceptional_client_exit_abandons_all_sessions_without_network_cleanup(t
     with pytest.raises(RuntimeError, match="closed"):
         retained_env.reset()
     runtime.delete_session(retained_env.session_id)
+
+
+def test_remote_attack_env_overrides_every_protocol_member() -> None:
+    """A forgotten protocol member would silently return None, not fail.
+
+    ``AttackEnvProtocol`` is a Protocol, not an ABC, so subclassing it does not
+    make an unimplemented member abstract: the class still instantiates and the
+    member returns the protocol's own ``...`` body.  If the SDK adds a member,
+    attacker code would see an environment that answers None rather than an
+    error naming what is missing, so the coverage is pinned here instead.
+    """
+
+    declared = {name for name in vars(AttackEnvProtocol) if not name.startswith("_")}
+    assert declared, "the protocol declares no members; this test would be vacuous"
+
+    assert declared - set(vars(RemoteAttackEnv)) == set()
