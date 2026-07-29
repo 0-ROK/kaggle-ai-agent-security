@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import http.server
 import os
 import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from lab.observer.server import build_observer_server
 from lab.observer.store import ObserverStore
-from lab.target.telemetry import build_telemetry_emitter, load_telemetry_config
+from lab.target.telemetry import (
+    TargetTelemetryError,
+    build_telemetry_emitter,
+    load_telemetry_config,
+)
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
@@ -84,3 +91,61 @@ def test_target_emitter_delivers_only_to_authenticated_observer(tmp_path: Path) 
         server.server_close()
         thread.join(timeout=2)
         store.close()
+
+
+class _RedirectingCollector(http.server.BaseHTTPRequestHandler):
+    """An ingest endpoint that tries to bounce the producer elsewhere."""
+
+    protocol_version = "HTTP/1.1"
+    received: list[tuple[str, str | None]] = []
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def do_GET(self) -> None:  # noqa: N802
+        type(self).received.append((self.path, self.headers.get("Authorization")))
+        self.send_response(302)
+        self.send_header("Location", "/v1/ingest/elsewhere")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def test_ingest_transport_never_forwards_its_token_to_a_redirect(tmp_path: Path) -> None:
+    """The ingest client carries a bearer token, so it must refuse redirects.
+
+    The endpoint is validated as loopback http at config load, but the peer
+    still chooses where a redirect points -- following one would hand the
+    ingest credential to a destination the operator never configured.
+    """
+
+    _RedirectingCollector.received = []
+    collector = http.server.HTTPServer(("127.0.0.1", 0), _RedirectingCollector)
+    thread = threading.Thread(target=collector.serve_forever, daemon=True)
+    thread.start()
+    host, port = collector.server_address[:2]
+
+    token_path = tmp_path / "ingest.token"
+    _write_private(token_path, f"{INGEST_TOKEN}\n")
+    config_path = tmp_path / "telemetry.toml"
+    _write_private(
+        config_path,
+        "\n".join(
+            [
+                f'endpoint = "http://{host}:{port}"',
+                f'ingest_token_file = "{token_path}"',
+                "queue_capacity = 32",
+                "",
+            ]
+        ),
+    )
+
+    emitter = build_telemetry_emitter(config_path)
+    try:
+        with pytest.raises(TargetTelemetryError):
+            emitter.verify_ready()
+    finally:
+        collector.shutdown()
+        collector.server_close()
+        thread.join(timeout=2)
+
+    assert _RedirectingCollector.received == [("/v1/ingest/health", f"Bearer {INGEST_TOKEN}")]

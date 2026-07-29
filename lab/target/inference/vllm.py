@@ -22,6 +22,7 @@ from typing import Any, Final
 
 from aicomp_sdk.agents import HFBackendConfig, HFGenerationRequest, HFGenerationResponse
 
+from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
@@ -84,13 +85,6 @@ class VllmBackendError(RuntimeError):
     def __init__(self, message: str, *, code: str = "vllm_backend_error") -> None:
         super().__init__(message)
         self.code = code
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Do not forward the local bearer token to a redirect target."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 def _nonempty_string(value: Any, *, name: str, pattern: re.Pattern[str] | None = None) -> str:
@@ -321,10 +315,7 @@ class VllmOpenAIChatBackend:
         # Read the protected file at process startup, rather than accepting an
         # ambient token.  The value stays private and never enters provenance.
         self._token = resolve_token(provider.token_file)
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        )
+        self._opener = build_local_opener()
 
     def verify_ready(self) -> None:
         """Fail closed unless the local worker advertises the configured model."""

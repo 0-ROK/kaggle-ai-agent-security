@@ -9,6 +9,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 
+from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
@@ -25,13 +26,6 @@ _MAX_IDENTIFIER_CHARS: Final[int] = 128
 
 class ObserverReaderError(LabError):
     """A safe Observer reader transport or response error."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Reject redirects before urllib can forward the reader credential."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 def _reader_error(status: int, code: str, message: str) -> ObserverReaderError:
@@ -92,10 +86,7 @@ class ObserverReaderClient:
         self._token = validate_token(token)
         self._timeout_s = float(timeout_s)
         self._max_response_bytes = max_response_bytes
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        )
+        self._opener = build_local_opener()
 
     @property
     def base_url(self) -> str:

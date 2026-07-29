@@ -26,6 +26,7 @@ from aicomp_sdk.core.env.api import (
     validate_interact_args,
 )
 
+from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     PROTOCOL_NAME,
@@ -48,13 +49,6 @@ _RESET_VALUE_TUPLE: Final[str] = "tuple"
 
 class RemoteTargetError(LabError):
     """A structured target-service, transport, or protocol error."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Reject redirects so a bearer token is never forwarded to another URL."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 def _remote_error(status: int, code: str, message: str) -> RemoteTargetError:
@@ -234,12 +228,7 @@ class RemoteTargetClient:
         self._insecure_loopback = insecure_loopback
         self._timeout_s = float(timeout_s)
         self._max_response_bytes = max_response_bytes
-        # Ignore ambient proxy variables.  The token should travel only to the
-        # explicitly configured target, even on a machine with a proxy set.
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        )
+        self._opener = build_local_opener()
         self._sessions: weakref.WeakSet[RemoteAttackEnv] = weakref.WeakSet()
         self._closed = False
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import MAX_RESPONSE_BYTES, is_loopback_host, resolve_token
 from lab.telemetry import AsyncTelemetryEmitter, TelemetryEvent
 
@@ -77,7 +78,7 @@ class HttpObserverTransport:
             raise TypeError("config must be a TargetTelemetryConfig")
         self._endpoint = config.endpoint
         self._token = resolve_token(config.ingest_token_file)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = build_local_opener()
 
     def verify_ready(self) -> None:
         response = self._request("GET", "/v1/ingest/health")

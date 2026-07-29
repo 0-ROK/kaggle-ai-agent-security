@@ -29,6 +29,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Final, TextIO
 
+from lab.shared.httpclient import build_local_opener
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     PROTOCOL_NAME,
@@ -88,20 +89,6 @@ class _ReadinessPending(Exception):
 
 class _StopRequested(Exception):
     """Internal signal used to unwind startup after SIGINT or SIGTERM."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never forward a local bearer credential to a redirect target."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
-
-
-def _new_opener() -> Any:
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirect(),
-    )
 
 
 def _default_signal_sender(process: Any, signum: int) -> None:
@@ -301,7 +288,7 @@ class RuntimeDeps:
     """Injectable side-effect boundary used by unit and lifecycle tests."""
 
     popen_factory: Callable[..., Any] = subprocess.Popen
-    opener: Any = field(default_factory=_new_opener)
+    opener: Any = field(default_factory=build_local_opener)
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     browser_open: Callable[[str], bool] = lambda url: webbrowser.open(url, new=2)
