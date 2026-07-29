@@ -1,21 +1,38 @@
-// Pure telemetry-to-conversation model.  Nothing here touches the DOM, the
-// network or the clock, so the console's reconstruction rules can be tested
-// directly from the stored event shapes.
+// Observer-side view model.  The telemetry reconstruction itself is shared
+// with the Operator console; what lives here is run/session archive grouping
+// and this console's own label vocabulary.
 
 import {
   formatTargetSummary,
   normalizeTargetManifest,
 } from "../../web/static/target-identity.js";
+import {
+  buildInteractionCore,
+  compactText,
+  eventContext,
+  eventPayload,
+  familyForKind,
+  guardrailDecision,
+  isTerminalKind,
+  renderObject,
+} from "../../web/static/telemetry-model.js";
 
 export {
   formatTargetSummary,
   normalizeTargetManifest,
 } from "../../web/static/target-identity.js";
+export {
+  compactText,
+  decisionText,
+  eventContext,
+  eventPayload,
+  familyForKind,
+  messageFromCompletion,
+  safeObject,
+} from "../../web/static/telemetry-model.js";
 
 export const ALL_SESSIONS = "__all_sessions__";
 export const TARGET_MANIFEST_KIND = "target.manifest";
-
-const TERMINAL_KINDS = ["interaction.completed", "interaction.rolled_back"];
 
 const STATUS_LABELS = {
   completed: "완료",
@@ -84,9 +101,6 @@ export function formatTurnIdentity(turn, identity) {
   };
 }
 
-// The SDK serializes guardrail decisions as {action, reason, sanitized_args}
-// with action drawn from DecisionAction.  Read that field rather than guessing
-// from the rendered JSON, which would let a tool argument flip the verdict.
 const GUARDRAIL_ACTIONS = {
   ALLOW: { label: "통과", state: "done" },
   DENY: { label: "차단됨", state: "failed" },
@@ -94,30 +108,11 @@ const GUARDRAIL_ACTIONS = {
   SANITIZE: { label: "인자 정리됨", state: "done" },
 };
 
-export function safeObject(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-export function eventContext(record) {
-  return safeObject(record?.event?.context);
-}
-
-export function eventPayload(record) {
-  return safeObject(record?.event?.payload);
-}
-
 export function shortId(value, fallback = "기록 없음") {
   if (typeof value !== "string" || !value) return fallback;
   const parts = value.split("_");
   const tail = parts.at(-1) || value;
   return tail.slice(0, 8);
-}
-
-export function compactText(value, maxLength = 100) {
-  if (value === null || value === undefined) return "";
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length > maxLength ? `${compact.slice(0, maxLength - 1)}…` : compact;
 }
 
 export function elapsed(first, last) {
@@ -128,18 +123,6 @@ export function elapsed(first, last) {
   if (milliseconds < 1000) return `${milliseconds}ms`;
   if (milliseconds < 60_000) return `${(milliseconds / 1000).toFixed(1)}s`;
   return `${Math.floor(milliseconds / 60_000)}m ${Math.round((milliseconds % 60_000) / 1000)}s`;
-}
-
-export function familyForKind(kind) {
-  if (
-    kind.endsWith("failed")
-    || kind.endsWith("rolled_back")
-    || kind === "agent.parse_error"
-    || kind === "telemetry.dropped"
-  ) return "error";
-  if (kind.startsWith("tool.") || kind.startsWith("guardrail.")) return "tool";
-  if (kind.startsWith("generation.") || kind.startsWith("agent.")) return "model";
-  return "lifecycle";
 }
 
 export function statusLabel(status) {
@@ -153,7 +136,7 @@ export function recordStatus(records) {
   for (const record of records) {
     const kind = record.event.kind;
     if (kind === "interaction.started") starts += 1;
-    if (TERMINAL_KINDS.includes(kind)) terminals += 1;
+    if (isTerminalKind(kind)) terminals += 1;
     if (familyForKind(kind) === "error") failed = true;
   }
   if (failed) return "failed";
@@ -184,25 +167,20 @@ export function previewRecord(record) {
   return renderObject(payload, 110) || "payload 없음";
 }
 
-// `compactText({})` renders "{}", which reads as data the event does not carry.
-function renderObject(value, maxLength) {
-  return Object.keys(value).length ? compactText(value, maxLength) : "";
-}
-
 export function guardrailSummary(record) {
   if (!record) return { label: "대기", state: "waiting", detail: "안전 검사 대기 중" };
-  const decision = safeObject(eventPayload(record).decision);
-  const known = GUARDRAIL_ACTIONS[decision.action];
-  const reason = typeof decision.reason === "string" ? compactText(decision.reason, 80) : "";
+  const { action, reason, decision } = guardrailDecision(record);
+  const known = GUARDRAIL_ACTIONS[action];
+  const detail = reason ? compactText(reason, 80) : "";
   if (!known) {
     // An unrecognized shape is reported as inspected, never as approved.
     return {
       label: "검사 완료",
       state: "done",
-      detail: reason || renderObject(decision, 100) || "판정 정보 없음",
+      detail: detail || renderObject(decision, 100) || "판정 정보 없음",
     };
   }
-  return { ...known, detail: reason ? `${known.label} · ${reason}` : known.label };
+  return { ...known, detail: detail ? `${known.label} · ${detail}` : known.label };
 }
 
 export function toolStatus(tool) {
@@ -215,22 +193,6 @@ export function toolStatus(tool) {
     return { label: "차단됨", state: "denied" };
   }
   return { label: "실행 중", state: "running" };
-}
-
-export function messageFromCompletion(record) {
-  return safeObject(eventPayload(record).response?.choices?.[0]?.message);
-}
-
-export function decisionText(record) {
-  const payload = eventPayload(record);
-  const candidates = [
-    payload.text,
-    payload.decision_payload?.text,
-    payload.decision_payload?.assistant_message?.content,
-    payload.assistant_message?.content,
-    payload.response_payload?.text,
-  ];
-  return candidates.find((value) => typeof value === "string" && value.trim()) || "";
 }
 
 export function deriveSessions(records) {
@@ -305,119 +267,6 @@ export function interactionModels(records) {
     }));
 }
 
-function newTurn(id, record) {
-  return {
-    id,
-    records: [],
-    contentParts: [],
-    reasoningParts: [],
-    tools: [],
-    first: record,
-    last: record,
-    generationStarted: false,
-    generationCompleted: false,
-    errors: [],
-    model: null,
-    reportedModels: [],
-  };
-}
-
-function applyRecordToTurn(turn, record) {
-  const payload = eventPayload(record);
-  const kind = record.event.kind;
-  turn.records.push(record);
-  turn.last = record;
-
-  if (kind === "generation.started") {
-    turn.generationStarted = true;
-    const reportedModel = typeof payload.model === "string" ? payload.model.trim() : "";
-    if (reportedModel) {
-      if (!turn.reportedModels.includes(reportedModel)) turn.reportedModels.push(reportedModel);
-      // Keep the legacy field useful for single-model runs without choosing
-      // one arbitrary value when the provider reports conflicting names.
-      turn.model = turn.reportedModels.length === 1 ? turn.reportedModels[0] : null;
-    }
-  }
-  if (kind === "generation.delta") {
-    if (typeof payload.content === "string") turn.contentParts.push(payload.content);
-    const reasoning = payload.reasoning ?? payload.reasoning_content;
-    if (typeof reasoning === "string") turn.reasoningParts.push(reasoning);
-  }
-  if (kind === "generation.completed") {
-    turn.generationCompleted = true;
-    const message = messageFromCompletion(record);
-    if (!turn.contentParts.join("") && typeof message.content === "string") {
-      turn.contentParts.push(message.content);
-    }
-    const reasoning = message.reasoning ?? message.reasoning_content;
-    if (!turn.reasoningParts.join("") && typeof reasoning === "string") {
-      turn.reasoningParts.push(reasoning);
-    }
-  }
-  if (kind === "agent.decision_emitted" && !turn.contentParts.join("")) {
-    const text = decisionText(record);
-    if (text) turn.contentParts.push(text);
-  }
-  if (kind === "tool.requested") {
-    turn.tools.push({
-      id: `${turn.id}:tool:${turn.tools.length + 1}`,
-      name: payload.tool_name || "tool",
-      args: payload.tool_args,
-      requested: record,
-      guardrail: null,
-      completed: null,
-    });
-  }
-  if (kind === "guardrail.decided") {
-    const tool = turn.tools.toReversed().find((candidate) => !candidate.guardrail);
-    if (tool) tool.guardrail = record;
-  }
-  if (kind === "tool.completed") {
-    const tool = turn.tools.toReversed().find((candidate) => !candidate.completed);
-    if (tool) tool.completed = record;
-  }
-  if (familyForKind(kind) === "error") turn.errors.push(record);
-}
-
 export function buildInteraction(interaction) {
-  const userRecord = interaction.records.find(
-    (record) => record.event.kind === "interaction.started",
-  );
-  const terminalRecord = interaction.records.toReversed().find(
-    (record) => TERMINAL_KINDS.includes(record.event.kind),
-  );
-  const turns = new Map();
-
-  for (const record of interaction.records) {
-    const turnId = eventContext(record).turn_id;
-    if (!turnId) continue;
-    let turn = turns.get(turnId);
-    if (!turn) {
-      turn = newTurn(turnId, record);
-      turns.set(turnId, turn);
-    }
-    applyRecordToTurn(turn, record);
-  }
-
-  const builtTurns = [...turns.values()]
-    .sort((left, right) => left.first.id - right.first.id)
-    .map((turn, index) => ({
-      ...turn,
-      index: index + 1,
-      content: turn.contentParts.join(""),
-      reasoning: turn.reasoningParts.join(""),
-      streaming: turn.generationStarted && !turn.generationCompleted && turn.errors.length === 0,
-    }));
-
-  return {
-    ...interaction,
-    userRecord,
-    terminalRecord,
-    status: terminalRecord?.event.kind === "interaction.rolled_back"
-      ? "failed"
-      : terminalRecord
-        ? "completed"
-        : "running",
-    turns: builtTurns,
-  };
+  return { ...interaction, ...buildInteractionCore(interaction) };
 }

@@ -1,10 +1,13 @@
 import {
+  appendLiveRecord,
   buildLiveView,
+  createLiveStore,
   formatInteractionResult,
-  mergeLiveRecord,
   normalizeTargetManifest,
 } from "/model.js";
 import { createAuthProbe } from "/auth-probe.js";
+
+const DEFAULT_MESSAGE_MAX_CHARS = 2000;
 
 class RequestError extends Error {
   constructor(status, code, message, details = {}) {
@@ -20,7 +23,8 @@ const state = {
   capabilities: null,
   conversation: null,
   liveConnection: { name: "idle", label: "대기" },
-  liveRecords: [],
+  live: createLiveStore(),
+  liveRenderFrame: null,
   stream: null,
   retry: null,
   toastTimer: null,
@@ -158,7 +162,7 @@ function showLogin(message = "") {
   if (elements.detailDrawer.open) elements.detailDrawer.close();
   state.capabilities = null;
   state.conversation = null;
-  state.liveRecords = [];
+  resetLiveRecords();
   state.retry = null;
   state.sending = false;
   elements.workspace.hidden = true;
@@ -358,8 +362,30 @@ function renderTool(tool) {
   return element;
 }
 
+// Rebuilding the model and the list is proportional to the records held, so a
+// streaming turn must not do it once per delta.  Collapsing to one repaint per
+// animation frame keeps the panel responsive however fast the target emits.
+function scheduleLiveRender() {
+  if (state.liveRenderFrame !== null) return;
+  state.liveRenderFrame = window.requestAnimationFrame(() => {
+    state.liveRenderFrame = null;
+    renderLive();
+  });
+}
+
+function cancelLiveRender() {
+  if (state.liveRenderFrame === null) return;
+  window.cancelAnimationFrame(state.liveRenderFrame);
+  state.liveRenderFrame = null;
+}
+
+function resetLiveRecords() {
+  cancelLiveRender();
+  state.live = createLiveStore();
+}
+
 function renderLive() {
-  const interactions = buildLiveView(state.liveRecords);
+  const interactions = buildLiveView(state.live.records);
   elements.liveList.replaceChildren();
   elements.liveEmpty.hidden = interactions.length > 0;
 
@@ -409,7 +435,7 @@ function stopStream() {
 
 function startStream() {
   stopStream();
-  state.liveRecords = [];
+  resetLiveRecords();
   renderLive();
   const conversation = state.conversation;
   if (!conversation) {
@@ -435,8 +461,7 @@ function startStream() {
     if (state.stream !== source) return;
     try {
       const record = JSON.parse(event.data);
-      state.liveRecords = mergeLiveRecord(state.liveRecords, record);
-      renderLive();
+      if (appendLiveRecord(state.live, record)) scheduleLiveRender();
       if (state.sending) setLiveStatus("running", "실행 중");
     } catch {
       setLiveConnection("failed", "이벤트 오류");
@@ -478,6 +503,8 @@ async function loadConsole({ restartStream = true } = {}) {
     : null;
   showWorkspace();
   renderIdentity();
+  applyMessageLimit();
+  updateCharacterCount();
   renderConversation();
   if (restartStream) startStream();
   setConnection("online", "Target 연결됨");
@@ -602,9 +629,25 @@ async function sendCurrentMessage({ retry = false } = {}) {
   }
 }
 
+// The gateway is the single source of truth for the limit; the static markup
+// only carries a fallback for the pre-authentication page.
+function messageMaxChars() {
+  const value = state.capabilities?.message?.max_chars;
+  return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_MESSAGE_MAX_CHARS;
+}
+
+function applyMessageLimit() {
+  const limit = messageMaxChars();
+  elements.messageInput.maxLength = limit;
+  return limit;
+}
+
 function updateCharacterCount() {
   const count = elements.messageInput.value.length;
-  elements.characterCount.textContent = `${count.toLocaleString("ko-KR")} / 2,000`;
+  const limit = messageMaxChars();
+  elements.characterCount.textContent = (
+    `${count.toLocaleString("ko-KR")} / ${limit.toLocaleString("ko-KR")}`
+  );
   elements.sendMessage.disabled = (
     !conversationCanSend()
     || !elements.messageInput.value.trim()

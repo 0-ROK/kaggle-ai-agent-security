@@ -18,8 +18,8 @@ from typing import Any, Protocol
 from lab.shared.protocol import MAX_RESPONSE_BYTES, LabError, encode_json_object
 
 _MAX_SEED = 2**31
-_MAX_CLIENT_MESSAGE_ID_CHARS = 128
-_MAX_USER_MESSAGE_CHARS = 2_000
+MAX_CLIENT_MESSAGE_ID_CHARS = 128
+MAX_USER_MESSAGE_CHARS = 2_000
 _CLEANUP_TIMEOUT_S = 1.0
 # Deferred disposal records a policy, not a mode.  The mode a conversation
 # needs can only be known once its in-flight attempt has settled, because an
@@ -594,7 +594,7 @@ def _client_message_id(value: Any) -> str:
     if (
         type(value) is not str
         or not value
-        or len(value) > _MAX_CLIENT_MESSAGE_ID_CHARS
+        or len(value) > MAX_CLIENT_MESSAGE_ID_CHARS
         or not value.isascii()
     ):
         raise OperatorError(
@@ -620,8 +620,12 @@ def _user_message(value: Any) -> str:
         raise OperatorError(400, "invalid_message", "message content must be a string")
     if not value.strip():
         raise OperatorError(400, "empty_message", "message content must not be blank")
-    if len(value) > _MAX_USER_MESSAGE_CHARS:
-        raise OperatorError(400, "message_too_long", "message content exceeds 2000 characters")
+    if len(value) > MAX_USER_MESSAGE_CHARS:
+        raise OperatorError(
+            400,
+            "message_too_long",
+            f"message content exceeds {MAX_USER_MESSAGE_CHARS} characters",
+        )
     return value
 
 

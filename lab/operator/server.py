@@ -35,13 +35,16 @@ from lab.shared.protocol import (
     validate_token,
 )
 
-from .service import OperatorError, OperatorService
+from .service import (
+    MAX_CLIENT_MESSAGE_ID_CHARS,
+    MAX_USER_MESSAGE_CHARS,
+    OperatorError,
+    OperatorService,
+)
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _OPERATOR_COOKIE: Final[str] = "aicomp_operator_session"
 _SESSION_TTL_S: Final[int] = 8 * 60 * 60
-_MAX_MESSAGE_CHARS: Final[int] = 2_000
-_MAX_CLIENT_MESSAGE_ID_CHARS: Final[int] = 128
 _CONVERSATION_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
 _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
@@ -52,6 +55,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
     "/model.js": ("model.js", "text/javascript; charset=utf-8"),
     "/web/static/target-identity.js": (
         "../../web/static/target-identity.js",
+        "text/javascript; charset=utf-8",
+    ),
+    "/web/static/telemetry-model.js": (
+        "../../web/static/telemetry-model.js",
         "text/javascript; charset=utf-8",
     ),
 }
@@ -147,7 +154,7 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         return {
             "target": {"manifest": copy.deepcopy(self.target_manifest)},
             "live": {"configured": self.reader_client is not None},
-            "message": {"max_chars": _MAX_MESSAGE_CHARS},
+            "message": {"max_chars": MAX_USER_MESSAGE_CHARS},
         }
 
     def create_operator_session(self) -> tuple[str, str]:
@@ -482,7 +489,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         retry = request.get("retry", False)
         if (
             not client_message_id
-            or len(client_message_id) > _MAX_CLIENT_MESSAGE_ID_CHARS
+            or len(client_message_id) > MAX_CLIENT_MESSAGE_ID_CHARS
             or not client_message_id.isascii()
         ):
             raise OperatorError(
@@ -490,11 +497,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 "invalid_client_message_id",
                 "client_message_id is invalid",
             )
-        if len(content) > _MAX_MESSAGE_CHARS:
+        if len(content) > MAX_USER_MESSAGE_CHARS:
             raise OperatorError(
                 400,
                 "message_too_long",
-                "message content exceeds 2000 characters",
+                f"message content exceeds {MAX_USER_MESSAGE_CHARS} characters",
             )
         if not content.strip():
             raise OperatorError(400, "invalid_message", "message content must not be blank")

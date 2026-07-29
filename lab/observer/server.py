@@ -52,6 +52,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
         "../../web/static/target-identity.js",
         "text/javascript; charset=utf-8",
     ),
+    "/web/static/telemetry-model.js": (
+        "../../web/static/telemetry-model.js",
+        "text/javascript; charset=utf-8",
+    ),
 }
 
 

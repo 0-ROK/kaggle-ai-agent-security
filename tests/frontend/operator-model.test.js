@@ -2,13 +2,26 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  appendLiveRecord,
   buildLiveView,
+  createLiveStore,
   eventContext,
   eventPayload,
   formatInteractionResult,
-  mergeLiveRecord,
   safeObject,
 } from "../../lab/operator/static/model.js";
+
+// The console appends into a live store; these helpers keep the ordering and
+// rejection assertions readable without reintroducing a value-returning merge.
+function storeOf(...records) {
+  const store = createLiveStore();
+  for (const item of records) appendLiveRecord(store, item);
+  return store;
+}
+
+function idsOf(store) {
+  return store.records.map((item) => item.id);
+}
 
 const RUN = "run_operator";
 const SESSION = "session_operator";
@@ -37,7 +50,7 @@ function record(id, kind, payload = {}, context = {}) {
 }
 
 describe("operator live telemetry reducer", () => {
-  it("merges valid records by stable identity without mutating the input", () => {
+  it("appends valid records by stable identity, ordered and deduplicated", () => {
     const first = record(2, "generation.delta", { content: "둘" });
     const earlier = {
       ...record(1, "generation.delta", { content: "하나" }),
@@ -46,46 +59,40 @@ describe("operator live telemetry reducer", () => {
         event_id: "",
       },
     };
-    const original = [first];
 
-    const sorted = mergeLiveRecord(original, earlier);
-    assert.deepEqual(sorted.map((item) => item.id), [1, 2]);
-    assert.deepEqual(original, [first]);
-    assert.deepEqual(mergeLiveRecord(sorted, first), sorted);
-    assert.deepEqual(mergeLiveRecord("not-an-array", first), [first]);
-    assert.deepEqual(mergeLiveRecord(sorted, { id: 3, event: [] }), sorted);
-    assert.deepEqual(mergeLiveRecord(sorted, { id: 0, event: {} }), sorted);
+    // An out-of-order arrival is placed, not appended.
+    const store = storeOf(first, earlier);
+    assert.deepEqual(idsOf(store), [1, 2]);
 
-    const withoutRows = mergeLiveRecord([], {
+    // Re-delivery and malformed records are rejected without touching the store.
+    assert.equal(appendLiveRecord(store, first), false);
+    assert.equal(appendLiveRecord(store, { id: 3, event: [] }), false);
+    assert.equal(appendLiveRecord(store, { id: 0, event: {} }), false);
+    assert.deepEqual(idsOf(store), [1, 2]);
+
+    // A record identified only by event_id still orders by producer sequence.
+    const withoutRow = {
       event: {
         ...record(3, "generation.delta").event,
         event_id: "event_without_row",
       },
-    });
-    assert.equal(withoutRows.length, 1);
+    };
     const withRow = record(4, "generation.delta");
-    assert.equal(mergeLiveRecord(withoutRows, withRow)[0], withoutRows[0]);
-    assert.equal(mergeLiveRecord([withRow], withoutRows[0])[0], withoutRows[0]);
+    assert.equal(storeOf(withoutRow, withRow).records[0], withoutRow);
+    assert.equal(storeOf(withRow, withoutRow).records[0], withoutRow);
 
-    const missingSequenceLater = {
-      ...record(8, "generation.delta"),
-      event: { ...record(8, "generation.delta").event, sequence: null },
-    };
-    const missingSequenceEarlier = {
-      ...record(7, "generation.delta"),
-      event: { ...record(7, "generation.delta").event, sequence: null },
-    };
-    assert.deepEqual(
-      mergeLiveRecord([missingSequenceLater], missingSequenceEarlier).map((item) => item.id),
-      [7, 8],
-    );
-    const noSequenceOrRow = {
+    // Without a producer sequence the row id breaks the tie.
+    const withoutSequence = (id) => ({
+      ...record(id, "generation.delta"),
+      event: { ...record(id, "generation.delta").event, sequence: null },
+    });
+    assert.deepEqual(idsOf(storeOf(withoutSequence(8), withoutSequence(7))), [7, 8]);
+
+    // With neither ordering key the record keeps arrival order at the end.
+    const unordered = {
       event: { ...record(9, "generation.delta").event, sequence: null },
     };
-    assert.equal(
-      mergeLiveRecord([missingSequenceEarlier], noSequenceOrRow).at(-1),
-      noSequenceOrRow,
-    );
+    assert.equal(storeOf(withoutSequence(7), unordered).records.at(-1), unordered);
   });
 
   it("uses producer sequence for out-of-order completion, deltas, and tool stages", () => {
@@ -105,9 +112,9 @@ describe("operator live telemetry reducer", () => {
       sequenced(7, 1, "generation.started"),
     ];
 
-    const merged = records.reduce((current, item) => mergeLiveRecord(current, item), []);
+    const merged = storeOf(...records);
     assert.deepEqual(
-      merged.map((item) => item.event.sequence),
+      merged.records.map((item) => item.event.sequence),
       [1, 2, 3, 4, 5, 6, 7],
     );
     const [interaction] = buildLiveView(records);
