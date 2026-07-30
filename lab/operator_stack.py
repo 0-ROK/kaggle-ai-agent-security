@@ -420,9 +420,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model-profiles",
         type=Path,
-        help=(
-            "override the owner-private managed profile TOML used for browser model switching"
-        ),
+        help=("override the owner-private managed profile TOML used for browser model switching"),
     )
     parser.add_argument(
         "--fixed-model",
@@ -488,9 +486,7 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
         or args.provider_config is not None
         or args.allow_experimental
     )
-    if args.model_profiles is not None and (
-        args.fixed_model or fixed_selector_supplied
-    ):
+    if args.model_profiles is not None and (args.fixed_model or fixed_selector_supplied):
         raise StackError(
             "--model-profiles cannot be combined with --fixed-model or fixed "
             "agent, environment, provider, or experimental options"
@@ -502,9 +498,7 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
         None
         if fixed_mode
         else _absolute_path(
-            DEFAULT_MODEL_PROFILES_PATH
-            if args.model_profiles is None
-            else args.model_profiles
+            DEFAULT_MODEL_PROFILES_PATH if args.model_profiles is None else args.model_profiles
         )
     )
     is_vllm = agent.endswith("_vllm")
