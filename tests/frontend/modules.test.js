@@ -273,6 +273,85 @@ describe("console module census", () => {
     assert.doesNotMatch(styles, /\.conversation-latest\s*\{[^}]*bottom:\s*(?:96|105)px/s);
   });
 
+  it("keeps handoff status compact and moves detail into one shared drawer", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const bar = sourceBetween(
+      markup,
+      '<section class="handoff-rail handoff-bar"',
+      '<header class="target-header"',
+    );
+    const drawer = sourceBetween(
+      markup,
+      '<dialog class="side-drawer detail-drawer"',
+      '<div class="toast"',
+    );
+    const render = sourceBetween(
+      controller,
+      "function renderModelControl(",
+      "function scheduleModelPolling(",
+    );
+    const drawerHelpers = sourceBetween(
+      controller,
+      "function openDrawer(",
+      "elements.loginForm.addEventListener(",
+    );
+
+    assert.match(
+      bar,
+      /id="open-handoff-detail"[^>]*aria-haspopup="dialog"[^>]*aria-controls="detail-drawer"/,
+    );
+    for (const id of [
+      "handoff-from",
+      "handoff-phase",
+      "handoff-to",
+      "model-profile",
+      "request-model-switch",
+      "handoff-status",
+    ]) {
+      assert.match(bar, new RegExp(`id="${id}"`));
+    }
+    assert.match(bar, /class="handoff-compact-meta"/);
+    assert.match(bar, /id="handoff-status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+    assert.doesNotMatch(bar, /id="handoff-timing"/);
+    assert.doesNotMatch(bar, /id="handoff-stage-list"/);
+
+    assert.match(drawer, /id="drawer-title"[^>]*tabindex="-1"/);
+    assert.match(drawer, /id="handoff-detail-panel"[^>]*data-drawer-panel="handoff"/);
+    assert.match(drawer, /id="environment-detail-panel"[^>]*data-drawer-panel="environment"/);
+    assert.match(drawer, /id="handoff-timing"/);
+    assert.match(drawer, /id="handoff-stage-list"/);
+    assert.equal([...markup.matchAll(/id="handoff-timing"/g)].length, 1);
+
+    assert.match(render, /handoffOutcome\(control\)/);
+    assert.match(render, /renderHandoffStatus\(control,\s*outcome\)/);
+    assert.match(render, /modelHandoff\.dataset\.state = outcome\.state/);
+    assert.match(
+      render,
+      /transitionBusy && transition\.stages\.length > 0[\s\S]*progress\.currentStageLabel[\s\S]*outcome\.label/,
+    );
+    assert.doesNotMatch(render, /openDrawer\(/);
+    assert.match(controller, /detailDrawerTransition\(/);
+    assert.match(controller, /handoffDrawerAutoOpen\(/);
+    assert.match(drawerHelpers, /elements\.drawerTitle\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+    assert.match(drawerHelpers, /state\.handoffViewport\.followLatest/);
+    assert.doesNotMatch(drawerHelpers, /handoffRows\.clear\(\)/);
+    assert.doesNotMatch(drawerHelpers, /handoffViewport\s*=\s*\{/);
+    assert.match(
+      controller,
+      /closeDrawer\(\{\s*restoreFocus:\s*false\s*\}\)/,
+    );
+    assert.match(controller, /createElement\("time",/);
+    assert.match(controller, /\.dateTime = info\.iso/);
+    assert.match(styles, /\.handoff-bar\s*\{[^}]*height:/s);
+    assert.match(styles, /\.side-drawer\[open\]\s*\{[^}]*display:\s*grid/s);
+    assert.match(styles, /\.drawer-panel\s*\{[^}]*overflow:\s*auto/s);
+  });
+
   it("continues only an eligible exact archive scope behind the auth epoch", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const controller = await readFile(new URL("app.js", operator.url), "utf8");

@@ -65,6 +65,10 @@ import {
   restoreConversationAnchor,
   startContinuationPrefixScan,
 } from "/conversation-timeline.js";
+import {
+  detailDrawerTransition,
+  handoffDrawerAutoOpen,
+} from "/operator-view-state.js";
 
 const DEFAULT_MESSAGE_MAX_CHARS = 2000;
 const RUN_PAGE_LIMIT = 30;
@@ -156,6 +160,12 @@ const state = {
   modelSwitchUncertainAttempt: null,
   modelSwitchObservedOperationId: "",
   modelSwitchSubmitInFlight: false,
+  handoffDrawer: {
+    operationId: "",
+    dismissedOperationId: "",
+  },
+  drawerView: null,
+  drawerReturnFocus: null,
   modelPollTimer: null,
   modelRequestInFlight: false,
   modelFreshnessTimer: null,
@@ -196,8 +206,11 @@ const elements = {
   handoffLatest: $("#handoff-latest"),
   handoffStageList: $("#handoff-stage-list"),
   handoffTo: $("#handoff-to"),
+  handoffHistoryFrom: $("#handoff-history-from"),
+  handoffHistoryTo: $("#handoff-history-to"),
   modelProfile: $("#model-profile"),
   requestModelSwitch: $("#request-model-switch"),
+  openHandoffDetail: $("#open-handoff-detail"),
   handoffStatus: $("#handoff-status"),
   conversationTitle: $("#conversation-title"),
   conversationState: $("#conversation-state"),
@@ -264,12 +277,20 @@ const elements = {
   cancelModelSwitch: $("#cancel-model-switch"),
   confirmModelSwitch: $("#confirm-model-switch"),
   detailDrawer: $("#detail-drawer"),
+  drawerKicker: $("#drawer-kicker"),
+  drawerTitle: $("#drawer-title"),
+  handoffDetailPanel: $("#handoff-detail-panel"),
+  environmentDetailPanel: $("#environment-detail-panel"),
   closeDetail: $("#close-detail"),
   copyDetail: $("#copy-detail"),
   detailJson: $("#detail-json"),
   toast: $("#toast"),
 };
 elements.loginSubmit = elements.loginForm.querySelector('button[type="submit"]');
+elements.handoffCompactFields = Object.fromEntries(
+  [...elements.modelHandoff.querySelectorAll("[data-handoff-compact]")]
+    .map((field) => [field.dataset.handoffCompact, field]),
+);
 elements.handoffFields = Object.fromEntries(
   [...elements.handoffTiming.querySelectorAll("[data-handoff-field]")]
     .map((field) => [field.dataset.handoffField, field]),
@@ -296,6 +317,10 @@ elements.handoffRecovery = elements.handoffTiming.querySelector(
 );
 elements.handoffCodes = elements.handoffTiming.querySelector(
   '[data-handoff-role="codes"]',
+);
+elements.handoffHistoryLabels = Object.fromEntries(
+  [...elements.handoffDetailPanel.querySelectorAll("[data-handoff-history-label]")]
+    .map((field) => [field.dataset.handoffHistoryLabel, field]),
 );
 
 function createElement(tag, className, text) {
@@ -422,6 +447,10 @@ function advanceAuthEpoch() {
   state.modelSwitchUncertainAttempt = null;
   state.modelSwitchObservedOperationId = "";
   state.modelSwitchSubmitInFlight = false;
+  state.handoffDrawer = handoffDrawerAutoOpen(
+    state.handoffDrawer,
+    { type: "reset" },
+  ).state;
   state.modelRequestInFlight = false;
   state.continuationAttempt = null;
   authProbe.resetThrottle();
@@ -497,7 +526,8 @@ function showLogin(message = "") {
   window.clearTimeout(state.toastTimer);
   state.toastTimer = null;
   elements.toast.hidden = true;
-  for (const dialog of [elements.newDialog, elements.modelDialog, elements.detailDrawer]) {
+  closeDrawer({ restoreFocus: false });
+  for (const dialog of [elements.newDialog, elements.modelDialog]) {
     if (dialog.open) dialog.close();
   }
   state.capabilities = null;
@@ -2126,14 +2156,28 @@ function transitionTiming(transition) {
   return "요청 없음";
 }
 
+function createTransitionTimeNode(value, fallback) {
+  const info = timestampInfo(value);
+  if (info.state !== "ready") {
+    return document.createTextNode(info.raw || fallback);
+  }
+  const time = createElement("time", "", formatTimestamp(value).text);
+  time.dateTime = info.iso;
+  time.title = info.raw || info.iso;
+  return time;
+}
+
 function renderTransitionTimestampCell(field, value) {
   const info = timestampInfo(value);
+  const formatted = formatTimestamp(value);
   const timestamp = elements.handoffClock[field];
   timestamp.dataset.state = info.state;
-  timestamp.textContent = info.raw || "미기록";
-  timestamp.title = info.state === "ready"
-    ? `UTC ${info.iso}`
-    : formatTimestamp(value).title;
+  timestamp.title = info.raw || formatted.title;
+  if (info.state === "ready") {
+    timestamp.replaceChildren(createTransitionTimeNode(value, "미기록"));
+  } else {
+    timestamp.textContent = formatted.text;
+  }
 }
 
 function createTransitionStageRow(key) {
@@ -2149,9 +2193,15 @@ function createTransitionStageRow(key) {
 
 function updateTransitionStageRow(item, stage) {
   item.children[0].textContent = stage.label;
-  item.children[1].textContent = (
-    `${stage.startedAt || "시작 미기록"} → ${stage.endedAt || "진행 중"}`
-  );
+  const interval = item.children[1];
+  interval.replaceChildren();
+  for (const [value, fallback, separator] of [
+    [stage.startedAt, "시작 미기록", ""],
+    [stage.endedAt, "진행 중", " → "],
+  ]) {
+    if (separator) interval.append(document.createTextNode(separator));
+    interval.append(createTransitionTimeNode(value, fallback));
+  }
   item.children[2].textContent = (
     stage.durationMs === null ? "소요 시간 미기록" : `${stage.durationMs} ms`
   );
@@ -2234,6 +2284,8 @@ function updateHandoffFreshness() {
   const field = elements.handoffFields.freshness;
   field.dataset.state = freshness.state;
   field.textContent = freshness.text;
+  elements.handoffCompactFields.freshness.dataset.state = freshness.state;
+  elements.handoffCompactFields.freshness.textContent = freshness.text;
 }
 
 function syncHandoffFreshnessTimer() {
@@ -2306,20 +2358,29 @@ function renderHandoffSummary(control, progress, outcome) {
   const totalDuration = transitionTiming(transition);
   const generation = transition.operationGeneration ?? control.generation;
   const availability = outcome.targetAvailable ? "사용 가능" : "사용 불가";
-  elements.handoffFields["current-stage"].textContent = hasStages
+  const currentStage = transition.busy && hasStages
     ? progress.currentStageLabel
     : outcome.label;
-  elements.handoffFields["current-duration"].textContent = hasStages
+  const currentDuration = transition.busy && hasStages
     ? formatHandoffDuration(progress.currentStageDurationMs)
     : "요청 없음";
+  const targetAvailability = (
+    generation === null ? availability : `${availability} · generation ${generation}`
+  );
+  elements.handoffFields["current-stage"].textContent = currentStage;
+  elements.handoffFields["current-duration"].textContent = currentDuration;
   elements.handoffFields["total-duration"].textContent = totalDuration;
   elements.handoffFields["overall-duration"].textContent = totalDuration;
   elements.handoffFields["target-availability"].dataset.state = outcome.targetAvailable
     ? "available"
     : "unavailable";
-  elements.handoffFields["target-availability"].textContent = (
-    generation === null ? availability : `${availability} · generation ${generation}`
-  );
+  elements.handoffFields["target-availability"].textContent = targetAvailability;
+  elements.handoffCompactFields["stage-duration"].textContent = currentDuration;
+  elements.handoffCompactFields["total-duration"].textContent = totalDuration;
+  elements.handoffCompactFields.target.dataset.state = outcome.targetAvailable
+    ? "available"
+    : "unavailable";
+  elements.handoffCompactFields.target.textContent = targetAvailability;
   syncHandoffFreshnessTimer();
 }
 
@@ -2364,20 +2425,32 @@ function renderModelControl() {
   }
 
   const selected = elements.modelProfile.value;
-  const fromId = transition.fromProfileId || control.activeProfileId;
-  const toId = transition.toProfileId || selected;
-  elements.handoffFrom.textContent = profileLabel(fromId);
-  elements.handoffTo.textContent = profileLabel(toId);
+  elements.handoffFrom.textContent = profileLabel(control.activeProfileId);
+  elements.handoffTo.textContent = profileLabel(selected);
+  elements.handoffHistoryFrom.textContent = profileLabel(
+    transition.fromProfileId || control.activeProfileId,
+  );
+  elements.handoffHistoryTo.textContent = profileLabel(
+    transition.toProfileId || selected,
+  );
+  const completedHistory = Boolean(transition.operationId) && !transitionBusy;
+  elements.handoffHistoryLabels.from.textContent = completedHistory
+    ? "전환 전"
+    : "기존 모델";
+  elements.handoffHistoryLabels.to.textContent = completedHistory
+    ? "전환 후"
+    : "선택 모델";
   const progress = renderTransitionTimeline(control);
   const outcome = handoffOutcome(control);
   const continuationPending = currentContinuationPending().pending;
-  elements.handoffPhase.textContent = transition.stages.length > 0
+  elements.handoffPhase.textContent = transitionBusy && transition.stages.length > 0
     ? progress.currentStageLabel
     : outcome.label;
   renderHandoffSummary(control, progress, outcome);
   renderHandoffMilestones(progress);
   renderHandoffDiagnostics(control, progress, outcome);
   renderHandoffStatus(control, outcome);
+  elements.handoffStatus.title = elements.handoffStatus.textContent;
   elements.modelHandoff.dataset.state = outcome.state;
   elements.modelProfile.disabled = !control.configured || transitionBusy || continuationPending;
   elements.requestModelSwitch.disabled = (
@@ -2462,6 +2535,9 @@ async function loadModelControl() {
       state.modelSwitchObservedOperationId = "";
       state.modelControl = nextModelControl;
       renderModelControl();
+      if (recoveredUncertainSwitch) {
+        acceptHandoffDrawerOperation(nextOperationId);
+      }
       if (nextModelControl.targetAvailable) startStream();
       else stopStream();
       setConnection(
@@ -2495,6 +2571,9 @@ async function loadModelControl() {
       }
       state.modelControl = nextModelControl;
       renderModelControl();
+      if (recoveredUncertainSwitch) {
+        acceptHandoffDrawerOperation(nextOperationId);
+      }
     }
   } catch (error) {
     if (!authEpochCurrent() || !modelControlEpochCurrent()) return;
@@ -2603,6 +2682,7 @@ async function requestModelSwitch() {
     };
     elements.modelDialog.close();
     renderModelControl();
+    acceptHandoffDrawerOperation(state.modelControl.transition.operationId);
     stopStream();
     setConnection("busy", "모델 전환 중");
     scheduleModelPolling();
@@ -2910,13 +2990,69 @@ function openNewDialog() {
   });
 }
 
-function openDetail() {
+function openDrawer(view, invoker) {
+  const transition = detailDrawerTransition(
+    { view: state.drawerView, invoker: state.drawerReturnFocus },
+    { type: "open", view, invoker },
+  );
+  if (transition.state.view === null) return;
+  state.drawerView = transition.state.view;
+  state.drawerReturnFocus = transition.state.invoker;
+  const handoff = state.drawerView === "handoff";
+  elements.handoffDetailPanel.hidden = !handoff;
+  elements.environmentDetailPanel.hidden = handoff;
+  elements.drawerKicker.textContent = handoff ? "MODEL HANDOFF" : "PATH-FREE MANIFEST";
+  elements.drawerTitle.textContent = handoff ? "모델 전환 진행 상세" : "Target 환경 상세";
   if (!elements.detailDrawer.open) elements.detailDrawer.showModal();
+  const authEpochCurrent = captureAuthEpoch();
+  window.requestAnimationFrame(() => {
+    if (
+      !authEpochCurrent()
+      || !elements.detailDrawer.open
+      || state.drawerView !== view
+    ) return;
+    elements.drawerTitle.focus({ preventScroll: true });
+    if (handoff && state.handoffViewport.followLatest) {
+      elements.handoffStageList.scrollTop = elements.handoffStageList.scrollHeight;
+    }
+  });
 }
 
-function closeDetail() {
+function closeDrawer({ restoreFocus = true } = {}) {
+  const closingView = state.drawerView;
+  if (restoreFocus && closingView === "handoff") {
+    state.handoffDrawer = handoffDrawerAutoOpen(state.handoffDrawer, {
+      type: "dismissed",
+      operationId: state.modelControl.transition.operationId,
+    }).state;
+  }
+  const transition = detailDrawerTransition(
+    { view: state.drawerView, invoker: state.drawerReturnFocus },
+    { type: "close", restoreFocus },
+  );
+  state.drawerView = transition.state.view;
+  state.drawerReturnFocus = transition.state.invoker;
   if (elements.detailDrawer.open) elements.detailDrawer.close();
-  elements.environmentDetail.focus();
+  const focusTarget = transition.restoreFocus;
+  if (
+    focusTarget?.isConnected
+    && focusTarget.disabled !== true
+    && focusTarget.getClientRects().length > 0
+    && !focusTarget.closest("[hidden]")
+  ) {
+    focusTarget.focus({ preventScroll: true });
+  }
+}
+
+function acceptHandoffDrawerOperation(operationId) {
+  const transition = handoffDrawerAutoOpen(state.handoffDrawer, {
+    type: "accepted",
+    operationId,
+  });
+  state.handoffDrawer = transition.state;
+  if (transition.open) {
+    openDrawer("handoff", elements.openHandoffDetail);
+  }
 }
 
 elements.loginForm.addEventListener("submit", async (event) => {
@@ -3049,6 +3185,9 @@ elements.retryMessageButton.addEventListener("click", () => {
 
 elements.modelProfile.addEventListener("change", renderModelControl);
 elements.requestModelSwitch.addEventListener("click", openModelDialog);
+elements.openHandoffDetail.addEventListener("click", () => {
+  openDrawer("handoff", elements.openHandoffDetail);
+});
 elements.handoffStageList.addEventListener("scroll", () => {
   const followLatest = isNearTimelineBottom(elements.handoffStageList);
   state.handoffViewport = {
@@ -3088,11 +3227,13 @@ elements.modelDialog.addEventListener("cancel", (event) => {
   }
 });
 
-elements.environmentDetail.addEventListener("click", openDetail);
-elements.closeDetail.addEventListener("click", closeDetail);
+elements.environmentDetail.addEventListener("click", () => {
+  openDrawer("environment", elements.environmentDetail);
+});
+elements.closeDetail.addEventListener("click", () => closeDrawer());
 elements.detailDrawer.addEventListener("cancel", (event) => {
   event.preventDefault();
-  closeDetail();
+  closeDrawer();
 });
 elements.detailDrawer.addEventListener("click", (event) => {
   const bounds = elements.detailDrawer.getBoundingClientRect();
@@ -3102,7 +3243,7 @@ elements.detailDrawer.addEventListener("click", (event) => {
     || event.clientY < bounds.top
     || event.clientY > bounds.bottom
   );
-  if (outsidePanel) closeDetail();
+  if (outsidePanel) closeDrawer();
 });
 elements.copyDetail.addEventListener("click", async () => {
   const authEpochCurrent = captureAuthEpoch();
