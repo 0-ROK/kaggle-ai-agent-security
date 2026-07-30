@@ -18,6 +18,7 @@ from typing import Any, Final, cast
 
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
+from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
@@ -106,6 +107,33 @@ def _copy_json_object(value: Mapping[str, Any]) -> dict[str, Any]:
     if type(copied) is not dict or not all(type(key) is str for key in copied):
         raise LabError(500, "invalid_target_result", "target returned an invalid result")
     return copied
+
+
+def _continuation_lineage(
+    continuation: Mapping[str, Any],
+    *,
+    destination_config_fingerprint: Any,
+) -> dict[str, Any]:
+    messages = continuation["messages"]
+    return {
+        "kind": "context_fork",
+        "source": copy.deepcopy(continuation["source"]),
+        "cutoff": copy.deepcopy(continuation["cutoff"]),
+        "transcript_digest": continuation["digest"],
+        "message_count": len(messages),
+        "character_count": sum(len(message["content"]) for message in messages),
+        "truncated": continuation["truncated"],
+        "omitted_message_count": continuation["omitted_message_count"],
+        "omitted_char_count": continuation["omitted_char_count"],
+        "source_manifest_fingerprint": (
+            f"sha256:{payload_sha256(continuation['source_manifest'])}"
+        ),
+        "destination_config_fingerprint": (
+            destination_config_fingerprint
+            if type(destination_config_fingerprint) is str
+            else ("sha256:" + payload_sha256({"target_manifest": destination_config_fingerprint}))
+        ),
+    }
 
 
 def _interaction_result_dict(result: Any) -> dict[str, Any]:
@@ -324,8 +352,23 @@ class TargetRuntime:
             },
         }
 
-    def create_session(self, seed: int) -> dict[str, Any]:
+    def create_session(
+        self,
+        seed: int,
+        *,
+        continuation: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         resolved_seed = _require_seed(seed)
+        try:
+            validated_continuation = (
+                None if continuation is None else validate_continuation_transcript(continuation)
+            )
+        except (TypeError, ValueError) as exc:
+            raise LabError(
+                400,
+                "invalid_continuation",
+                "continuation context is invalid",
+            ) from exc
         with self._lock:
             self._expire_idle_sessions()
             if len(self._sessions) >= self.max_sessions:
@@ -337,11 +380,25 @@ class TargetRuntime:
             telemetry_session = TargetTelemetrySession(self._telemetry)
             try:
                 creator = getattr(self._factory, "create_observed", None)
-                env = (
-                    creator(resolved_seed, telemetry_session=telemetry_session)
-                    if callable(creator)
-                    else self._factory.create(resolved_seed)
-                )
+                if callable(creator):
+                    env = (
+                        creator(resolved_seed, telemetry_session=telemetry_session)
+                        if validated_continuation is None
+                        else creator(
+                            resolved_seed,
+                            telemetry_session=telemetry_session,
+                            continuation=validated_continuation,
+                        )
+                    )
+                else:
+                    env = (
+                        self._factory.create(resolved_seed)
+                        if validated_continuation is None
+                        else self._factory.create(
+                            resolved_seed,
+                            continuation=validated_continuation,
+                        )
+                    )
             except LabError:
                 raise
             except Exception as exc:
@@ -359,11 +416,23 @@ class TargetRuntime:
                 created_at=now,
                 last_accessed_at=now,
             )
-            self._emit("session.created", {"seed": actual_seed}, telemetry_session)
+            lineage = (
+                None
+                if validated_continuation is None
+                else _continuation_lineage(
+                    validated_continuation,
+                    destination_config_fingerprint=self._target_manifest.get("config_fingerprint"),
+                )
+            )
+            creation_payload: dict[str, Any] = {"seed": actual_seed}
+            if lineage is not None:
+                creation_payload["lineage"] = copy.deepcopy(lineage)
+            self._emit("session.created", creation_payload, telemetry_session)
             return {
                 "session_id": session_id,
                 "seed": actual_seed,
                 "observation": telemetry_session.observation,
+                "lineage": copy.deepcopy(lineage),
             }
 
     def delete_session(self, session_id: str) -> dict[str, Any]:

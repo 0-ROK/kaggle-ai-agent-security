@@ -51,12 +51,19 @@ _CUTOFF_FIELDS: Final[frozenset[str]] = frozenset(
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset({"role", "content"})
 
 
+def _defensive_copy(value: Any) -> Any:
+    try:
+        return copy.deepcopy(value)
+    except RecursionError as exc:
+        raise ValueError("continuation transcript is too deeply nested") from exc
+
+
 def continuation_digest(payload: Mapping[str, Any]) -> str:
     """Return the canonical SHA-256 digest for a sealed or unsealed transcript."""
 
     if not isinstance(payload, Mapping):
         raise TypeError("continuation transcript must be a mapping")
-    body = copy.deepcopy(dict(payload))
+    body = _defensive_copy(dict(payload))
     body.pop("digest", None)
     try:
         encoded = json.dumps(
@@ -109,7 +116,7 @@ def validate_continuation_transcript(value: Any) -> dict[str, Any]:
         raise ValueError("continuation digest does not match its transcript")
     if continuation_wire_size(sealed) > MAX_CONTINUATION_WIRE_BYTES:
         raise ValueError("continuation transcript exceeds the wire size limit")
-    return copy.deepcopy(sealed)
+    return _defensive_copy(sealed)
 
 
 def _validate_body(
@@ -119,7 +126,7 @@ def _validate_body(
 ) -> dict[str, Any]:
     if type(value) is not dict or set(value) != expected_fields:
         raise ValueError("continuation transcript has invalid fields")
-    body = copy.deepcopy(value)
+    body = _defensive_copy(value)
     if (
         type(body["schema_version"]) is not int
         or body["schema_version"] != CONTINUATION_SCHEMA_VERSION

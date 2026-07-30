@@ -369,9 +369,17 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
                 "through_sequence": runtime.flush_telemetry(timeout_s=_TELEMETRY_FLUSH_TIMEOUT_S)
             }, 200
         if endpoint == "sessions":
-            request = validate_exact_fields(body, required=("seed",), name="request body")
+            request = validate_exact_fields(
+                body,
+                required=("seed",),
+                optional=("continuation",),
+                name="request body",
+            )
             seed = require_field(request, "seed", int)
-            return runtime.create_session(seed), 201
+            if "continuation" not in request:
+                return runtime.create_session(seed), 201
+            continuation = require_field(request, "continuation", dict)
+            return runtime.create_session(seed, continuation=continuation), 201
         if endpoint == "session":
             return runtime.delete_session(arguments[0]), 200
         if endpoint == "reset":

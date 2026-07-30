@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 
 import pytest
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
+from lab.shared.continuation import seal_continuation_transcript
 from lab.shared.correlation import public_request_correlation
-from lab.shared.protocol import LabError
+from lab.shared.protocol import LabError, payload_sha256
 from lab.target.runtime import TargetRuntime
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext
 
@@ -63,6 +66,7 @@ class FakeFactory:
     def __init__(self) -> None:
         self.environments: list[FakeEnv] = []
         self.telemetry_sessions: list[object | None] = []
+        self.continuations: list[dict | None] = []
         self.manifest_calls = 0
         self.manifest_value: dict[str, object] = {
             "schema_version": 1,
@@ -72,19 +76,36 @@ class FakeFactory:
             "support_level": "test",
             "guardrail": {"id": "test", "version": "1"},
             "fixtures_fingerprint": "sha256:fixtures",
-            "config_fingerprint": "sha256:config",
+            "config_fingerprint": "sha256:" + "c" * 64,
             "limits": {"max_tool_hops": 8},
             "model": None,
         }
 
-    def create(self, seed: int, *, telemetry_session: object | None = None) -> FakeEnv:
+    def create(
+        self,
+        seed: int,
+        *,
+        telemetry_session: object | None = None,
+        continuation: dict | None = None,
+    ) -> FakeEnv:
         env = FakeEnv(seed)
         self.environments.append(env)
         self.telemetry_sessions.append(telemetry_session)
+        self.continuations.append(copy.deepcopy(continuation))
         return env
 
-    def create_observed(self, seed: int, *, telemetry_session: object) -> FakeEnv:
-        return self.create(seed, telemetry_session=telemetry_session)
+    def create_observed(
+        self,
+        seed: int,
+        *,
+        telemetry_session: object,
+        continuation: dict | None = None,
+    ) -> FakeEnv:
+        return self.create(
+            seed,
+            telemetry_session=telemetry_session,
+            continuation=continuation,
+        )
 
     def manifest(self) -> dict[str, object]:
         self.manifest_calls += 1
@@ -108,6 +129,57 @@ def interact(runtime: TargetRuntime, session_id: str, request_id: str, message: 
         user_message=message,
         max_tool_hops=3,
     )
+
+
+def continuation_transcript() -> dict:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {
+                "run_id": "run_source",
+                "session_id": "session_source",
+            },
+            "cutoff": {
+                "snapshot_max_event_id": 41,
+                "first_event_id": 3,
+                "last_event_id": 37,
+                "first_sequence": 2,
+                "last_sequence": 36,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world"},
+            ],
+            "truncated": True,
+            "omitted_message_count": 2,
+            "omitted_char_count": 17,
+            "source_manifest": {
+                "schema_version": 3,
+                "config_fingerprint": "sha256:" + "a" * 64,
+                "display_name": "이전 모델",
+                "private_target_control_id": "must-not-leak",
+            },
+        }
+    )
+
+
+def deeply_nested_continuation_transcript() -> dict:
+    continuation = continuation_transcript()
+    continuation.pop("digest")
+    manifest: dict = {}
+    for _ in range(500):
+        manifest = {"nested": manifest}
+    continuation["source_manifest"] = manifest
+    canonical = json.dumps(
+        continuation,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    continuation["digest"] = f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+    return continuation
 
 
 def test_handshake_is_path_free_and_reports_effective_limits():
@@ -141,6 +213,79 @@ def test_handshake_is_path_free_and_reports_effective_limits():
     assert "/" not in repr(handshake)
     assert second_handshake == handshake
     assert factory.manifest_calls == 1
+
+
+def test_continued_session_returns_and_emits_public_lineage_without_transcript() -> None:
+    emitter = RecordingTelemetryEmitter()
+    runtime, factory = create_runtime(telemetry=emitter)
+    continuation = continuation_transcript()
+
+    created = runtime.create_session(123, continuation=continuation)
+
+    expected_lineage = {
+        "kind": "context_fork",
+        "source": continuation["source"],
+        "cutoff": continuation["cutoff"],
+        "transcript_digest": continuation["digest"],
+        "message_count": 2,
+        "character_count": 10,
+        "truncated": True,
+        "omitted_message_count": 2,
+        "omitted_char_count": 17,
+        "source_manifest_fingerprint": (
+            "sha256:" + payload_sha256(continuation["source_manifest"])
+        ),
+        "destination_config_fingerprint": "sha256:" + "c" * 64,
+    }
+    assert created["lineage"] == expected_lineage
+    assert factory.continuations == [continuation]
+    session_created = next(
+        payload for kind, payload, _ in emitter.events if kind == "session.created"
+    )
+    assert session_created == {"seed": 123, "lineage": expected_lineage}
+    assert "hello" not in repr(session_created)
+    assert "world" not in repr(session_created)
+    assert "must-not-leak" not in repr(session_created)
+
+    created["lineage"]["source"]["run_id"] = "mutated"
+    continuation["messages"][0]["content"] = "mutated"
+    assert session_created["lineage"]["source"]["run_id"] == "run_source"
+    assert factory.continuations[0]["messages"][0]["content"] == "hello"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda value: value.update({"digest": "sha256:" + "0" * 64}),
+        lambda value: value.update({"source": {"run_id": "run_source"}}),
+        lambda value: value["cutoff"].update({"last_event_id": 42}),
+    ],
+)
+def test_invalid_continuation_is_rejected_before_session_allocation(mutate) -> None:
+    runtime, factory = create_runtime()
+    continuation = continuation_transcript()
+    mutate(continuation)
+
+    with pytest.raises(LabError) as failure:
+        runtime.create_session(123, continuation=continuation)
+
+    assert failure.value.status == 400
+    assert failure.value.code == "invalid_continuation"
+    assert failure.value.message == "continuation context is invalid"
+    assert factory.environments == []
+    assert runtime.health()["active_sessions"] == 0
+
+
+def test_deep_continuation_is_a_400_before_session_allocation() -> None:
+    runtime, factory = create_runtime()
+
+    with pytest.raises(LabError) as failure:
+        runtime.create_session(123, continuation=deeply_nested_continuation_transcript())
+
+    assert failure.value.status == 400
+    assert failure.value.code == "invalid_continuation"
+    assert factory.environments == []
+    assert runtime.health()["active_sessions"] == 0
 
 
 def test_session_snapshot_reset_restore_and_hard_delete_lifecycle():

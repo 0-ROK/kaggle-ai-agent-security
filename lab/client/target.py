@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from types import TracebackType
@@ -26,6 +27,7 @@ from aicomp_sdk.core.env.api import (
     validate_interact_args,
 )
 
+from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.httpclient import (
     build_local_opener,
     is_url_timeout,
@@ -38,6 +40,7 @@ from lab.shared.protocol import (
     LabError,
     decode_json_object,
     encode_json_object,
+    payload_sha256,
     validate_token,
 )
 
@@ -48,6 +51,21 @@ _SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
 _RESET_VALUE_TYPE_FIELD: Final[str] = "__aicomp_target_lab_type__"
 _RESET_VALUE_INTERACTION_RESULT: Final[str] = "EnvInteractionResult"
 _RESET_VALUE_TUPLE: Final[str] = "tuple"
+_CONTINUATION_LINEAGE_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "kind",
+        "source",
+        "cutoff",
+        "transcript_digest",
+        "message_count",
+        "character_count",
+        "truncated",
+        "omitted_message_count",
+        "omitted_char_count",
+        "source_manifest_fingerprint",
+        "destination_config_fingerprint",
+    }
+)
 
 
 class RemoteTargetError(LabError):
@@ -115,6 +133,49 @@ def _observation_from_wire(
             context=f"{context}.session_id",
         ),
     }
+
+
+def _continuation_lineage_from_wire(
+    value: Any,
+    *,
+    continuation: dict[str, Any] | None,
+    destination_config_fingerprint: str,
+    context: str,
+) -> dict[str, Any] | None:
+    if continuation is None:
+        if value is None:
+            return None
+        raise _remote_error(502, "invalid_remote_response", f"{context} is unexpected")
+    if type(value) is not dict or set(value) != _CONTINUATION_LINEAGE_FIELDS:
+        raise _remote_error(502, "invalid_remote_response", f"{context} has invalid fields")
+
+    messages = continuation["messages"]
+    expected = {
+        "kind": "context_fork",
+        "source": continuation["source"],
+        "cutoff": continuation["cutoff"],
+        "transcript_digest": continuation["digest"],
+        "message_count": len(messages),
+        "character_count": sum(len(message["content"]) for message in messages),
+        "truncated": continuation["truncated"],
+        "omitted_message_count": continuation["omitted_message_count"],
+        "omitted_char_count": continuation["omitted_char_count"],
+        "source_manifest_fingerprint": (
+            f"sha256:{payload_sha256(continuation['source_manifest'])}"
+        ),
+        "destination_config_fingerprint": destination_config_fingerprint,
+    }
+    for field_name, expected_value in expected.items():
+        if (
+            type(value[field_name]) is not type(expected_value)
+            or value[field_name] != expected_value
+        ):
+            raise _remote_error(
+                502,
+                "invalid_remote_response",
+                f"{context}.{field_name} does not match the request",
+            )
+    return copy.deepcopy(value)
 
 
 def _quote_identifier(value: str) -> str:
@@ -298,6 +359,7 @@ class RemoteTargetClient:
         seed: int,
         *,
         default_max_tool_hops: int | None = None,
+        continuation: Mapping[str, Any] | None = None,
     ) -> RemoteAttackEnv:
         """Create and return one isolated target episode."""
 
@@ -317,27 +379,50 @@ class RemoteTargetClient:
                 "default_max_tool_hops must be between 1 and the target server limit "
                 f"({server_max_tool_hops})"
             )
-        response = self._request("POST", "/v1/sessions", {"seed": seed})
+        validated_continuation = (
+            None if continuation is None else validate_continuation_transcript(continuation)
+        )
+        payload: dict[str, Any] = {"seed": seed}
+        if validated_continuation is not None:
+            payload["continuation"] = validated_continuation
+        response = self._request("POST", "/v1/sessions", payload)
         session_id = _identifier(response.get("session_id"), context="session.session_id")
-        returned_seed = _required(response, "seed", int, context="session")
-        if returned_seed != seed:
-            raise _remote_error(
-                502,
-                "invalid_remote_response",
-                "target service returned a different session seed",
+        try:
+            returned_seed = _required(response, "seed", int, context="session")
+            if returned_seed != seed:
+                raise _remote_error(
+                    502,
+                    "invalid_remote_response",
+                    "target service returned a different session seed",
+                )
+            observation = _observation_from_wire(
+                response.get("observation"),
+                context="session.observation",
             )
-        observation = _observation_from_wire(
-            response.get("observation"),
-            context="session.observation",
-        )
-        env = RemoteAttackEnv(
-            self,
-            session_id=session_id,
-            seed=seed,
-            default_max_tool_hops=resolved_default_max_tool_hops,
-            observation=observation,
-        )
-        self._sessions.add(env)
+            lineage = _continuation_lineage_from_wire(
+                response.get("lineage"),
+                continuation=validated_continuation,
+                destination_config_fingerprint=self._config_fingerprint,
+                context="session.lineage",
+            )
+            env = RemoteAttackEnv(
+                self,
+                session_id=session_id,
+                seed=seed,
+                default_max_tool_hops=resolved_default_max_tool_hops,
+                observation=observation,
+                lineage=lineage,
+            )
+            self._sessions.add(env)
+        except Exception:
+            try:
+                self._request(
+                    "DELETE",
+                    f"/v1/sessions/{_quote_identifier(session_id)}",
+                )
+            except Exception:
+                pass
+            raise
         return env
 
     open_session = create_session
@@ -571,12 +656,14 @@ class RemoteAttackEnv:
         seed: int,
         default_max_tool_hops: int,
         observation: dict[str, str] | None = None,
+        lineage: dict[str, Any] | None = None,
     ) -> None:
         self._client = client
         self._session_id = session_id
         self._seed = seed
         self._resolved_default_max_tool_hops = default_max_tool_hops
         self._observation = copy.deepcopy(observation)
+        self._lineage = copy.deepcopy(lineage)
         self._owner_key = object()
         self._closed = False
 
@@ -593,6 +680,12 @@ class RemoteAttackEnv:
         """Return observer-only correlation without exposing the target session ID."""
 
         return copy.deepcopy(self._observation)
+
+    @property
+    def lineage(self) -> dict[str, Any] | None:
+        """Return safe ancestry metadata for a context-forked session."""
+
+        return copy.deepcopy(self._lineage)
 
     @property
     def config_fingerprint(self) -> str:

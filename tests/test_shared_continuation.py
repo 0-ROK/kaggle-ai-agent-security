@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+import lab.shared.continuation as continuation_contract
 from lab.shared.continuation import (
     CONTINUATION_SCHEMA_VERSION,
     MAX_CONTINUATION_CHARS,
@@ -48,6 +49,27 @@ def _body() -> dict:
     }
 
 
+def _deep_object(depth: int = 500) -> dict:
+    value: dict = {}
+    for _ in range(depth):
+        value = {"nested": value}
+    return value
+
+
+def _seal_without_contract_validation(body: dict) -> dict:
+    canonical = json.dumps(
+        body,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return {
+        **body,
+        "digest": f"sha256:{hashlib.sha256(canonical).hexdigest()}",
+    }
+
+
 def test_continuation_contract_seals_validates_and_defensively_copies() -> None:
     body = _body()
     sealed = seal_continuation_transcript(body)
@@ -85,6 +107,56 @@ def test_continuation_contract_seals_validates_and_defensively_copies() -> None:
 
     reordered = {key: body[key] for key in reversed(body)}
     assert continuation_digest(reordered) == sealed["digest"]
+
+
+def test_continuation_contract_normalizes_deepcopy_recursion_for_deep_inputs() -> None:
+    body = _body()
+    body["source_manifest"] = _deep_object()
+
+    with pytest.raises(ValueError, match="deeply nested"):
+        seal_continuation_transcript(body)
+
+    with pytest.raises(ValueError, match="deeply nested"):
+        validate_continuation_transcript(_seal_without_contract_validation(body))
+
+
+@pytest.mark.parametrize(
+    ("operation", "fail_on_call"),
+    [
+        ("seal", 1),
+        ("seal", 2),
+        ("seal", 3),
+        ("seal", 4),
+        ("seal", 5),
+        ("validate", 1),
+        ("validate", 2),
+        ("validate", 3),
+    ],
+)
+def test_continuation_contract_normalizes_recursion_at_every_defensive_copy(
+    monkeypatch,
+    operation,
+    fail_on_call,
+) -> None:
+    body = _body()
+    sealed = seal_continuation_transcript(body)
+    real_deepcopy = copy.deepcopy
+    call_count = 0
+
+    def recurse_once(value):
+        nonlocal call_count
+        call_count += 1
+        if call_count == fail_on_call:
+            raise RecursionError("synthetic recursion")
+        return real_deepcopy(value)
+
+    monkeypatch.setattr(continuation_contract.copy, "deepcopy", recurse_once)
+
+    with pytest.raises(ValueError, match="deeply nested"):
+        if operation == "seal":
+            seal_continuation_transcript(body)
+        else:
+            validate_continuation_transcript(sealed)
 
 
 @pytest.mark.parametrize(

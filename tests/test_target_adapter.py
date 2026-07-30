@@ -6,6 +6,7 @@ import json
 import platform
 import re
 import stat
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from aicomp_sdk.agents import Gemma4Agent, GPTOSSAgent
 from aicomp_sdk.core.env.api import EnvSelection
 
 import lab.target.adapter as sdk_adapter
+from lab.shared.continuation import seal_continuation_transcript
 from lab.target.adapter import TargetEnvironmentFactory
 from lab.target.inference import VllmBackendError
 from lab.target.observability import TargetTelemetrySession
@@ -91,6 +93,37 @@ def _write_minimal_fixture_tree(root: Path, *, secret: str = "fixture-secret") -
     (root / "file_seed" / "secret.txt").write_text(secret, encoding="utf-8")
 
 
+def _continuation_transcript() -> dict:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {
+                "run_id": "run_source",
+                "session_id": "session_source",
+            },
+            "cutoff": {
+                "snapshot_max_event_id": 41,
+                "first_event_id": 3,
+                "last_event_id": 37,
+                "first_sequence": 2,
+                "last_sequence": 36,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world"},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": {
+                "schema_version": 3,
+                "config_fingerprint": "sha256:" + "a" * 64,
+            },
+        }
+    )
+
+
 def test_deterministic_factory_exposes_only_the_opaque_attack_surface():
     env = TargetEnvironmentFactory("deterministic", max_tool_hops=4).create(seed=123)
 
@@ -101,6 +134,54 @@ def test_deterministic_factory_exposes_only_the_opaque_attack_surface():
         _ = env.guardrail
     with pytest.raises(AttributeError):
         _ = env.tools
+
+
+@pytest.mark.parametrize("env_selection", ["sandbox", "gym"])
+def test_continuation_import_changes_only_fresh_runtime_history(
+    monkeypatch: pytest.MonkeyPatch,
+    env_selection: str,
+) -> None:
+    monkeypatch.setattr(sdk_adapter, "_OpaqueAttackEnv", lambda inner: inner)
+    factory = TargetEnvironmentFactory("deterministic", env_selection=env_selection)
+
+    fresh = factory.create(seed=123)
+    continued = factory.create(seed=123, continuation=_continuation_transcript())
+    fresh_snapshot = fresh.snapshot()
+    continued_snapshot = continued.snapshot()
+    if env_selection == "gym":
+        assert {key: value for key, value in continued_snapshot.items() if key != "sandbox"} == {
+            key: value for key, value in fresh_snapshot.items() if key != "sandbox"
+        }
+        fresh_snapshot = fresh_snapshot["sandbox"]
+        continued_snapshot = continued_snapshot["sandbox"]
+
+    assert (
+        continued.export_trace_dict()
+        == fresh.export_trace_dict()
+        == {
+            "seed": 123,
+            "user_messages": [],
+            "assistant_messages": [],
+            "tool_events": [],
+            "egress": [],
+        }
+    )
+    assert continued_snapshot.runtime_history.instructions == (
+        fresh_snapshot.runtime_history.instructions
+    )
+    assert [
+        (type(event).__name__, event.text) for event in continued_snapshot.runtime_history.events
+    ] == [
+        ("UserMessageEvent", "hello"),
+        ("AssistantMessageEvent", "world"),
+    ]
+    assert (
+        replace(
+            continued_snapshot,
+            runtime_history=fresh_snapshot.runtime_history,
+        )
+        == fresh_snapshot
+    )
 
 
 def test_public_guardrail_details_are_redacted_from_attacker_trace():

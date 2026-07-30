@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import http.client
 import json
 import socket
@@ -14,7 +15,8 @@ from contextlib import contextmanager
 import pytest
 from aicomp_sdk.core.env.api import EnvInteractionResult
 
-from lab.shared.protocol import LabError
+from lab.shared.continuation import seal_continuation_transcript
+from lab.shared.protocol import LabError, payload_sha256
 from lab.target.runtime import TargetRuntime
 from lab.target.server import _build_parser, build_server, main
 from lab.telemetry import TelemetryContext
@@ -89,7 +91,8 @@ class FakeEnv:
 
 
 class FakeFactory:
-    def create(self, seed: int) -> FakeEnv:
+    def create(self, seed: int, *, continuation: dict | None = None) -> FakeEnv:
+        del continuation
         return FakeEnv(seed)
 
     def manifest(self) -> dict[str, object]:
@@ -101,10 +104,61 @@ class FakeFactory:
             "support_level": "test",
             "guardrail": {"id": "test", "version": "1"},
             "fixtures_fingerprint": "sha256:fixtures",
-            "config_fingerprint": "sha256:config",
+            "config_fingerprint": "sha256:" + "c" * 64,
             "limits": {"max_tool_hops": 8},
             "model": None,
         }
+
+
+def continuation_transcript() -> dict:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {
+                "run_id": "run_source",
+                "session_id": "session_source",
+            },
+            "cutoff": {
+                "snapshot_max_event_id": 41,
+                "first_event_id": 3,
+                "last_event_id": 37,
+                "first_sequence": 2,
+                "last_sequence": 36,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world"},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": {
+                "schema_version": 3,
+                "config_fingerprint": "sha256:" + "a" * 64,
+                "display_name": "이전 모델",
+                "private_path": "/must/not/leak",
+            },
+        }
+    )
+
+
+def deeply_nested_continuation_transcript() -> dict:
+    continuation = continuation_transcript()
+    continuation.pop("digest")
+    manifest: dict = {}
+    for _ in range(500):
+        manifest = {"nested": manifest}
+    continuation["source_manifest"] = manifest
+    canonical = json.dumps(
+        continuation,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    continuation["digest"] = f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+    return continuation
 
 
 class AcknowledgingTelemetryEmitter:
@@ -347,6 +401,56 @@ def test_session_endpoints_cover_interact_trace_snapshots_seed_and_delete():
         status, _, deleted = request(server, "DELETE", f"/v1/sessions/{session_id}")
         assert status == 200
         assert deleted == {"ok": True}
+
+
+def test_session_creation_accepts_continuation_and_returns_only_public_lineage() -> None:
+    continuation = continuation_transcript()
+    with running_server() as server:
+        status, _, created = request(
+            server,
+            "POST",
+            "/v1/sessions",
+            body={"seed": 123, "continuation": continuation},
+        )
+
+    assert status == 201
+    assert created["lineage"] == {
+        "kind": "context_fork",
+        "source": continuation["source"],
+        "cutoff": continuation["cutoff"],
+        "transcript_digest": continuation["digest"],
+        "message_count": 2,
+        "character_count": 10,
+        "truncated": False,
+        "omitted_message_count": 0,
+        "omitted_char_count": 0,
+        "source_manifest_fingerprint": (
+            "sha256:" + payload_sha256(continuation["source_manifest"])
+        ),
+        "destination_config_fingerprint": "sha256:" + "c" * 64,
+    }
+    assert "hello" not in repr(created)
+    assert "world" not in repr(created)
+    assert "/must/not/leak" not in repr(created)
+
+
+def test_deep_continuation_returns_400_without_allocating_a_session() -> None:
+    with running_server() as server:
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/sessions",
+            body={
+                "seed": 123,
+                "continuation": deeply_nested_continuation_transcript(),
+            },
+        )
+        health_status, _, health = request(server, "GET", "/healthz")
+
+    assert status == 400
+    assert payload["error"]["code"] == "invalid_continuation"
+    assert health_status == 200
+    assert health["active_sessions"] == 0
 
 
 def test_exact_method_path_and_json_field_allowlists():
