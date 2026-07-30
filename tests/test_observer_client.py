@@ -12,6 +12,7 @@ import pytest
 from lab.client.observer import ObserverArchiveClient, ObserverReaderClient, ObserverReaderError
 from lab.observer.server import build_observer_server
 from lab.observer.store import ObserverStore
+from lab.shared.continuation import seal_continuation_transcript
 from lab.telemetry import TelemetryContext, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
@@ -332,3 +333,106 @@ def test_archive_client_rejects_invalid_summary_and_cursor_shapes() -> None:
     for invalid_limit in (0, 101, True):
         with pytest.raises(ValueError):
             client.runs(limit=invalid_limit)
+
+
+def _sealed_continuation(
+    *,
+    run_id: str = "run/legacy?value",
+    session_id: str = "session/legacy?value",
+) -> dict:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {"run_id": run_id, "session_id": session_id},
+            "cutoff": {
+                "snapshot_max_event_id": 8,
+                "first_event_id": 2,
+                "last_event_id": 8,
+                "first_sequence": 2,
+                "last_sequence": 8,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "resume this"},
+                {"role": "assistant", "content": "safe final"},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": {
+                "schema_version": 3,
+                "backend_alias": "deterministic_rules",
+            },
+        }
+    )
+
+
+def test_archive_client_validates_and_defensively_copies_a_continuation() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    sealed = _sealed_continuation()
+    requested: list[str] = []
+
+    def request(path: str):
+        requested.append(path)
+        return sealed
+
+    client._request_json = request  # type: ignore[method-assign]
+    transcript = client.continuation(
+        "run/legacy?value",
+        "session/legacy?value",
+    )
+
+    assert transcript == sealed
+    assert requested == [
+        (
+            "/v1/read/archive/continuation?"
+            "run_id=run%2Flegacy%3Fvalue&session_id=session%2Flegacy%3Fvalue"
+        )
+    ]
+    transcript["messages"][0]["content"] = "caller mutation"
+    transcript["source_manifest"]["backend_alias"] = "caller mutation"
+    assert sealed["messages"][0]["content"] == "resume this"
+    assert sealed["source_manifest"]["backend_alias"] == "deterministic_rules"
+
+
+@pytest.mark.parametrize("invalid_kind", ["digest", "scope", "extra"])
+def test_archive_client_rejects_tampered_or_out_of_scope_continuations(
+    invalid_kind: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    response = _sealed_continuation(run_id="run_source", session_id="session_source")
+    if invalid_kind == "digest":
+        response["messages"][1]["content"] = "tampered after sealing"
+    elif invalid_kind == "scope":
+        response = _sealed_continuation(
+            run_id="run_adjacent",
+            session_id="session_source",
+        )
+    else:
+        response["provider_payload"] = {"secret": "must not cross the boundary"}
+    client._request_json = lambda path: response  # type: ignore[method-assign]
+
+    with pytest.raises(ObserverReaderError) as rejected:
+        client.continuation("run_source", "session_source")
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
+
+
+@pytest.mark.parametrize(
+    ("run_id", "session_id"),
+    [
+        ("", "session"),
+        (" run", "session"),
+        ("run", ""),
+        ("run", "session "),
+    ],
+)
+def test_archive_client_rejects_invalid_continuation_scope(
+    run_id: str,
+    session_id: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    with pytest.raises(ValueError):
+        client.continuation(run_id, session_id)

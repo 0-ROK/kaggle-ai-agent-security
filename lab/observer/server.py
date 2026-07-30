@@ -46,7 +46,12 @@ from lab.shared.protocol import (
 )
 from lab.telemetry import TelemetryEvent
 
-from .store import ArchiveRecordTooLarge, ObserverStore
+from .store import (
+    ArchiveRecordTooLarge,
+    ContinuationSourceIneligible,
+    ContinuationSourceNotFound,
+    ObserverStore,
+)
 
 _MAX_INGEST_EVENTS: Final[int] = 1_000
 _CONSOLE_COOKIE: Final[str] = "aicomp_observer_session"
@@ -392,6 +397,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             "/v1/read/archive/runs",
             "/v1/read/archive/sessions",
             "/v1/read/archive/events",
+            "/v1/read/archive/continuation",
         }
         if parsed.path not in known or self.observer.archive_reader_token is None:
             self._error(404, "endpoint_not_found", "endpoint was not found")
@@ -416,7 +422,48 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/read/archive/sessions":
             self._archive_sessions(parsed)
             return
+        if parsed.path == "/v1/read/archive/continuation":
+            self._archive_continuation(parsed)
+            return
         self._archive_events(parsed)
+
+    def _archive_continuation(self, parsed: Any) -> None:
+        try:
+            query = _exact_query(
+                parsed.query,
+                required={"run_id", "session_id"},
+            )
+            run_id = _archive_identifier(query["run_id"], name="run_id")
+            session_id = _archive_identifier(query["session_id"], name="session_id")
+        except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if self.command == "HEAD":
+            self._json(200, {})
+            return
+
+        snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+        try:
+            transcript = self.observer.store.continuation_transcript(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+            )
+        except ContinuationSourceNotFound:
+            self._error(
+                404,
+                "continuation_source_not_found",
+                "continuation source was not found",
+            )
+            return
+        except ContinuationSourceIneligible:
+            self._error(
+                409,
+                "continuation_source_ineligible",
+                "continuation source is incomplete or unavailable",
+            )
+            return
+        self._json(200, transcript)
 
     def _archive_runs(self, parsed: Any) -> None:
         try:

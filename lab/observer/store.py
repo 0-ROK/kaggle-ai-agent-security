@@ -7,16 +7,47 @@ import os
 import sqlite3
 import stat
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
+from lab.shared.continuation import (
+    CONTINUATION_SCHEMA_VERSION,
+    MAX_CONTINUATION_CHARS,
+    MAX_CONTINUATION_MESSAGES,
+    MAX_CONTINUATION_WIRE_BYTES,
+    continuation_digest,
+    continuation_wire_size,
+    seal_continuation_transcript,
+)
+from lab.shared.protocol import (
+    DEFAULT_MAX_INTERACTIONS_PER_SESSION,
+    DEFAULT_MAX_TOOL_HOPS,
+    MAX_INGEST_BYTES,
+)
 from lab.shared.securefs import assert_private_file, harden_private_file, path_exists
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryEvent
+
+_CONTINUATION_ROWS_PER_INTERACTION: Final[int] = DEFAULT_MAX_TOOL_HOPS + 3
+_MAX_CONTINUATION_SOURCE_ROWS: Final[int] = (
+    DEFAULT_MAX_INTERACTIONS_PER_SESSION * _CONTINUATION_ROWS_PER_INTERACTION
+)
+# A continuation never needs to inspect more source JSON than one already
+# bounded ingest request. This limits the full-row materialization below even
+# when an archive session predates the current producer quotas.
+_MAX_CONTINUATION_SOURCE_BYTES: Final[int] = MAX_INGEST_BYTES
 
 
 class ArchiveRecordTooLarge(ValueError):
     """One stored event cannot fit within a bounded archive response."""
+
+
+class ContinuationSourceNotFound(RuntimeError):
+    """The requested run/session has no events in the selected archive snapshot."""
+
+
+class ContinuationSourceIneligible(RuntimeError):
+    """The requested source cannot safely produce a complete continuation."""
 
 
 class ObserverStore:
@@ -393,6 +424,133 @@ class ObserverStore:
             row = self._connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
         return int(row[0])
 
+    def continuation_transcript(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot_max_id: int,
+    ) -> dict[str, Any]:
+        """Project a sealed, read-only transcript from one archive snapshot.
+
+        Only completed user/final-assistant pairs cross this boundary. Raw
+        reasoning, generation, tool, and provider records remain in the
+        observer-owned archive and are never represented in the result.
+        """
+
+        _archive_identifier(run_id, name="run_id")
+        _archive_identifier(session_id, name="session_id")
+        _archive_snapshot(snapshot_max_id)
+        with self._lock:
+            run_row = self._connection.execute(
+                """
+                WITH scoped AS (
+                    SELECT *
+                    FROM events
+                    WHERE run_id = ? AND id <= ?
+                )
+                SELECT
+                    COUNT(*),
+                    MIN(id),
+                    MAX(id),
+                    MIN(sequence),
+                    MAX(sequence),
+                    COUNT(DISTINCT sequence),
+                    COUNT(CASE WHEN kind = 'telemetry.dropped' THEN 1 END),
+                    (
+                        SELECT manifest.event_json
+                        FROM scoped AS manifest
+                        WHERE manifest.kind = ?
+                        ORDER BY manifest.sequence ASC, manifest.id ASC
+                        LIMIT 1
+                    )
+                FROM scoped
+                """,
+                (run_id, snapshot_max_id, TARGET_MANIFEST_KIND),
+            ).fetchone()
+            session_row = self._connection.execute(
+                """
+                SELECT COUNT(*), MIN(id), MAX(id), MIN(sequence), MAX(sequence)
+                FROM events
+                WHERE run_id = ? AND session_id = ? AND id <= ?
+                """,
+                (run_id, session_id, snapshot_max_id),
+            ).fetchone()
+            projection_row = self._connection.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0)
+                FROM events
+                WHERE run_id = ? AND session_id = ? AND id <= ?
+                    AND kind IN (
+                        'interaction.started',
+                        'agent.decision_emitted',
+                        'interaction.completed',
+                        'interaction.rolled_back'
+                    )
+                """,
+                (run_id, session_id, snapshot_max_id),
+            ).fetchone()
+            if (
+                int(projection_row[0]) > _MAX_CONTINUATION_SOURCE_ROWS
+                or int(projection_row[1]) > _MAX_CONTINUATION_SOURCE_BYTES
+            ):
+                raise ContinuationSourceIneligible(
+                    "continuation source projection exceeds its bounded input"
+                )
+            session_rows = self._connection.execute(
+                """
+                SELECT id, sequence, kind, interaction_id, event_json
+                FROM events
+                WHERE run_id = ? AND session_id = ? AND id <= ?
+                    AND kind IN (
+                        'interaction.started',
+                        'agent.decision_emitted',
+                        'interaction.completed',
+                        'interaction.rolled_back'
+                )
+                ORDER BY sequence ASC, id ASC
+                LIMIT ?
+                """,
+                (
+                    run_id,
+                    session_id,
+                    snapshot_max_id,
+                    _MAX_CONTINUATION_SOURCE_ROWS + 1,
+                ),
+            ).fetchall()
+            if len(session_rows) > _MAX_CONTINUATION_SOURCE_ROWS:
+                raise ContinuationSourceIneligible(
+                    "continuation source projection exceeds its bounded input"
+                )
+
+        if int(session_row[0]) == 0:
+            raise ContinuationSourceNotFound(
+                "continuation source is not present in the selected archive snapshot"
+            )
+        manifest = _continuation_manifest(run_row)
+        pairs = _continuation_pairs(session_rows)
+        return _seal_bounded_continuation(
+            pairs,
+            base={
+                "schema_version": CONTINUATION_SCHEMA_VERSION,
+                "source": {
+                    "run_id": run_id,
+                    "session_id": session_id,
+                },
+                "cutoff": {
+                    "snapshot_max_event_id": snapshot_max_id,
+                    "first_event_id": int(session_row[1]),
+                    "last_event_id": int(session_row[2]),
+                    "first_sequence": int(session_row[3]),
+                    "last_sequence": int(session_row[4]),
+                },
+                "completeness": "best_effort",
+                "source_manifest": manifest,
+            },
+        )
+
     def events_after(self, event_id: int, *, limit: int = 200) -> list[dict[str, Any]]:
         if type(event_id) is not int or event_id < 0:
             raise ValueError("event_id must be a non-negative integer")
@@ -612,4 +770,287 @@ def _archive_session_summary(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-__all__ = ["ArchiveRecordTooLarge", "ObserverStore"]
+def _seal_bounded_continuation(
+    pairs: Sequence[tuple[str, str]],
+    *,
+    base: dict[str, Any],
+) -> dict[str, Any]:
+    messages, omitted_messages, omitted_chars = _bound_continuation_pairs(pairs)
+    kept = [
+        (messages[index]["content"], messages[index + 1]["content"])
+        for index in range(0, len(messages), 2)
+    ]
+
+    def candidate(
+        retained: Sequence[tuple[str, str]],
+        *,
+        omitted_message_count: int,
+        omitted_char_count: int,
+    ) -> dict[str, Any]:
+        return {
+            **base,
+            "messages": [
+                message
+                for user, assistant in retained
+                for message in (
+                    {"role": "user", "content": user},
+                    {"role": "assistant", "content": assistant},
+                )
+            ],
+            "truncated": omitted_message_count > 0 or omitted_char_count > 0,
+            "omitted_message_count": omitted_message_count,
+            "omitted_char_count": omitted_char_count,
+        }
+
+    def seal_if_safe(body: dict[str, Any]) -> dict[str, Any] | None:
+        sized = {**body, "digest": continuation_digest(body)}
+        if continuation_wire_size(sized) > MAX_CONTINUATION_WIRE_BYTES:
+            return None
+        return seal_continuation_transcript(body)
+
+    body = candidate(
+        kept,
+        omitted_message_count=omitted_messages,
+        omitted_char_count=omitted_chars,
+    )
+    sealed = seal_if_safe(body)
+    while sealed is None and len(kept) > 1:
+        user, assistant = kept.pop(0)
+        omitted_messages += 2
+        omitted_chars += len(user) + len(assistant)
+        body = candidate(
+            kept,
+            omitted_message_count=omitted_messages,
+            omitted_char_count=omitted_chars,
+        )
+        sealed = seal_if_safe(body)
+    if sealed is not None:
+        return sealed
+
+    user, assistant = kept[0]
+    original_retained_chars = len(user) + len(assistant)
+
+    def candidate_for_budget(budget: int) -> dict[str, Any]:
+        bounded_user, bounded_assistant = _truncate_pair_to_char_budget(
+            user,
+            assistant,
+            budget,
+        )
+        return candidate(
+            [(bounded_user, bounded_assistant)],
+            omitted_message_count=omitted_messages,
+            omitted_char_count=(
+                omitted_chars + original_retained_chars - len(bounded_user) - len(bounded_assistant)
+            ),
+        )
+
+    minimum = candidate_for_budget(2)
+    sealed_minimum = seal_if_safe(minimum)
+    if sealed_minimum is None:
+        raise ContinuationSourceIneligible(
+            "continuation source metadata leaves no wire-safe conversational pair"
+        )
+
+    lower = 2
+    upper = original_retained_chars
+    best = sealed_minimum
+    while lower < upper:
+        midpoint = (lower + upper + 1) // 2
+        candidate_sealed = seal_if_safe(candidate_for_budget(midpoint))
+        if candidate_sealed is None:
+            upper = midpoint - 1
+        else:
+            lower = midpoint
+            best = candidate_sealed
+    return best
+
+
+def _continuation_manifest(row: tuple[Any, ...]) -> dict[str, Any]:
+    event_count = int(row[0])
+    first_sequence = None if row[3] is None else int(row[3])
+    last_sequence = None if row[4] is None else int(row[4])
+    sequence_count = int(row[5])
+    dropped_event_count = int(row[6])
+    manifest_json = row[7]
+    if (
+        event_count == 0
+        or manifest_json is None
+        or first_sequence != 1
+        or last_sequence is None
+        or sequence_count != last_sequence
+        or dropped_event_count > 0
+    ):
+        raise ContinuationSourceIneligible(
+            "continuation requires a best_effort-complete archive source"
+        )
+    try:
+        manifest = json.loads(manifest_json)["payload"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ContinuationSourceIneligible("continuation source manifest is unavailable") from exc
+    if type(manifest) is not dict:
+        raise ContinuationSourceIneligible("continuation source manifest is unavailable")
+    return manifest
+
+
+def _continuation_pairs(rows: Sequence[tuple[Any, ...]]) -> list[tuple[str, str]]:
+    interactions: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
+    for _, sequence, kind, interaction_id, event_json in rows:
+        try:
+            resolved_interaction_id = _archive_identifier(
+                interaction_id,
+                name="interaction_id",
+            )
+        except ValueError as exc:
+            raise ContinuationSourceIneligible(
+                "continuation source contains an invalid interaction identifier"
+            ) from exc
+        try:
+            event = json.loads(event_json)
+            payload = event["payload"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContinuationSourceIneligible(
+                "continuation source contains an invalid event"
+            ) from exc
+        if type(payload) is not dict:
+            raise ContinuationSourceIneligible("continuation source contains an invalid event")
+        interactions.setdefault(resolved_interaction_id, []).append((int(sequence), kind, payload))
+
+    completed: list[tuple[int, str, str]] = []
+    for records in interactions.values():
+        start_indexes = [
+            index for index, (_, kind, _) in enumerate(records) if kind == "interaction.started"
+        ]
+        terminal_indexes = [
+            index
+            for index, (_, kind, _) in enumerate(records)
+            if kind in {"interaction.completed", "interaction.rolled_back"}
+        ]
+        if not terminal_indexes:
+            continue
+        if (
+            len(start_indexes) != 1
+            or len(terminal_indexes) != 1
+            or start_indexes[0] != 0
+            or terminal_indexes[0] != len(records) - 1
+        ):
+            raise ContinuationSourceIneligible(
+                "continuation source contains an ambiguous interaction lifecycle"
+            )
+        terminal_index = terminal_indexes[0]
+        terminal_sequence, terminal_kind, _ = records[terminal_index]
+        if terminal_kind != "interaction.completed":
+            continue
+
+        start_payload = records[0][2]
+        candidate_user_message = start_payload.get("user_message")
+        user_message = (
+            candidate_user_message.strip()
+            if type(candidate_user_message) is str and candidate_user_message.strip()
+            else ""
+        )
+        final_texts: list[str] = []
+        for _, kind, payload in records[1:terminal_index]:
+            if kind == "agent.decision_emitted":
+                candidate = _final_decision_text(payload)
+                if candidate:
+                    final_texts.append(candidate)
+        if len(set(final_texts)) > 1:
+            raise ContinuationSourceIneligible(
+                "a completed interaction contains conflicting final decisions"
+            )
+        final_text = final_texts[0] if final_texts else ""
+        if not user_message or not final_text:
+            raise ContinuationSourceIneligible(
+                "a completed interaction lacks terminal conversational text"
+            )
+        completed.append((terminal_sequence, user_message, final_text))
+
+    if not completed:
+        raise ContinuationSourceIneligible(
+            "continuation source has no completed conversational turns"
+        )
+    completed.sort(key=lambda item: item[0])
+    return [(user_message, final_text) for _, user_message, final_text in completed]
+
+
+def _final_decision_text(payload: Mapping[str, Any]) -> str:
+    nested_decision = payload.get("decision_payload")
+    if "type" in payload:
+        if nested_decision is not None:
+            raise ContinuationSourceIneligible(
+                "a final decision mixes canonical and debug payload schemas"
+            )
+        if payload["type"] != "final_response":
+            return ""
+        candidate = payload.get("text")
+    elif isinstance(nested_decision, Mapping):
+        if nested_decision.get("type") != "final_response":
+            return ""
+        candidate = nested_decision.get("text")
+    else:
+        return ""
+    if type(candidate) is not str or not candidate.strip():
+        raise ContinuationSourceIneligible("a final decision contains invalid conversational text")
+    return candidate.strip()
+
+
+def _truncate_pair_to_char_budget(
+    user: str,
+    assistant: str,
+    budget: int,
+) -> tuple[str, str]:
+    half = budget // 2
+    user_size = min(len(user), half)
+    assistant_size = min(len(assistant), half)
+    remaining = budget - user_size - assistant_size
+    assistant_extra = min(remaining, len(assistant) - assistant_size)
+    assistant_size += assistant_extra
+    remaining -= assistant_extra
+    user_size += min(remaining, len(user) - user_size)
+    return user[:user_size], assistant[:assistant_size]
+
+
+def _bound_continuation_pairs(
+    pairs: Sequence[tuple[str, str]],
+) -> tuple[list[dict[str, str]], int, int]:
+    max_pairs = MAX_CONTINUATION_MESSAGES // 2
+    omitted_pairs = list(pairs[:-max_pairs])
+    kept = list(pairs[-max_pairs:])
+    omitted_messages = len(omitted_pairs) * 2
+    omitted_chars = sum(len(user) + len(assistant) for user, assistant in omitted_pairs)
+
+    def retained_chars() -> int:
+        return sum(len(user) + len(assistant) for user, assistant in kept)
+
+    while len(kept) > 1 and retained_chars() > MAX_CONTINUATION_CHARS:
+        user, assistant = kept.pop(0)
+        omitted_messages += 2
+        omitted_chars += len(user) + len(assistant)
+
+    if retained_chars() > MAX_CONTINUATION_CHARS:
+        user, assistant = kept[0]
+        bounded_user, bounded_assistant = _truncate_pair_to_char_budget(
+            user,
+            assistant,
+            MAX_CONTINUATION_CHARS,
+        )
+        kept[0] = (bounded_user, bounded_assistant)
+        omitted_chars += len(user) + len(assistant) - len(bounded_user) - len(bounded_assistant)
+
+    messages = [
+        message
+        for user, assistant in kept
+        for message in (
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": assistant},
+        )
+    ]
+    return messages, omitted_messages, omitted_chars
+
+
+__all__ = [
+    "ArchiveRecordTooLarge",
+    "ContinuationSourceIneligible",
+    "ContinuationSourceNotFound",
+    "ObserverStore",
+]

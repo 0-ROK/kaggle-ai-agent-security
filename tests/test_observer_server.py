@@ -23,6 +23,7 @@ from lab.observer.server import (
     build_observer_server,
 )
 from lab.observer.store import ObserverStore
+from lab.shared.continuation import validate_continuation_transcript
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
@@ -504,6 +505,147 @@ def test_archive_reader_is_role_isolated_and_preserves_reserved_scope_ids(observ
     assert event_page["events"][0]["event"] == events[1].to_dict()
 
 
+def test_archive_continuation_is_least_privilege_and_preserves_reserved_scope_ids(
+    observer,
+) -> None:
+    url, _server = observer
+    session_id = "session/continue?view=one"
+    run_id = "run/continue?view=one"
+    interaction_id = "interaction_continue"
+    context = TelemetryContext(
+        session_id=session_id,
+        interaction_id=interaction_id,
+    )
+    events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=1,
+            kind=TARGET_MANIFEST_KIND,
+            payload={"schema_version": 3, "backend_alias": "deterministic_rules"},
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=2,
+            kind="interaction.started",
+            payload={"user_message": "resume this"},
+            context=context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=3,
+            kind="agent.decision_emitted",
+            payload={"type": "final_response", "text": "safe final"},
+            context=context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=4,
+            kind="interaction.completed",
+            payload={"result": {}},
+            context=context,
+        ),
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in events]},
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ):
+        pass
+
+    query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
+    path = f"/v1/read/archive/continuation?{query}"
+    for token in (None, INGEST_TOKEN, READER_TOKEN, CONSOLE_TOKEN):
+        headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(url, path, headers=headers)
+        assert denied.value.code == 401
+        assert json.load(denied.value)["error"]["code"] == "archive_reader_unauthorized"
+
+    with _request(
+        url,
+        path,
+        headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+    ) as response:
+        transcript = json.load(response)
+    assert validate_continuation_transcript(transcript) == transcript
+    assert transcript["source"] == {"run_id": run_id, "session_id": session_id}
+    assert transcript["messages"] == [
+        {"role": "user", "content": "resume this"},
+        {"role": "assistant", "content": "safe final"},
+    ]
+
+
+def test_archive_continuation_distinguishes_missing_and_ineligible_sources(observer) -> None:
+    url, _server = observer
+    ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
+    archive_headers = {"Authorization": f"Bearer {ARCHIVE_TOKEN}"}
+    manifest_only = TelemetryEvent.create(
+        run_id="run_missing_session",
+        sequence=1,
+        kind=TARGET_MANIFEST_KIND,
+        payload={"schema_version": 3},
+    )
+    unknown_context = TelemetryContext(
+        session_id="session_unknown",
+        interaction_id="interaction_unknown",
+    )
+    unknown_events = [
+        TelemetryEvent.create(
+            run_id="run_unknown",
+            sequence=1,
+            kind="interaction.started",
+            payload={"user_message": "question"},
+            context=unknown_context,
+        ),
+        TelemetryEvent.create(
+            run_id="run_unknown",
+            sequence=2,
+            kind="agent.decision_emitted",
+            payload={"type": "final_response", "text": "answer"},
+            context=unknown_context,
+        ),
+        TelemetryEvent.create(
+            run_id="run_unknown",
+            sequence=3,
+            kind="interaction.completed",
+            payload={"result": {}},
+            context=unknown_context,
+        ),
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [manifest_only.to_dict(), *(event.to_dict() for event in unknown_events)]},
+        headers=ingest_headers,
+    ):
+        pass
+
+    cases = [
+        (
+            {"run_id": "run_missing_session", "session_id": "session_missing"},
+            404,
+            "continuation_source_not_found",
+        ),
+        (
+            {"run_id": "run_unknown", "session_id": "session_unknown"},
+            409,
+            "continuation_source_ineligible",
+        ),
+    ]
+    for query, status, code in cases:
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            _request(
+                url,
+                f"/v1/read/archive/continuation?{urllib.parse.urlencode(query)}",
+                headers=archive_headers,
+            )
+        assert rejected.value.code == status
+        assert json.load(rejected.value)["error"]["code"] == code
+
+
 def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> None:
     url, _server = observer
     run_id = "run_archive_snapshot"
@@ -645,6 +787,30 @@ def test_archive_head_validates_without_querying_sqlite(observer) -> None:
     assert body == b""
 
 
+def test_archive_continuation_head_validates_without_querying_sqlite(observer) -> None:
+    url, server = observer
+
+    def forbidden_query(*_args, **_kwargs):
+        raise AssertionError("HEAD must not query archive storage")
+
+    server.store.archive_snapshot_max_id = forbidden_query
+    server.store.continuation_transcript = forbidden_query
+    origin = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+    try:
+        connection.request(
+            "HEAD",
+            "/v1/read/archive/continuation?run_id=run&session_id=session",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        )
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    assert response.status == 200
+    assert body == b""
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -654,6 +820,10 @@ def test_archive_head_validates_without_querying_sqlite(observer) -> None:
         "/v1/read/archive/sessions?run_id=run&run_id=other",
         "/v1/read/archive/events?run_id=run&after=-1",
         "/v1/read/archive/events?run_id=run&extra=true",
+        "/v1/read/archive/continuation",
+        "/v1/read/archive/continuation?run_id=run",
+        ("/v1/read/archive/continuation?run_id=run&session_id=session&session_id=other"),
+        "/v1/read/archive/continuation?run_id=run&session_id=session&extra=true",
     ],
 )
 def test_archive_reader_rejects_ambiguous_or_invalid_queries(observer, path: str) -> None:
@@ -936,6 +1106,11 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
         ("/v1/read/archive/health", "DELETE", "GET, HEAD"),
         ("/v1/read/archive/sessions?run_id=r", "DELETE", "GET, HEAD"),
         ("/v1/read/archive/events?run_id=r", "POST", "GET, HEAD"),
+        (
+            "/v1/read/archive/continuation?run_id=r&session_id=s",
+            "POST",
+            "GET, HEAD",
+        ),
         ("/v1/auth/session", "HEAD", "DELETE, POST"),
         ("/v1/stream", "POST", "GET, HEAD"),
         ("/v1/runs", "POST", "GET, HEAD"),

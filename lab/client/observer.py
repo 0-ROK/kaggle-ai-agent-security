@@ -9,6 +9,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 
+from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.httpclient import (
     build_local_opener,
     is_url_timeout,
@@ -472,6 +473,34 @@ class ObserverReaderClient:
 
 class ObserverArchiveClient(ObserverReaderClient):
     """Read bounded run/session catalogs with a dedicated archive credential."""
+
+    def continuation(self, run_id: str, session_id: str) -> dict[str, Any]:
+        """Fetch one sealed transcript projection for a new continuation."""
+
+        run_id = _scope_identifier(run_id, name="run_id")
+        session_id = _scope_identifier(session_id, name="session_id")
+        query = urllib.parse.urlencode(
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+            }
+        )
+        response = self._request_json(f"/v1/read/archive/continuation?{query}")
+        try:
+            transcript = validate_continuation_transcript(response)
+        except (TypeError, ValueError) as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid continuation transcript",
+            ) from exc
+        if transcript["source"] != {"run_id": run_id, "session_id": session_id}:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned a continuation outside the requested scope",
+            )
+        return transcript
 
     def runs(self, *, cursor: str | None = None, limit: int = 50) -> dict[str, Any]:
         query = _archive_query(cursor=cursor, limit=limit)
