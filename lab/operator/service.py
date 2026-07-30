@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
+import hmac
 import secrets
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from lab.shared.archive_snapshot import decode_archive_snapshot_envelope
 from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import (
@@ -41,6 +44,23 @@ _AMBIGUOUS_REMOTE_CODES = frozenset(
         "remote_response_too_large",
         "remote_timeout",
         "remote_transport_error",
+    }
+)
+_CONTINUATION_CREATING = "creating"
+_CONTINUATION_RETRY_REQUIRED = "retry_required"
+_CONTINUATION_ACTIVE = "active"
+_CONTINUATION_TOMBSTONE = "tombstone"
+_RETRYABLE_SESSION_CREATE_CODES = frozenset(
+    {
+        "session_quota_exceeded",
+        "target_initialization_failed",
+    }
+)
+_TERMINAL_SESSION_CREATE_CODES = frozenset(
+    {
+        "session_create_request_id_conflict",
+        "stale_session_create_request_id",
+        "session_create_request_id_quota_exceeded",
     }
 )
 
@@ -86,11 +106,15 @@ class TargetSessionPort(Protocol):
 class TargetClientPort(Protocol):
     """Factory for fresh target sessions."""
 
+    @property
+    def supports_idempotent_session_create(self) -> bool: ...
+
     def create_session(
         self,
         seed: int,
         *,
         continuation: Mapping[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> TargetSessionPort: ...
 
 
@@ -125,11 +149,17 @@ class _Conversation:
     unavailable: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _ContinuationRequest:
     source: tuple[str, str]
+    source_snapshot: str | None
     requested_seed: int | None
-    conversation_id: str
+    resolved_seed: int
+    transcript: dict[str, Any] | None
+    target_request_id: str | None
+    target_binding_generation: int
+    state: str = _CONTINUATION_CREATING
+    conversation_id: str | None = None
 
 
 class OperatorService:
@@ -144,6 +174,7 @@ class OperatorService:
         seed_factory: Callable[[], int] | None = None,
         ambiguous_error_predicate: Callable[[Exception], bool] | None = None,
         target_manifest: Mapping[str, Any] | None = None,
+        continuation_hmac_key: bytes | None = None,
         utc_now_factory: Callable[[], dt.datetime] | None = None,
     ) -> None:
         self._target_client = target_client
@@ -151,6 +182,14 @@ class OperatorService:
             getattr(target_client, "manifest", None) if target_manifest is None else target_manifest
         )
         self._target_manifest = _copy_target_manifest(inferred_manifest)
+        resolved_hmac_key = (
+            secrets.token_bytes(32) if continuation_hmac_key is None else continuation_hmac_key
+        )
+        if type(resolved_hmac_key) is not bytes or len(resolved_hmac_key) < 32:
+            raise ValueError("continuation_hmac_key must contain at least 32 bytes")
+        self._continuation_hmac_key = resolved_hmac_key
+        self._target_binding_generation = 0
+        self._target_binding_fingerprint = _target_binding_fingerprint(self._target_manifest)
         self._conversation_id_factory = (
             conversation_id_factory
             if conversation_id_factory is not None
@@ -209,6 +248,7 @@ class OperatorService:
 
         with self._lock:
             self._require_work_available()
+            self._require_no_pending_continuation_locked(owner)
             if self._owner_cleanup_pending_locked(owner):
                 raise OperatorError(
                     409,
@@ -298,6 +338,7 @@ class OperatorService:
         client_request_id: str,
         continuation: Mapping[str, Any],
         seed: int | None = None,
+        source_snapshot: str | None = None,
     ) -> dict[str, Any]:
         """Create a fresh context-only branch from one immutable archive scope.
 
@@ -318,23 +359,24 @@ class OperatorService:
             ) from exc
         requested_seed = _continuation_seed(seed)
         source = _continuation_source(transcript["source"])
+        resolved_source_snapshot = _continuation_source_snapshot(source_snapshot)
 
         with self._lock:
             replay = self._continuation_replay_locked(
                 owner,
                 request_id,
                 source=source,
+                source_snapshot=resolved_source_snapshot,
                 requested_seed=requested_seed,
             )
             if replay is not None:
                 return replay
             self._require_work_available()
-            resolved_seed = self._seed_factory() if requested_seed is None else requested_seed
-            if type(resolved_seed) is not int or not 0 <= resolved_seed < _MAX_SEED:
+            if not self._continuation_available_locked():
                 raise OperatorError(
-                    400,
-                    "invalid_seed",
-                    "seed must be a 31-bit non-negative integer",
+                    503,
+                    "continuation_unavailable",
+                    "the Target cannot safely create a continuation",
                 )
             if self._owner_cleanup_pending_locked(owner):
                 raise OperatorError(
@@ -368,6 +410,55 @@ class OperatorService:
                         "ambiguous_message_pending",
                         "the ambiguous message must be resolved before continuing",
                     )
+
+            requests = self._continuation_requests_by_owner.get(owner)
+            continuation_request = None if requests is None else requests.get(request_id)
+            if continuation_request is None:
+                was_retry = False
+                resolved_seed = self._seed_factory() if requested_seed is None else requested_seed
+                if type(resolved_seed) is not int or not 0 <= resolved_seed < _MAX_SEED:
+                    raise OperatorError(
+                        400,
+                        "invalid_seed",
+                        "seed must be a 31-bit non-negative integer",
+                    )
+                target_create_request_id = self._continuation_target_request_id_locked(
+                    owner,
+                    request_id,
+                    resolved_source_snapshot,
+                )
+                continuation_request = _ContinuationRequest(
+                    source=source,
+                    source_snapshot=resolved_source_snapshot,
+                    requested_seed=requested_seed,
+                    resolved_seed=resolved_seed,
+                    transcript=copy.deepcopy(transcript),
+                    target_request_id=target_create_request_id,
+                    target_binding_generation=self._target_binding_generation,
+                )
+                self._remember_continuation_request_locked(
+                    owner,
+                    request_id,
+                    continuation_request,
+                )
+            else:
+                was_retry = True
+                if (
+                    continuation_request.state != _CONTINUATION_RETRY_REQUIRED
+                    or continuation_request.transcript is None
+                    or continuation_request.target_request_id is None
+                    or continuation_request.target_binding_generation
+                    != self._target_binding_generation
+                ):
+                    raise OperatorError(
+                        409,
+                        "continuation_request_expired",
+                        "the continuation request no longer identifies retryable state",
+                    )
+                transcript = copy.deepcopy(continuation_request.transcript)
+                resolved_seed = continuation_request.resolved_seed
+                target_create_request_id = continuation_request.target_request_id
+                continuation_request.state = _CONTINUATION_CREATING
             self._creating_owners.add(owner)
             target_client = self._target_client
             target_manifest = copy.deepcopy(self._target_manifest)
@@ -377,6 +468,7 @@ class OperatorService:
             session = target_client.create_session(
                 resolved_seed,
                 continuation=transcript,
+                request_id=target_create_request_id,
             )
             observation = _copy_observation(session.observation)
             if observation == transcript["source"]:
@@ -402,11 +494,37 @@ class OperatorService:
                 ),
             )
         except Exception as exc:
+            disposition = self._session_create_failure_disposition(
+                exc,
+                session_created=session is not None,
+            )
             if session is not None:
                 _best_effort_close(session)
             with self._lock:
                 self._creating_owners.discard(owner)
                 self._cancelled_creates.discard(owner)
+                if disposition in {"ambiguous", "retryable"}:
+                    continuation_request.state = _CONTINUATION_RETRY_REQUIRED
+                else:
+                    self._tombstone_continuation_request_locked(continuation_request)
+            if disposition == "ambiguous":
+                raise OperatorError(
+                    502,
+                    "target_session_create_ambiguous",
+                    "target continuation creation is ambiguous; retry the same request",
+                ) from exc
+            if disposition == "retryable":
+                raise OperatorError(
+                    503,
+                    "target_session_create_retryable",
+                    "target continuation could not be created yet; retry the same request",
+                ) from exc
+            if disposition == "terminal" and was_retry:
+                raise OperatorError(
+                    409,
+                    "continuation_retry_expired",
+                    "the retained continuation can no longer be retried",
+                ) from exc
             if isinstance(exc, OperatorError):
                 raise
             raise OperatorError(
@@ -436,17 +554,10 @@ class OperatorService:
                 if replaced is not None:
                     self._mark_retiring_locked(replaced)
                 self._active_by_owner[owner] = conversation
-                self._remember_continuation_request_locked(
-                    owner,
-                    request_id,
-                    _ContinuationRequest(
-                        source=source,
-                        requested_seed=requested_seed,
-                        conversation_id=conversation_id,
-                    ),
-                )
 
         if cancelled:
+            with self._lock:
+                self._tombstone_continuation_request_locked(continuation_request)
             self._dispose_cancelled_candidate(owner, session)
             raise OperatorError(
                 409,
@@ -476,6 +587,10 @@ class OperatorService:
                     candidate_cleanup = True
                 cancelled = True
             else:
+                continuation_request.state = _CONTINUATION_ACTIVE
+                continuation_request.conversation_id = conversation_id
+                continuation_request.transcript = None
+                continuation_request.target_request_id = None
                 response = self._serialize(conversation)
             self._creating_owners.discard(owner)
             self._cancelled_creates.discard(owner)
@@ -502,6 +617,7 @@ class OperatorService:
         client_request_id: str,
         source: Mapping[str, Any],
         seed: int | None = None,
+        source_snapshot: str | None = None,
     ) -> dict[str, Any] | None:
         """Return an active idempotent result before any archive read.
 
@@ -514,11 +630,13 @@ class OperatorService:
         request_id = _client_continuation_request_id(client_request_id)
         requested_source = _continuation_source(source)
         requested_seed = _continuation_seed(seed)
+        requested_snapshot = _continuation_source_snapshot(source_snapshot)
         with self._lock:
             return self._continuation_replay_locked(
                 owner,
                 request_id,
                 source=requested_source,
+                source_snapshot=requested_snapshot,
                 requested_seed=requested_seed,
             )
 
@@ -542,11 +660,94 @@ class OperatorService:
         with self._lock:
             return self._target_available
 
+    def continuation_available(self) -> bool:
+        """Return whether the active Target can safely deduplicate branch creation."""
+
+        with self._lock:
+            return self._continuation_available_locked()
+
+    def continuation_recovery(self, owner_id: str) -> dict[str, Any] | None:
+        """Return browser-safe retry coordinates for one ambiguous branch create."""
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        with self._lock:
+            pending = self._pending_continuation_locked(owner)
+            if pending is None:
+                return None
+            client_request_id, request = pending
+            return {
+                "status": (
+                    "in_progress" if request.state == _CONTINUATION_CREATING else "retry_required"
+                ),
+                "client_request_id": client_request_id,
+                "source": {
+                    "run_id": request.source[0],
+                    "session_id": request.source[1],
+                    **(
+                        {}
+                        if request.source_snapshot is None
+                        else {"snapshot": request.source_snapshot}
+                    ),
+                },
+                "requested_seed": request.requested_seed,
+            }
+
+    def pending_continuation(
+        self,
+        owner_id: str,
+        *,
+        client_request_id: str,
+        source: Mapping[str, Any],
+        seed: int | None = None,
+        source_snapshot: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the sealed first-attempt transcript to the trusted gateway only."""
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        request_id = _client_continuation_request_id(client_request_id)
+        requested_source = _continuation_source(source)
+        requested_seed = _continuation_seed(seed)
+        requested_snapshot = _continuation_source_snapshot(source_snapshot)
+        with self._lock:
+            requests = self._continuation_requests_by_owner.get(owner)
+            request = None if requests is None else requests.get(request_id)
+            if request is None or request.state in {
+                _CONTINUATION_ACTIVE,
+                _CONTINUATION_TOMBSTONE,
+            }:
+                return None
+            if (
+                request.source != requested_source
+                or request.source_snapshot != requested_snapshot
+                or request.requested_seed != requested_seed
+            ):
+                raise OperatorError(
+                    409,
+                    "continuation_recovery_pending",
+                    "the retained continuation must be retried with its original identity",
+                )
+            if request.state == _CONTINUATION_CREATING:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            if request.state != _CONTINUATION_RETRY_REQUIRED or request.transcript is None:
+                raise OperatorError(
+                    409,
+                    "continuation_request_expired",
+                    "the continuation request no longer identifies retryable state",
+                )
+            return copy.deepcopy(request.transcript)
+
     def delete_conversation(self, owner_id: str, conversation_id: str) -> None:
         """Close and forget one idle active conversation."""
 
         with self._lock:
             self._require_work_available()
+            self._require_no_pending_continuation_locked(
+                _identifier(owner_id, field_name="owner_id")
+            )
             conversation = self._require_conversation(owner_id, conversation_id)
             if conversation.in_flight:
                 raise OperatorError(
@@ -694,6 +895,7 @@ class OperatorService:
                     "model_transition_in_progress",
                     "a model transition is already in progress",
                 )
+            self._require_no_pending_continuation_locked()
             if (
                 self._creating_owners
                 or self._retiring_by_owner
@@ -780,6 +982,8 @@ class OperatorService:
                 )
             self._target_client = target_client
             self._target_manifest = manifest
+            self._target_binding_generation += 1
+            self._target_binding_fingerprint = _target_binding_fingerprint(manifest)
             self._target_available = True
             self._model_transition_binding_changed = True
 
@@ -854,6 +1058,7 @@ class OperatorService:
         owner = _identifier(owner_id, field_name="owner_id")
         with self._lock:
             self._require_work_available()
+            self._require_no_pending_continuation_locked(owner)
             if owner in self._creating_owners:
                 raise OperatorError(
                     409,
@@ -1051,6 +1256,54 @@ class OperatorService:
     def _owner_cleanup_pending_locked(self, owner: str) -> bool:
         return bool(self._retiring_by_owner.get(owner))
 
+    def _continuation_available_locked(self) -> bool:
+        return (
+            self._target_available
+            and getattr(
+                self._target_client,
+                "supports_idempotent_session_create",
+                False,
+            )
+            is True
+        )
+
+    def _pending_continuation_locked(
+        self,
+        owner: str | None = None,
+    ) -> tuple[str, _ContinuationRequest] | None:
+        owners = (
+            ((owner, self._continuation_requests_by_owner.get(owner)),)
+            if owner is not None
+            else tuple(self._continuation_requests_by_owner.items())
+        )
+        for _pending_owner, requests in owners:
+            if requests is None:
+                continue
+            for client_request_id, request in requests.items():
+                if request.state in {
+                    _CONTINUATION_CREATING,
+                    _CONTINUATION_RETRY_REQUIRED,
+                }:
+                    return client_request_id, request
+        return None
+
+    def _require_no_pending_continuation_locked(self, owner: str | None = None) -> None:
+        pending = self._pending_continuation_locked(owner)
+        if pending is None:
+            return
+        if pending[1].state == _CONTINUATION_CREATING:
+            raise OperatorError(
+                409,
+                "conversation_operation_in_progress",
+                "a conversation operation is already in progress",
+            )
+        if pending[1].state == _CONTINUATION_RETRY_REQUIRED:
+            raise OperatorError(
+                409,
+                "continuation_recovery_pending",
+                "an ambiguous continuation must be retried or cleared by logout",
+            )
+
     def _mark_retiring_locked(self, conversation: _Conversation) -> None:
         self._retiring_by_owner.setdefault(conversation.owner_id, set()).add(id(conversation))
 
@@ -1068,6 +1321,7 @@ class OperatorService:
         request_id: str,
         *,
         source: tuple[str, str],
+        source_snapshot: str | None,
         requested_seed: int | None,
     ) -> dict[str, Any] | None:
         requests = self._continuation_requests_by_owner.get(owner)
@@ -1087,6 +1341,7 @@ class OperatorService:
                     "conversation_operation_in_progress",
                     "a conversation operation is already in progress",
                 )
+            self._require_no_pending_continuation_locked(owner)
             if len(requests) >= _MAX_CONTINUATION_REQUESTS_PER_OWNER:
                 raise OperatorError(
                     409,
@@ -1094,11 +1349,44 @@ class OperatorService:
                     "continuation request quota is exhausted for this login session",
                 )
             return None
-        if previous.source != source or previous.requested_seed != requested_seed:
+        if (
+            previous.source != source
+            or previous.source_snapshot != source_snapshot
+            or previous.requested_seed != requested_seed
+        ):
+            if previous.state in {
+                _CONTINUATION_CREATING,
+                _CONTINUATION_RETRY_REQUIRED,
+            }:
+                raise OperatorError(
+                    409,
+                    "continuation_recovery_pending",
+                    "the retained continuation must be retried with its original identity",
+                )
             raise OperatorError(
                 409,
                 "continuation_request_conflict",
                 "client_request_id was already used for another continuation",
+            )
+        if previous.state == _CONTINUATION_CREATING:
+            raise OperatorError(
+                409,
+                "conversation_operation_in_progress",
+                "a conversation operation is already in progress",
+            )
+        if previous.state == _CONTINUATION_RETRY_REQUIRED:
+            return None
+        if previous.state == _CONTINUATION_TOMBSTONE:
+            raise OperatorError(
+                409,
+                "continuation_request_expired",
+                "the continuation request no longer identifies the active conversation",
+            )
+        if previous.state != _CONTINUATION_ACTIVE:
+            raise OperatorError(
+                500,
+                "invalid_continuation_state",
+                "continuation state is invalid",
             )
         active = self._active_by_owner.get(owner)
         if active is not None and active.conversation_id == previous.conversation_id:
@@ -1109,6 +1397,7 @@ class OperatorService:
                     "a conversation operation is already in progress",
                 )
             return self._serialize(active)
+        self._tombstone_continuation_request_locked(previous)
         raise OperatorError(
             409,
             "continuation_request_expired",
@@ -1123,6 +1412,58 @@ class OperatorService:
     ) -> None:
         requests = self._continuation_requests_by_owner.setdefault(owner, {})
         requests[request_id] = request
+
+    @staticmethod
+    def _tombstone_continuation_request_locked(
+        request: _ContinuationRequest,
+    ) -> None:
+        request.state = _CONTINUATION_TOMBSTONE
+        request.conversation_id = None
+        request.transcript = None
+        request.target_request_id = None
+
+    def _session_create_failure_disposition(
+        self,
+        exc: Exception,
+        *,
+        session_created: bool,
+    ) -> str:
+        if session_created:
+            return "failed"
+        if isinstance(exc, LabError):
+            if exc.code in _TERMINAL_SESSION_CREATE_CODES:
+                return "terminal"
+        if self._ambiguous_error_predicate(exc):
+            return "ambiguous"
+        if isinstance(exc, LabError):
+            if exc.code in _RETRYABLE_SESSION_CREATE_CODES or exc.status >= 500:
+                return "retryable"
+        return "failed"
+
+    def _continuation_target_request_id_locked(
+        self,
+        owner: str,
+        client_request_id: str,
+        source_snapshot: str | None,
+    ) -> str:
+        digest = hmac.new(
+            self._continuation_hmac_key,
+            digestmod=hashlib.sha256,
+        )
+        digest.update(b"aicomp-operator-continuation-target-create-v1\x00")
+        snapshot_identity = (
+            b"\x00" if source_snapshot is None else b"\x01" + source_snapshot.encode("ascii")
+        )
+        for encoded in (
+            owner.encode("utf-8"),
+            client_request_id.encode("ascii"),
+            snapshot_identity,
+            str(self._target_binding_generation).encode("ascii"),
+            self._target_binding_fingerprint.encode("ascii"),
+        ):
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+        return digest.hexdigest()
 
     def _require_running(self) -> None:
         if self._closed:
@@ -1312,6 +1653,20 @@ def _continuation_seed(value: Any) -> int | None:
     return value
 
 
+def _continuation_source_snapshot(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        decode_archive_snapshot_envelope(value)
+    except ValueError as exc:
+        raise OperatorError(
+            400,
+            "invalid_continuation_snapshot",
+            "continuation snapshot is invalid",
+        ) from exc
+    return value
+
+
 def _continuation_projection(
     continuation: Mapping[str, Any],
     *,
@@ -1478,6 +1833,11 @@ def _copy_target_manifest(value: Any) -> dict[str, Any] | None:
     if len(encoded) > MAX_RESPONSE_BYTES:
         raise ValueError("target_manifest exceeds the response size limit")
     return manifest
+
+
+def _target_binding_fingerprint(manifest: Mapping[str, Any] | None) -> str:
+    payload = {} if manifest is None else dict(manifest)
+    return hashlib.sha256(canonical_json_bytes({"target_manifest": payload})).hexdigest()
 
 
 def _utc_timestamp(value: Any) -> str:

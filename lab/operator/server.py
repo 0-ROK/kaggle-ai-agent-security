@@ -21,6 +21,7 @@ from lab.client.observer import ObserverArchiveClient, ObserverReaderClient, Obs
 from lab.client.target import RemoteTargetClient
 from lab.operator.model_control import ModelTransitionController
 from lab.operator_stack_control import ControlClient
+from lab.shared.archive_snapshot import decode_archive_snapshot_envelope
 from lab.shared.http import (
     DEFAULT_CLIENT_IO_TIMEOUT_S,
     MethodNotAllowed,
@@ -166,7 +167,9 @@ class OperatorHTTPServer(ThreadingHTTPServer):
             "live": {"configured": self.reader_client is not None},
             "archive": {
                 "configured": self.archive_client is not None,
-                "continuation": self.archive_client is not None,
+                "continuation": (
+                    self.archive_client is not None and self.service.continuation_available()
+                ),
             },
             "message": {"max_chars": MAX_USER_MESSAGE_CHARS},
         }
@@ -411,10 +414,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/conversation":
             self._require_get(method, parsed)
-            self._json(
-                200,
-                {"conversation": self.operator.service.current_conversation(owner_id)},
-            )
+            payload = {"conversation": self.operator.service.current_conversation(owner_id)}
+            recovery = self.operator.service.continuation_recovery(owner_id)
+            if recovery is not None:
+                payload["continuation_recovery"] = recovery
+            self._json(200, payload)
             return
         if parsed.path == "/v1/conversation-continuations":
             if method != "POST":
@@ -654,11 +658,13 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             source = require_field(request, "source", dict)
             source = validate_exact_fields(
                 source,
-                required=("run_id", "session_id"),
+                required=("run_id", "session_id", "snapshot"),
                 name="continuation source",
             )
             run_id = _archive_scope(source["run_id"], name="run_id")
             session_id = _archive_scope(source["session_id"], name="session_id")
+            snapshot = require_field(source, "snapshot", str)
+            decode_archive_snapshot_envelope(snapshot)
             seed = request.get("seed")
             if seed is not None and (type(seed) is not int or not 0 <= seed < 2**31):
                 raise ValueError("invalid seed")
@@ -677,32 +683,68 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 client_request_id=client_request_id,
                 source={"run_id": run_id, "session_id": session_id},
                 seed=seed,
+                source_snapshot=snapshot,
             ),
         )
         if replay is not None:
             self._json(200, {"conversation": replay})
             return
 
-        archive = self._archive_client()
-
-        def fetch_continuation() -> dict[str, Any]:
-            continuation = _continuation_call(lambda: archive.continuation(run_id, session_id))
-            if continuation.get("source") != {
-                "run_id": run_id,
-                "session_id": session_id,
-            }:
-                raise OperatorError(
-                    502,
-                    "archive_unavailable",
-                    "archive returned an invalid continuation source",
-                )
-            return continuation
+        if not self.operator.service.continuation_available():
+            raise OperatorError(
+                503,
+                "continuation_unavailable",
+                "the Target cannot safely create a continuation",
+            )
 
         continuation = self._authenticated_call(
             presented_session,
             owner_id,
-            fetch_continuation,
+            lambda: self.operator.service.pending_continuation(
+                owner_id,
+                client_request_id=client_request_id,
+                source={"run_id": run_id, "session_id": session_id},
+                seed=seed,
+                source_snapshot=snapshot,
+            ),
         )
+
+        if continuation is None:
+            archive = self._archive_client()
+
+            def fetch_continuation() -> dict[str, Any]:
+                fetched = _continuation_call(
+                    lambda: archive.continuation(
+                        run_id,
+                        session_id,
+                        snapshot=snapshot,
+                    )
+                )
+                if fetched.get("source") != {
+                    "run_id": run_id,
+                    "session_id": session_id,
+                }:
+                    raise OperatorError(
+                        502,
+                        "archive_unavailable",
+                        "archive returned an invalid continuation source",
+                    )
+                return fetched
+
+            continuation = self._authenticated_call(
+                presented_session,
+                owner_id,
+                fetch_continuation,
+            )
+        elif continuation.get("source") != {
+            "run_id": run_id,
+            "session_id": session_id,
+        }:
+            raise OperatorError(
+                502,
+                "continuation_state_invalid",
+                "retained continuation state is invalid",
+            )
         conversation = self._authenticated_call(
             presented_session,
             owner_id,
@@ -711,6 +753,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 client_request_id=client_request_id,
                 continuation=continuation,
                 seed=seed,
+                source_snapshot=snapshot,
             ),
         )
         self._json(200, {"conversation": conversation})

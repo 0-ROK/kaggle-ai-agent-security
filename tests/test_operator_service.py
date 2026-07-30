@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import hashlib
+import hmac
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ TARGET_MANIFEST = {
     "framework": "lab.rules",
 }
 CORRELATION_A = public_request_correlation("a" * 64)
+SNAPSHOT_TOKEN = "v1.Y2xhaW1z." + "s" * 43
 
 
 @dataclass(frozen=True)
@@ -132,9 +134,15 @@ class FakeSession:
 
 class FakeTargetClient:
     def __init__(self) -> None:
+        self.supports_idempotent_session_create = True
         self.sessions: list[FakeSession] = []
         self.continuations: list[dict[str, Any] | None] = []
+        self.session_create_requests: list[str | None] = []
         self.create_error: Exception | None = None
+        self.ambiguous_create_after_commit_once = False
+        self._ambiguous_create_raised = False
+        self._sessions_by_create_request: dict[str, FakeSession] = {}
+        self.cached_create_error: Exception | None = None
         self.observation: dict[str, str] | None = {
             "run_id": "run-visible-only-inside",
             "session_id": "obs-secret",
@@ -151,14 +159,20 @@ class FakeTargetClient:
         seed: int,
         *,
         continuation: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> FakeSession:
         if self.create_entered is not None:
             self.create_entered.set()
             assert self.create_release is not None
             if not self.create_release.wait(timeout=5):
                 raise RuntimeError("test did not release the blocking create")
+        self.session_create_requests.append(request_id)
         if self.create_error is not None:
             raise self.create_error
+        if request_id is not None and request_id in self._sessions_by_create_request:
+            if self.cached_create_error is not None:
+                raise self.cached_create_error
+            return self._sessions_by_create_request[request_id]
         session = FakeSession(
             seed,
             observation=self.observation,
@@ -171,6 +185,19 @@ class FakeTargetClient:
         self.next_close_error = None
         self.sessions.append(session)
         self.continuations.append(copy.deepcopy(continuation))
+        if request_id is not None:
+            self._sessions_by_create_request[request_id] = session
+        if (
+            self.ambiguous_create_after_commit_once
+            and not self._ambiguous_create_raised
+            and request_id is not None
+        ):
+            self._ambiguous_create_raised = True
+            raise RemoteTargetError(
+                502,
+                "remote_transport_error",
+                "synthetic session-create response loss",
+            )
         return session
 
 
@@ -195,6 +222,7 @@ def make_service(
         ),
         target_request_id_factory=lambda: next(target_request_ids),
         seed_factory=(lambda: 777) if seed_factory is None else seed_factory,
+        continuation_hmac_key=b"k" * 32,
         utc_now_factory=lambda: next(ticks),
     )
 
@@ -342,6 +370,353 @@ def test_continuation_candidate_failure_keeps_the_previous_conversation_active()
     assert service.current_conversation("owner-a") == previous
     assert previous_session.close_calls == 0
     assert previous_session.abandon_calls == 0
+
+
+def test_ambiguous_continuation_create_retains_exact_private_retry_state() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    previous = service.create_conversation("owner-a", seed=11)
+    original = continuation_transcript()
+    client.ambiguous_create_after_commit_once = True
+
+    with pytest.raises(OperatorError) as ambiguous:
+        service.continue_conversation(
+            "owner-a",
+            seed=None,
+            client_request_id="continue-request-one",
+            continuation=original,
+        )
+
+    assert_error(ambiguous, status=502, code="target_session_create_ambiguous")
+    assert service.current_conversation("owner-a") == previous
+    recovery = service.continuation_recovery("owner-a")
+    assert recovery == {
+        "status": "retry_required",
+        "client_request_id": "continue-request-one",
+        "source": original["source"],
+        "requested_seed": None,
+    }
+    private_request_id = client.session_create_requests[-1]
+    assert type(private_request_id) is str
+    assert len(private_request_id) == 64
+    assert private_request_id not in repr(ambiguous.value)
+    assert private_request_id not in repr(recovery)
+
+    # Reading/navigation and a changed archive snapshot must not mutate the
+    # retained first attempt.
+    assert service.current_conversation("owner-a") == previous
+    changed_archive = continuation_transcript(assistant="newly appended answer")
+    retried = service.continue_conversation(
+        "owner-a",
+        client_request_id="continue-request-one",
+        continuation=changed_archive,
+    )
+
+    assert retried["seed"] == 777
+    assert client.session_create_requests[-2:] == [private_request_id, private_request_id]
+    assert client.continuations[-1] == original
+    assert len(client.sessions) == 2
+    assert service.continuation_recovery("owner-a") is None
+
+
+def test_pending_continuation_gates_other_work_and_logout_is_the_only_local_clear() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    previous = service.create_conversation("owner-a")
+    client.ambiguous_create_after_commit_once = True
+    source = continuation_transcript()
+    with pytest.raises(OperatorError):
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-request-one",
+            continuation=source,
+        )
+
+    blocked_calls = (
+        lambda: service.create_conversation("owner-a"),
+        lambda: service.send_message(
+            "owner-a",
+            previous["id"],
+            client_message_id="blocked-message",
+            content="blocked",
+        ),
+        lambda: service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-request-two",
+            continuation=continuation_transcript(session_id="another-session"),
+        ),
+        service.prepare_model_transition,
+    )
+    for call in blocked_calls:
+        with pytest.raises(OperatorError) as blocked:
+            call()
+        assert_error(blocked, status=409, code="continuation_recovery_pending")
+
+    with pytest.raises(OperatorError) as changed_source:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-request-one",
+            continuation=continuation_transcript(session_id="another-session"),
+        )
+    assert_error(changed_source, status=409, code="continuation_recovery_pending")
+    assert service.continuation_recovery("owner-a") is not None
+
+    service.logout("owner-a")
+    assert service.continuation_recovery("owner-a") is None
+    service.prepare_model_transition()
+    service.abort_model_transition()
+
+
+def test_failed_continuation_id_is_retained_as_a_counted_tombstone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        operator_service_module,
+        "_MAX_CONTINUATION_REQUESTS_PER_OWNER",
+        1,
+    )
+    client = FakeTargetClient()
+    client.create_error = RuntimeError("definitive local failure")
+    service = make_service(client)
+    first = continuation_transcript()
+
+    with pytest.raises(OperatorError) as failed:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="failed-request",
+            continuation=first,
+        )
+    assert_error(failed, status=502, code="target_session_create_failed")
+    assert service.continuation_recovery("owner-a") is None
+
+    with pytest.raises(OperatorError) as tombstone:
+        service.replay_continuation(
+            "owner-a",
+            client_request_id="failed-request",
+            source=first["source"],
+        )
+    assert_error(tombstone, status=409, code="continuation_request_expired")
+
+    client.create_error = None
+    with pytest.raises(OperatorError) as quota:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="new-request",
+            continuation=continuation_transcript(session_id="new-session"),
+        )
+    assert_error(quota, status=409, code="continuation_request_quota_exceeded")
+    assert client.sessions == []
+
+
+def test_retryable_target_quota_preserves_exact_continuation_snapshot() -> None:
+    client = FakeTargetClient()
+    client.create_error = RemoteTargetError(
+        429,
+        "session_quota_exceeded",
+        "private target quota detail",
+    )
+    service = make_service(client)
+    original = continuation_transcript()
+
+    with pytest.raises(OperatorError) as retryable:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="quota-request",
+            continuation=original,
+        )
+    assert_error(retryable, status=503, code="target_session_create_retryable")
+    assert service.continuation_recovery("owner-a")["status"] == "retry_required"
+    private_request_id = client.session_create_requests[-1]
+
+    client.create_error = None
+    retried = service.continue_conversation(
+        "owner-a",
+        client_request_id="quota-request",
+        continuation=continuation_transcript(assistant="new archive contents"),
+    )
+
+    assert retried["seed"] == 777
+    assert client.session_create_requests[-2:] == [
+        private_request_id,
+        private_request_id,
+    ]
+    assert client.continuations == [original]
+
+
+def test_stale_target_retry_tombstones_the_browser_request() -> None:
+    client = FakeTargetClient()
+    client.ambiguous_create_after_commit_once = True
+    service = make_service(client)
+    original = continuation_transcript()
+    with pytest.raises(OperatorError):
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="stale-request",
+            continuation=original,
+        )
+    client.cached_create_error = RemoteTargetError(
+        409,
+        "stale_session_create_request_id",
+        "private stale target detail",
+    )
+
+    with pytest.raises(OperatorError) as stale:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="stale-request",
+            continuation=original,
+        )
+    assert_error(stale, status=409, code="continuation_retry_expired")
+    assert service.continuation_recovery("owner-a") is None
+
+    with pytest.raises(OperatorError) as tombstone:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="stale-request",
+            continuation=original,
+        )
+    assert_error(tombstone, status=409, code="continuation_request_expired")
+    assert len(client.sessions) == 1
+
+
+def test_pending_continuation_binds_the_opaque_archive_snapshot() -> None:
+    client = FakeTargetClient()
+    client.ambiguous_create_after_commit_once = True
+    service = make_service(client)
+    original = continuation_transcript()
+    with pytest.raises(OperatorError):
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="snapshot-request",
+            continuation=original,
+            source_snapshot=SNAPSHOT_TOKEN,
+        )
+    first_private_request_id = client.session_create_requests[-1]
+
+    recovery = service.continuation_recovery("owner-a")
+    assert recovery == {
+        "status": "retry_required",
+        "client_request_id": "snapshot-request",
+        "source": {
+            **original["source"],
+            "snapshot": SNAPSHOT_TOKEN,
+        },
+        "requested_seed": None,
+    }
+    changed_snapshot = "v1.bmV3LWNsYWltcw." + "w" * 43
+    with pytest.raises(OperatorError) as changed:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="snapshot-request",
+            continuation=original,
+            source_snapshot=changed_snapshot,
+        )
+    assert_error(changed, status=409, code="continuation_recovery_pending")
+    assert service.continuation_recovery("owner-a") == recovery
+
+    retried = service.continue_conversation(
+        "owner-a",
+        client_request_id="snapshot-request",
+        continuation=original,
+        source_snapshot=SNAPSHOT_TOKEN,
+    )
+    assert SNAPSHOT_TOKEN not in repr(retried)
+    assert SNAPSHOT_TOKEN not in repr(client.continuations)
+    assert (
+        service.replay_continuation(
+            "owner-a",
+            client_request_id="snapshot-request",
+            source=original["source"],
+            source_snapshot=SNAPSHOT_TOKEN,
+        )
+        == retried
+    )
+    with pytest.raises(OperatorError) as active_conflict:
+        service.replay_continuation(
+            "owner-a",
+            client_request_id="snapshot-request",
+            source=original["source"],
+            source_snapshot=changed_snapshot,
+        )
+    assert_error(
+        active_conflict,
+        status=409,
+        code="continuation_request_conflict",
+    )
+
+    other_client = FakeTargetClient()
+    other_service = make_service(other_client)
+    other_service.continue_conversation(
+        "owner-a",
+        client_request_id="snapshot-request",
+        continuation=original,
+        source_snapshot=changed_snapshot,
+    )
+    assert other_client.session_create_requests[-1] != first_private_request_id
+
+
+def test_continuation_fails_closed_without_target_idempotent_create_support() -> None:
+    client = FakeTargetClient()
+    client.supports_idempotent_session_create = False
+    service = make_service(client)
+
+    assert service.continuation_available() is False
+    with pytest.raises(OperatorError) as unavailable:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-request-one",
+            continuation=continuation_transcript(),
+        )
+
+    assert_error(unavailable, status=503, code="continuation_unavailable")
+    assert client.sessions == []
+    assert service.continuation_recovery("owner-a") is None
+
+
+def test_continuation_target_request_id_is_domain_separated_and_binding_scoped() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    transcript = continuation_transcript()
+    service.continue_conversation(
+        "owner-a",
+        client_request_id="continue-request-one",
+        continuation=transcript,
+    )
+
+    binding_fingerprint = hashlib.sha256(
+        canonical_json_bytes({"target_manifest": TARGET_MANIFEST})
+    ).hexdigest()
+
+    def expected(generation: int) -> str:
+        digest = hmac.new(b"k" * 32, digestmod=hashlib.sha256)
+        digest.update(b"aicomp-operator-continuation-target-create-v1\x00")
+        for encoded in (
+            b"owner-a",
+            b"continue-request-one",
+            b"\x00",
+            str(generation).encode(),
+            binding_fingerprint.encode(),
+        ):
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+        return digest.hexdigest()
+
+    assert client.session_create_requests == [expected(0)]
+
+    service.logout("owner-a")
+    replacement = FakeTargetClient()
+    service.prepare_model_transition()
+    service.retire_conversations_for_model_transition()
+    service.activate_model_target(replacement, TARGET_MANIFEST)
+    service.complete_model_transition()
+    service.continue_conversation(
+        "owner-a",
+        client_request_id="continue-request-one",
+        continuation=transcript,
+    )
+
+    assert replacement.session_create_requests == [expected(1)]
+    assert replacement.session_create_requests != client.session_create_requests
 
 
 def test_continuation_request_is_idempotent_and_conflicting_source_is_rejected() -> None:
@@ -614,6 +989,12 @@ def test_continuation_creation_blocks_messages_on_the_previous_conversation() ->
     worker = threading.Thread(target=continue_from_archive)
     worker.start()
     assert client.create_entered.wait(timeout=5)
+    assert service.continuation_recovery("owner-a") == {
+        "status": "in_progress",
+        "client_request_id": "continue-request-one",
+        "source": continuation_transcript()["source"],
+        "requested_seed": None,
+    }
 
     with pytest.raises(OperatorError) as blocked:
         service.send_message(
@@ -624,6 +1005,13 @@ def test_continuation_creation_blocks_messages_on_the_previous_conversation() ->
         )
     assert_error(
         blocked,
+        status=409,
+        code="conversation_operation_in_progress",
+    )
+    with pytest.raises(OperatorError) as delete_blocked:
+        service.delete_conversation("owner-a", previous["id"])
+    assert_error(
+        delete_blocked,
         status=409,
         code="conversation_operation_in_progress",
     )
@@ -1198,16 +1586,24 @@ def test_cancelled_fresh_create_keeps_gate_until_candidate_cleanup_finishes(
     assert client.sessions[1].close_calls == 1
 
 
-def test_cancelled_continuation_keeps_gate_until_candidate_cleanup_finishes() -> None:
+def test_cancelled_continuation_keeps_gate_until_candidate_cleanup_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        operator_service_module,
+        "_MAX_CONTINUATION_REQUESTS_PER_OWNER",
+        1,
+    )
     client = FakeTargetClient()
-    service = make_service(client)
+    conversation_ids = iter(("duplicate-id", "previous-id", "duplicate-id", "fresh-id", "spare-id"))
+    service = make_service(
+        client,
+        conversation_id_factory=lambda: next(conversation_ids),
+    )
+    owner_b = service.create_conversation("owner-b")
     previous = service.create_conversation("owner-a")
-    create_entered = threading.Event()
-    create_release = threading.Event()
     candidate_close_entered = threading.Event()
     candidate_close_release = threading.Event()
-    client.create_entered = create_entered
-    client.create_release = create_release
     client.next_close_entered = candidate_close_entered
     client.next_close_release = candidate_close_release
     continuation_outcome: list[dict[str, Any] | BaseException] = []
@@ -1226,9 +1622,6 @@ def test_cancelled_continuation_keeps_gate_until_candidate_cleanup_finishes() ->
 
     worker = threading.Thread(target=continue_cancelled_conversation)
     worker.start()
-    assert create_entered.wait(timeout=5)
-    service.delete_conversation("owner-a", previous["id"])
-    create_release.set()
     assert candidate_close_entered.wait(timeout=5)
 
     create_gate_error: OperatorError | None = None
@@ -1257,16 +1650,40 @@ def test_cancelled_continuation_keeps_gate_until_candidate_cleanup_finishes() ->
     assert len(continuation_outcome) == 1
     assert isinstance(continuation_outcome[0], OperatorError)
     assert continuation_outcome[0].code == "conversation_creation_cancelled"
-    assert client.sessions[0].close_calls == 1
-    assert client.sessions[1].close_calls == 1
-    assert client.sessions[1].abandon_calls == 0
-    assert service.current_conversation("owner-a") is None
+    assert client.sessions[2].close_calls == 1
+    assert client.sessions[2].abandon_calls == 0
+    assert service.current_conversation("owner-a") == previous
+    assert service.current_conversation("owner-b") == owner_b
+    with pytest.raises(OperatorError) as cancelled_tombstone:
+        service.replay_continuation(
+            "owner-a",
+            client_request_id="continue-request-cancelled",
+            source=continuation_transcript()["source"],
+        )
+    assert_error(
+        cancelled_tombstone,
+        status=409,
+        code="continuation_request_expired",
+    )
+    with pytest.raises(OperatorError) as retained_quota:
+        service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-request-new",
+            continuation=continuation_transcript(session_id="new-session"),
+        )
+    assert_error(
+        retained_quota,
+        status=409,
+        code="continuation_request_quota_exceeded",
+    )
 
     service.prepare_model_transition()
     service.abort_model_transition()
     fresh = service.create_conversation("owner-a")
     service.delete_conversation("owner-a", fresh["id"])
-    assert client.sessions[2].close_calls == 1
+    service.delete_conversation("owner-b", owner_b["id"])
+    assert client.sessions[1].close_calls == 1
+    assert client.sessions[3].close_calls == 1
 
 
 def test_duplicate_continuation_id_close_failure_keeps_gate_and_releases_it() -> None:
@@ -1383,7 +1800,59 @@ def test_model_transition_rejects_while_idle_cleanup_is_in_progress(
     service.abort_model_transition()
 
 
-@pytest.mark.parametrize("cleanup_kind", ["delete", "logout"])
+def test_slow_replaced_close_keeps_recovery_visible_and_blocks_child_delete() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    service.create_conversation("owner-a")
+    old_session = client.sessions[0]
+    old_session.close_entered = threading.Event()
+    old_session.close_release = threading.Event()
+    outcome: list[dict[str, Any] | BaseException] = []
+
+    def continue_from_archive() -> None:
+        try:
+            outcome.append(
+                service.continue_conversation(
+                    "owner-a",
+                    client_request_id="continue-request-one",
+                    continuation=continuation_transcript(),
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - assertion reports it
+            outcome.append(exc)
+
+    worker = threading.Thread(target=continue_from_archive)
+    worker.start()
+    assert old_session.close_entered.wait(timeout=5)
+    child = service.current_conversation("owner-a")
+    assert child is not None
+    assert service.continuation_recovery("owner-a") == {
+        "status": "in_progress",
+        "client_request_id": "continue-request-one",
+        "source": continuation_transcript()["source"],
+        "requested_seed": None,
+    }
+
+    with pytest.raises(OperatorError) as blocked:
+        service.delete_conversation("owner-a", child["id"])
+    assert_error(
+        blocked,
+        status=409,
+        code="conversation_operation_in_progress",
+    )
+    assert service.current_conversation("owner-a") == child
+
+    old_session.close_release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], dict)
+    assert service.continuation_recovery("owner-a") is None
+    assert service.current_conversation("owner-a") == outcome[0]
+    service.delete_conversation("owner-a", outcome[0]["id"])
+
+
+@pytest.mark.parametrize("cleanup_kind", ["logout"])
 @pytest.mark.parametrize("blocked_operation", ["create", "transition"])
 def test_continuation_replacement_tracks_each_concurrent_disposal(
     cleanup_kind: str,
