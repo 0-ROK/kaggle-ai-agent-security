@@ -393,14 +393,6 @@ class TargetRuntime:
         request_payload_hash = payload_sha256(
             {"seed": resolved_seed, "continuation": validated_continuation}
         )
-        lineage = (
-            None
-            if validated_continuation is None
-            else _continuation_lineage(
-                validated_continuation,
-                destination_config_fingerprint=self._target_manifest.get("config_fingerprint"),
-            )
-        )
         with self._lock:
             self._expire_idle_sessions()
             if request_id is not None:
@@ -436,6 +428,14 @@ class TargetRuntime:
                     "session_quota_exceeded",
                     "target session quota has been reached",
                 )
+            lineage = (
+                None
+                if validated_continuation is None
+                else _continuation_lineage(
+                    validated_continuation,
+                    destination_config_fingerprint=self._target_manifest.get("config_fingerprint"),
+                )
+            )
             telemetry_session = TargetTelemetrySession(self._telemetry)
             try:
                 creator = getattr(self._factory, "create_observed", None)
