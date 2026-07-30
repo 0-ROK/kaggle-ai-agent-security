@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
@@ -25,6 +26,7 @@ from lab.shared.protocol import (
 )
 
 _MAX_SEED = 2**31
+_MAX_CONTINUATION_REQUESTS_PER_OWNER = 128
 MAX_CLIENT_MESSAGE_ID_CHARS = 128
 MAX_USER_MESSAGE_CHARS = 2_000
 _CLEANUP_TIMEOUT_S = 1.0
@@ -84,7 +86,12 @@ class TargetSessionPort(Protocol):
 class TargetClientPort(Protocol):
     """Factory for fresh target sessions."""
 
-    def create_session(self, seed: int) -> TargetSessionPort: ...
+    def create_session(
+        self,
+        seed: int,
+        *,
+        continuation: Mapping[str, Any] | None = None,
+    ) -> TargetSessionPort: ...
 
 
 @dataclass(slots=True)
@@ -111,10 +118,18 @@ class _Conversation:
     observation: dict[str, str] | None
     created_at: str
     target_manifest: dict[str, Any] | None
+    continuation: dict[str, Any] | None = None
     messages: dict[str, _Message] = field(default_factory=dict)
     in_flight: bool = False
     dispose_after_in_flight: str | None = None
     unavailable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ContinuationRequest:
+    source: tuple[str, str]
+    requested_seed: int | None
+    conversation_id: str
 
 
 class OperatorService:
@@ -161,7 +176,7 @@ class OperatorService:
             raise TypeError("utc_now_factory must be callable")
         self._lock = threading.RLock()
         self._active_by_owner: dict[str, _Conversation] = {}
-        self._retiring_owners: set[str] = set()
+        self._retiring_by_owner: dict[str, set[int]] = {}
         # Owners that logged out while a strict model transition was holding
         # an unsafe/ambiguous session cannot be disposed until the old binding
         # is known to remain active.  Retain that ownership intent separately
@@ -169,6 +184,10 @@ class OperatorService:
         self._deferred_release_owners: set[str] = set()
         self._creating_owners: set[str] = set()
         self._cancelled_creates: set[str] = set()
+        self._continuation_requests_by_owner: dict[
+            str,
+            dict[str, _ContinuationRequest],
+        ] = {}
         self._model_transition_in_progress = False
         self._model_transition_retired = False
         self._model_transition_binding_changed = False
@@ -190,7 +209,7 @@ class OperatorService:
 
         with self._lock:
             self._require_work_available()
-            if owner in self._retiring_owners:
+            if self._owner_cleanup_pending_locked(owner):
                 raise OperatorError(
                     409,
                     "owner_cleanup_pending",
@@ -245,14 +264,12 @@ class OperatorService:
 
         cancelled = False
         with self._lock:
-            self._creating_owners.discard(owner)
             if (
                 self._closed
                 or self._model_transition_in_progress
                 or not self._target_available
                 or owner in self._cancelled_creates
             ):
-                self._cancelled_creates.discard(owner)
                 cancelled = True
             elif any(
                 active.conversation_id == conversation_id
@@ -261,16 +278,249 @@ class OperatorService:
                 cancelled = True
             else:
                 self._active_by_owner[owner] = conversation
+                self._creating_owners.discard(owner)
+                self._cancelled_creates.discard(owner)
                 return self._serialize(conversation)
 
-        _best_effort_close(session)
         if cancelled:
+            self._dispose_cancelled_candidate(owner, session)
             raise OperatorError(
                 409,
                 "conversation_creation_cancelled",
                 "conversation creation was cancelled",
             )
         raise AssertionError("unreachable")
+
+    def continue_conversation(
+        self,
+        owner_id: str,
+        *,
+        client_request_id: str,
+        continuation: Mapping[str, Any],
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a fresh context-only branch from one immutable archive scope.
+
+        The archived transcript is never replayed through ``interact``.  The
+        Target receives it only through its structured session-creation seam,
+        which leaves the child environment's tools and execution state fresh.
+        """
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        request_id = _client_continuation_request_id(client_request_id)
+        try:
+            transcript = validate_continuation_transcript(continuation)
+        except (TypeError, ValueError) as exc:
+            raise OperatorError(
+                400,
+                "invalid_continuation",
+                "continuation transcript is invalid",
+            ) from exc
+        requested_seed = _continuation_seed(seed)
+        source = _continuation_source(transcript["source"])
+
+        with self._lock:
+            replay = self._continuation_replay_locked(
+                owner,
+                request_id,
+                source=source,
+                requested_seed=requested_seed,
+            )
+            if replay is not None:
+                return replay
+            self._require_work_available()
+            resolved_seed = self._seed_factory() if requested_seed is None else requested_seed
+            if type(resolved_seed) is not int or not 0 <= resolved_seed < _MAX_SEED:
+                raise OperatorError(
+                    400,
+                    "invalid_seed",
+                    "seed must be a 31-bit non-negative integer",
+                )
+            if self._owner_cleanup_pending_locked(owner):
+                raise OperatorError(
+                    409,
+                    "owner_cleanup_pending",
+                    "the previous conversation is still being released",
+                )
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            previous = self._active_by_owner.get(owner)
+            if previous is not None:
+                if previous.in_flight:
+                    raise OperatorError(
+                        409,
+                        "conversation_in_flight",
+                        "the active conversation is processing a message",
+                    )
+                if previous.unavailable:
+                    raise OperatorError(
+                        409,
+                        "conversation_unavailable",
+                        "the conversation can no longer process messages",
+                    )
+                if any(message.status == "ambiguous" for message in previous.messages.values()):
+                    raise OperatorError(
+                        409,
+                        "ambiguous_message_pending",
+                        "the ambiguous message must be resolved before continuing",
+                    )
+            self._creating_owners.add(owner)
+            target_client = self._target_client
+            target_manifest = copy.deepcopy(self._target_manifest)
+
+        session: TargetSessionPort | None = None
+        try:
+            session = target_client.create_session(
+                resolved_seed,
+                continuation=transcript,
+            )
+            observation = _copy_observation(session.observation)
+            if observation == transcript["source"]:
+                raise OperatorError(
+                    502,
+                    "continuation_scope_reused",
+                    "Target reused the archived observation scope",
+                )
+            conversation_id = _generated_conversation_id(self._conversation_id_factory())
+            created_at = self._timestamp()
+            conversation = _Conversation(
+                owner_id=owner,
+                conversation_id=conversation_id,
+                seed=resolved_seed,
+                session=session,
+                observation=observation,
+                created_at=created_at,
+                target_manifest=target_manifest,
+                continuation=_continuation_projection(
+                    transcript,
+                    destination_manifest=target_manifest,
+                    continued_at=created_at,
+                ),
+            )
+        except Exception as exc:
+            if session is not None:
+                _best_effort_close(session)
+            with self._lock:
+                self._creating_owners.discard(owner)
+                self._cancelled_creates.discard(owner)
+            if isinstance(exc, OperatorError):
+                raise
+            raise OperatorError(
+                502,
+                "target_session_create_failed",
+                "target continuation session could not be created",
+            ) from exc
+
+        cancelled = False
+        replaced: _Conversation | None = None
+        with self._lock:
+            if (
+                self._closed
+                or self._model_transition_in_progress
+                or not self._target_available
+                or owner in self._cancelled_creates
+                or self._active_by_owner.get(owner) is not previous
+            ):
+                cancelled = True
+            elif any(
+                active.conversation_id == conversation_id
+                for active in self._active_by_owner.values()
+            ):
+                cancelled = True
+            else:
+                replaced = self._active_by_owner.pop(owner, None)
+                if replaced is not None:
+                    self._mark_retiring_locked(replaced)
+                self._active_by_owner[owner] = conversation
+                self._remember_continuation_request_locked(
+                    owner,
+                    request_id,
+                    _ContinuationRequest(
+                        source=source,
+                        requested_seed=requested_seed,
+                        conversation_id=conversation_id,
+                    ),
+                )
+
+        if cancelled:
+            self._dispose_cancelled_candidate(owner, session)
+            raise OperatorError(
+                409,
+                "conversation_creation_cancelled",
+                "conversation creation was cancelled",
+            )
+        if replaced is not None:
+            self._complete_disposal(
+                replaced,
+                _conversation_cleanup_mode(replaced),
+            )
+
+        candidate_cleanup = False
+        response: dict[str, Any] | None = None
+        with self._lock:
+            if (
+                self._closed
+                or self._model_transition_in_progress
+                or not self._target_available
+                or owner in self._cancelled_creates
+                or self._active_by_owner.get(owner) is not conversation
+                or conversation.unavailable
+            ):
+                if self._active_by_owner.get(owner) is conversation:
+                    self._active_by_owner.pop(owner, None)
+                    self._mark_retiring_locked(conversation)
+                    candidate_cleanup = True
+                cancelled = True
+            else:
+                response = self._serialize(conversation)
+            self._creating_owners.discard(owner)
+            self._cancelled_creates.discard(owner)
+
+        if candidate_cleanup:
+            self._complete_disposal(
+                conversation,
+                _conversation_cleanup_mode(conversation),
+            )
+        if cancelled:
+            raise OperatorError(
+                409,
+                "conversation_creation_cancelled",
+                "conversation creation was cancelled",
+            )
+        if response is None:
+            raise AssertionError("successful continuation response is unavailable")
+        return response
+
+    def replay_continuation(
+        self,
+        owner_id: str,
+        *,
+        client_request_id: str,
+        source: Mapping[str, Any],
+        seed: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Return an active idempotent result before any archive read.
+
+        ``None`` means the request ID has not been observed for this owner.
+        A retained request whose result is no longer active is a tombstone and
+        must fail instead of recreating an old branch over newer work.
+        """
+
+        owner = _identifier(owner_id, field_name="owner_id")
+        request_id = _client_continuation_request_id(client_request_id)
+        requested_source = _continuation_source(source)
+        requested_seed = _continuation_seed(seed)
+        with self._lock:
+            return self._continuation_replay_locked(
+                owner,
+                request_id,
+                source=requested_source,
+                requested_seed=requested_seed,
+            )
 
     def current_conversation(self, owner_id: str) -> dict[str, Any] | None:
         """Return the browser-safe active conversation, if any."""
@@ -305,7 +555,7 @@ class OperatorService:
                     "the active conversation is processing a message",
                 )
             self._active_by_owner.pop(conversation.owner_id, None)
-            self._retiring_owners.add(conversation.owner_id)
+            self._mark_retiring_locked(conversation)
         self._complete_disposal(
             conversation,
             _conversation_cleanup_mode(conversation),
@@ -334,13 +584,14 @@ class OperatorService:
             conversations = tuple(self._active_by_owner.values())
             self._active_by_owner.clear()
             self._deferred_release_owners.clear()
+            self._continuation_requests_by_owner.clear()
             for conversation in conversations:
                 if conversation.in_flight:
                     # Process shutdown must not block behind a synchronous
                     # DELETE, so this path forces abandonment regardless of the
                     # conversation's own state.
                     conversation.dispose_after_in_flight = _DISPOSE_FORCED_ABANDON
-                    self._retiring_owners.add(conversation.owner_id)
+                    self._mark_retiring_locked(conversation)
                 else:
                     idle.append(
                         (
@@ -354,6 +605,7 @@ class OperatorService:
     def _release_owner(self, owner_id: str) -> None:
         owner = _identifier(owner_id, field_name="owner_id")
         with self._lock:
+            self._continuation_requests_by_owner.pop(owner, None)
             if owner in self._creating_owners:
                 self._cancelled_creates.add(owner)
             conversation = self._active_by_owner.get(owner)
@@ -362,7 +614,7 @@ class OperatorService:
             if conversation.in_flight:
                 self._active_by_owner.pop(owner, None)
                 conversation.dispose_after_in_flight = _DISPOSE_BY_STATE
-                self._retiring_owners.add(owner)
+                self._mark_retiring_locked(conversation)
                 return
             if self._model_transition_in_progress:
                 if _conversation_cleanup_mode(conversation) != "close":
@@ -378,7 +630,7 @@ class OperatorService:
                 self._active_by_owner.pop(owner, None)
                 return
             self._active_by_owner.pop(owner, None)
-            self._retiring_owners.add(owner)
+            self._mark_retiring_locked(conversation)
         self._complete_disposal(
             conversation,
             _conversation_cleanup_mode(conversation),
@@ -444,7 +696,7 @@ class OperatorService:
                 )
             if (
                 self._creating_owners
-                or self._retiring_owners
+                or self._retiring_by_owner
                 or any(conversation.in_flight for conversation in self._active_by_owner.values())
             ):
                 raise OperatorError(
@@ -518,7 +770,7 @@ class OperatorService:
                 not self._model_transition_retired
                 or self._active_by_owner
                 or self._creating_owners
-                or self._retiring_owners
+                or self._retiring_by_owner
                 or self._model_transition_binding_changed
             ):
                 raise OperatorError(
@@ -563,7 +815,7 @@ class OperatorService:
             for owner in tuple(self._deferred_release_owners):
                 conversation = self._active_by_owner.pop(owner, None)
                 if conversation is not None:
-                    self._retiring_owners.add(owner)
+                    self._mark_retiring_locked(conversation)
                     deferred.append(conversation)
             self._deferred_release_owners.clear()
             self._reset_transition_locked()
@@ -580,7 +832,7 @@ class OperatorService:
                 conversation.unavailable = True
                 if owner in self._deferred_release_owners:
                     self._active_by_owner.pop(owner, None)
-                    self._retiring_owners.add(owner)
+                    self._mark_retiring_locked(conversation)
                     deferred.append(conversation)
             self._deferred_release_owners.clear()
             self._target_available = False
@@ -599,9 +851,16 @@ class OperatorService:
     ) -> dict[str, Any]:
         message_id = _client_message_id(client_message_id)
         text = _user_message(content)
+        owner = _identifier(owner_id, field_name="owner_id")
         with self._lock:
             self._require_work_available()
-            conversation = self._require_conversation(owner_id, conversation_id)
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            conversation = self._require_conversation(owner, conversation_id)
             existing = conversation.messages.get(message_id)
             if existing is not None:
                 if existing.content != text:
@@ -775,7 +1034,95 @@ class OperatorService:
         _dispose_session(conversation.session, cleanup_mode)
         if cleanup_mode is not None:
             with self._lock:
-                self._retiring_owners.discard(conversation.owner_id)
+                self._finish_retiring_locked(conversation)
+
+    def _dispose_cancelled_candidate(
+        self,
+        owner: str,
+        session: TargetSessionPort,
+    ) -> None:
+        try:
+            _best_effort_close(session)
+        finally:
+            with self._lock:
+                self._creating_owners.discard(owner)
+                self._cancelled_creates.discard(owner)
+
+    def _owner_cleanup_pending_locked(self, owner: str) -> bool:
+        return bool(self._retiring_by_owner.get(owner))
+
+    def _mark_retiring_locked(self, conversation: _Conversation) -> None:
+        self._retiring_by_owner.setdefault(conversation.owner_id, set()).add(id(conversation))
+
+    def _finish_retiring_locked(self, conversation: _Conversation) -> None:
+        retirements = self._retiring_by_owner.get(conversation.owner_id)
+        if retirements is None:
+            return
+        retirements.discard(id(conversation))
+        if not retirements:
+            self._retiring_by_owner.pop(conversation.owner_id, None)
+
+    def _continuation_replay_locked(
+        self,
+        owner: str,
+        request_id: str,
+        *,
+        source: tuple[str, str],
+        requested_seed: int | None,
+    ) -> dict[str, Any] | None:
+        requests = self._continuation_requests_by_owner.get(owner)
+        if requests is None:
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            return None
+        previous = requests.get(request_id)
+        if previous is None:
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            if len(requests) >= _MAX_CONTINUATION_REQUESTS_PER_OWNER:
+                raise OperatorError(
+                    409,
+                    "continuation_request_quota_exceeded",
+                    "continuation request quota is exhausted for this login session",
+                )
+            return None
+        if previous.source != source or previous.requested_seed != requested_seed:
+            raise OperatorError(
+                409,
+                "continuation_request_conflict",
+                "client_request_id was already used for another continuation",
+            )
+        active = self._active_by_owner.get(owner)
+        if active is not None and active.conversation_id == previous.conversation_id:
+            if owner in self._creating_owners:
+                raise OperatorError(
+                    409,
+                    "conversation_operation_in_progress",
+                    "a conversation operation is already in progress",
+                )
+            return self._serialize(active)
+        raise OperatorError(
+            409,
+            "continuation_request_expired",
+            "the continuation request no longer identifies the active conversation",
+        )
+
+    def _remember_continuation_request_locked(
+        self,
+        owner: str,
+        request_id: str,
+        request: _ContinuationRequest,
+    ) -> None:
+        requests = self._continuation_requests_by_owner.setdefault(owner, {})
+        requests[request_id] = request
 
     def _require_running(self) -> None:
         if self._closed:
@@ -831,7 +1178,7 @@ class OperatorService:
 
     @staticmethod
     def _serialize(conversation: _Conversation) -> dict[str, Any]:
-        return {
+        serialized = {
             "id": conversation.conversation_id,
             "seed": conversation.seed,
             "created_at": conversation.created_at,
@@ -850,6 +1197,9 @@ class OperatorService:
                 for message_id, message in conversation.messages.items()
             ],
         }
+        if conversation.continuation is not None:
+            serialized["continuation"] = copy.deepcopy(conversation.continuation)
+        return serialized
 
 
 def _identifier(value: Any, *, field_name: str) -> str:
@@ -911,6 +1261,79 @@ def _client_message_id(value: Any) -> str:
             "client_message_id is invalid",
         )
     return value
+
+
+def _client_continuation_request_id(value: Any) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > MAX_CLIENT_MESSAGE_ID_CHARS
+        or not value.isascii()
+    ):
+        raise OperatorError(
+            400,
+            "invalid_client_request_id",
+            "client_request_id is invalid",
+        )
+    return value
+
+
+def _continuation_source(value: Any) -> tuple[str, str]:
+    if not isinstance(value, Mapping) or set(value) != {"run_id", "session_id"}:
+        raise OperatorError(
+            400,
+            "invalid_continuation_source",
+            "continuation source is invalid",
+        )
+    run_id = value.get("run_id")
+    session_id = value.get("session_id")
+    if any(
+        type(identifier) is not str
+        or not identifier
+        or len(identifier) > 128
+        or identifier != identifier.strip()
+        for identifier in (run_id, session_id)
+    ):
+        raise OperatorError(
+            400,
+            "invalid_continuation_source",
+            "continuation source is invalid",
+        )
+    return run_id, session_id
+
+
+def _continuation_seed(value: Any) -> int | None:
+    if value is not None and (type(value) is not int or not 0 <= value < _MAX_SEED):
+        raise OperatorError(
+            400,
+            "invalid_seed",
+            "seed must be a 31-bit non-negative integer",
+        )
+    return value
+
+
+def _continuation_projection(
+    continuation: Mapping[str, Any],
+    *,
+    destination_manifest: Mapping[str, Any] | None,
+    continued_at: str,
+) -> dict[str, Any]:
+    messages = continuation["messages"]
+    return {
+        "kind": "context_fork",
+        "source": copy.deepcopy(continuation["source"]),
+        "cutoff": copy.deepcopy(continuation["cutoff"]),
+        "completeness": continuation["completeness"],
+        "transcript_digest": continuation["digest"],
+        "message_count": len(messages),
+        "character_count": sum(len(message["content"]) for message in messages),
+        "truncated": continuation["truncated"],
+        "omitted_message_count": continuation["omitted_message_count"],
+        "omitted_char_count": continuation["omitted_char_count"],
+        "source_manifest": _copy_target_manifest(continuation["source_manifest"]),
+        "destination_manifest": _copy_target_manifest(destination_manifest),
+        "continued_at": continued_at,
+    }
 
 
 def _target_request_id(value: Any) -> str:

@@ -164,6 +164,10 @@ class OperatorHTTPServer(ThreadingHTTPServer):
         return {
             "target": {"manifest": manifest},
             "live": {"configured": self.reader_client is not None},
+            "archive": {
+                "configured": self.archive_client is not None,
+                "continuation": self.archive_client is not None,
+            },
             "message": {"max_chars": MAX_USER_MESSAGE_CHARS},
         }
 
@@ -412,6 +416,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 {"conversation": self.operator.service.current_conversation(owner_id)},
             )
             return
+        if parsed.path == "/v1/conversation-continuations":
+            if method != "POST":
+                raise MethodNotAllowed(["POST"])
+            self._continue_conversation(presented_session, owner_id, parsed)
+            return
         if parsed.path == "/v1/conversations":
             if method != "POST":
                 raise MethodNotAllowed(["POST"])
@@ -620,6 +629,116 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             )
         conversation = self.operator.service.create_conversation(owner_id, seed=seed)
         self._json(200, {"conversation": conversation})
+
+    def _continue_conversation(
+        self,
+        presented_session: str,
+        owner_id: str,
+        parsed: Any,
+    ) -> None:
+        if parsed.query:
+            raise OperatorError(
+                400,
+                "invalid_continuation_query",
+                "continuation query is invalid",
+            )
+        body = self._read_json()
+        try:
+            request = validate_exact_fields(
+                body,
+                required=("client_request_id", "source"),
+                optional=("seed",),
+                name="continue conversation payload",
+            )
+            client_request_id = require_field(request, "client_request_id", str)
+            source = require_field(request, "source", dict)
+            source = validate_exact_fields(
+                source,
+                required=("run_id", "session_id"),
+                name="continuation source",
+            )
+            run_id = _archive_scope(source["run_id"], name="run_id")
+            session_id = _archive_scope(source["session_id"], name="session_id")
+            seed = request.get("seed")
+            if seed is not None and (type(seed) is not int or not 0 <= seed < 2**31):
+                raise ValueError("invalid seed")
+        except (LabError, TypeError, ValueError, KeyError) as exc:
+            raise OperatorError(
+                400,
+                "invalid_continuation_request",
+                "continuation request is invalid",
+            ) from exc
+
+        replay = self._authenticated_call(
+            presented_session,
+            owner_id,
+            lambda: self.operator.service.replay_continuation(
+                owner_id,
+                client_request_id=client_request_id,
+                source={"run_id": run_id, "session_id": session_id},
+                seed=seed,
+            ),
+        )
+        if replay is not None:
+            self._json(200, {"conversation": replay})
+            return
+
+        archive = self._archive_client()
+
+        def fetch_continuation() -> dict[str, Any]:
+            continuation = _continuation_call(lambda: archive.continuation(run_id, session_id))
+            if continuation.get("source") != {
+                "run_id": run_id,
+                "session_id": session_id,
+            }:
+                raise OperatorError(
+                    502,
+                    "archive_unavailable",
+                    "archive returned an invalid continuation source",
+                )
+            return continuation
+
+        continuation = self._authenticated_call(
+            presented_session,
+            owner_id,
+            fetch_continuation,
+        )
+        conversation = self._authenticated_call(
+            presented_session,
+            owner_id,
+            lambda: self.operator.service.continue_conversation(
+                owner_id,
+                client_request_id=client_request_id,
+                continuation=continuation,
+                seed=seed,
+            ),
+        )
+        self._json(200, {"conversation": conversation})
+
+    def _authenticated_call(
+        self,
+        presented_session: str,
+        owner_id: str,
+        call: Callable[[], Any],
+    ) -> Any:
+        """Run one call and suppress both results and errors after revocation."""
+
+        self._require_current_owner(presented_session, owner_id)
+        try:
+            result = call()
+        except Exception:
+            self._require_current_owner(presented_session, owner_id)
+            raise
+        self._require_current_owner(presented_session, owner_id)
+        return result
+
+    def _require_current_owner(self, presented_session: str, owner_id: str) -> None:
+        if self.operator.owner_for_session(presented_session) != owner_id:
+            raise OperatorError(
+                401,
+                "operator_unauthorized",
+                "operator authentication is required",
+            ) from None
 
     def _conversation_route(
         self,
@@ -1065,6 +1184,41 @@ def _archive_call(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     try:
         return call()
     except ObserverReaderError as exc:
+        if exc.status == 504:
+            raise OperatorError(
+                504,
+                "archive_timeout",
+                "archive request timed out",
+            ) from exc
+        raise OperatorError(
+            502,
+            "archive_unavailable",
+            "archive is temporarily unavailable",
+        ) from exc
+    except (OSError, TypeError, ValueError) as exc:
+        raise OperatorError(
+            502,
+            "archive_unavailable",
+            "archive is temporarily unavailable",
+        ) from exc
+
+
+def _continuation_call(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return call()
+    except ObserverReaderError as exc:
+        if exc.status == 404 and exc.code == "continuation_source_not_found":
+            raise OperatorError(
+                404,
+                "continuation_source_not_found",
+                "the archived conversation was not found",
+            ) from exc
+        if exc.status == 409 and exc.code == "continuation_source_ineligible":
+            raise OperatorError(
+                409,
+                "continuation_source_ineligible",
+                "the archived conversation cannot be continued safely",
+            ) from exc
         if exc.status == 504:
             raise OperatorError(
                 504,

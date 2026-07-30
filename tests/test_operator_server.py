@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import lab.operator.service as operator_service_module
 from lab.client.observer import ObserverReaderError
 from lab.client.target import RemoteTargetError
 from lab.operator.server import (
@@ -29,6 +30,7 @@ from lab.operator.server import (
     build_operator_server,
 )
 from lab.operator.service import OperatorService
+from lab.shared.continuation import seal_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 
 OPERATOR_TOKEN = "Oo1Pp2Qq3Rr4Ss5Tt6Uu7Vv8Ww9Xx0Yy"
@@ -114,14 +116,33 @@ class FakeTargetClient:
     def __init__(self, *, observed: bool = True) -> None:
         self.observed = observed
         self.sessions: list[FakeTargetSession] = []
+        self.create_error: Exception | None = None
+        self.create_entered: threading.Event | None = None
+        self.create_release: threading.Event | None = None
 
-    def create_session(self, seed: int) -> FakeTargetSession:
+    def create_session(
+        self,
+        seed: int,
+        *,
+        continuation: dict[str, Any] | None = None,
+    ) -> FakeTargetSession:
+        if self.create_entered is not None:
+            self.create_entered.set()
+        if self.create_release is not None and not self.create_release.wait(timeout=5):
+            raise RuntimeError("test target create release timed out")
+        if self.create_error is not None:
+            raise self.create_error
+        suffix = "" if not self.sessions else f"-{len(self.sessions) + 1}"
         observation = (
-            {"run_id": OBSERVATION_RUN, "session_id": OBSERVATION_SESSION}
+            {
+                "run_id": f"{OBSERVATION_RUN}{suffix}",
+                "session_id": f"{OBSERVATION_SESSION}{suffix}",
+            }
             if self.observed
             else None
         )
         session = FakeTargetSession(seed, observation=observation)
+        session.continuation = copy.deepcopy(continuation)
         self.sessions.append(session)
         return session
 
@@ -160,9 +181,51 @@ class FakeReader:
         yield from copy.deepcopy(self.records)
 
 
+def continuation_transcript(
+    *,
+    run_id: str = "archived-run",
+    session_id: str = "archived-session",
+    assistant: str = "archived answer",
+) -> dict[str, Any]:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {"run_id": run_id, "session_id": session_id},
+            "cutoff": {
+                "snapshot_max_event_id": 12,
+                "first_event_id": 7,
+                "last_event_id": 12,
+                "first_sequence": 3,
+                "last_sequence": 8,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "archived question"},
+                {"role": "assistant", "content": assistant},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": copy.deepcopy(TARGET_MANIFEST),
+        }
+    )
+
+
 class FakeArchive:
-    def __init__(self, *, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        continuation: dict[str, Any] | None = None,
+        continuation_entered: threading.Event | None = None,
+        continuation_release: threading.Event | None = None,
+    ) -> None:
         self.error = error
+        self.continuation_body = (
+            continuation_transcript() if continuation is None else copy.deepcopy(continuation)
+        )
+        self.continuation_entered = continuation_entered
+        self.continuation_release = continuation_release
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def _result(self, method: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -239,6 +302,17 @@ class FakeArchive:
                 "limit": limit,
             },
         )
+
+    def continuation(self, run_id: str, session_id: str) -> dict[str, Any]:
+        values = {"run_id": run_id, "session_id": session_id}
+        self.calls.append(("continuation", copy.deepcopy(values)))
+        if self.continuation_entered is not None:
+            self.continuation_entered.set()
+        if self.continuation_release is not None and not self.continuation_release.wait(timeout=5):
+            raise RuntimeError("test continuation release timed out")
+        if self.error is not None:
+            raise self.error
+        return copy.deepcopy(self.continuation_body)
 
 
 class FakeModelController:
@@ -579,6 +653,10 @@ def test_conversation_routes_isolate_owners_and_never_serialize_private_ids() ->
         with _request(first, url, server, "/v1/capabilities") as response:
             capabilities = json.load(response)
         assert capabilities["live"] == {"configured": False}
+        assert capabilities["archive"] == {
+            "configured": False,
+            "continuation": False,
+        }
         assert capabilities["message"] == {"max_chars": 2000}
 
         with _request(
@@ -897,6 +975,441 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
                 },
             ),
         ]
+
+
+def test_archive_continuation_creates_a_fresh_lineage_linked_conversation() -> None:
+    transcript = continuation_transcript()
+    archive = FakeArchive(continuation=transcript)
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={"seed": 42},
+        ) as response:
+            original = json.load(response)["conversation"]
+
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversation-continuations",
+            method="POST",
+            body={
+                "client_request_id": "continue-archive-1",
+                "source": copy.deepcopy(transcript["source"]),
+                "seed": 43,
+            },
+        ) as response:
+            continued = json.load(response)["conversation"]
+
+        assert continued["id"] != original["id"]
+        assert continued["seed"] == 43
+        assert continued["telemetry_scope"] == {
+            "run_id": f"{OBSERVATION_RUN}-2",
+            "session_id": f"{OBSERVATION_SESSION}-2",
+        }
+        assert continued["continuation"]["kind"] == "context_fork"
+        assert continued["continuation"]["source"] == transcript["source"]
+        assert continued["continuation"]["cutoff"] == transcript["cutoff"]
+        assert continued["continuation"]["transcript_digest"] == transcript["digest"]
+        assert "messages" not in continued["continuation"]
+        assert "archived question" not in json.dumps(continued)
+        assert "archived answer" not in json.dumps(continued)
+        assert archive.calls == [
+            (
+                "continuation",
+                {
+                    "run_id": transcript["source"]["run_id"],
+                    "session_id": transcript["source"]["session_id"],
+                },
+            )
+        ]
+        assert len(target.sessions) == 2
+        assert target.sessions[0].close_calls == 1
+        assert target.sessions[1].continuation == transcript
+
+
+def test_archive_continuation_accepts_only_source_identity_and_strict_fields() -> None:
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, target):
+        anonymous = urllib.request.build_opener()
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(
+                anonymous,
+                url,
+                server,
+                "/v1/conversation-continuations",
+                method="POST",
+                body={
+                    "client_request_id": "continue-archive-1",
+                    "source": {"run_id": "archived-run", "session_id": "archived-session"},
+                },
+            )
+        assert denied.value.code == 401
+
+        opener, _session = _login(url, server)
+        invalid_bodies = (
+            {
+                "client_request_id": "continue-archive-1",
+                "source": {"run_id": "archived-run", "session_id": "archived-session"},
+                "messages": [{"role": "user", "content": "browser supplied"}],
+            },
+            {
+                "client_request_id": "continue-archive-1",
+                "source": {"run_id": "archived-run"},
+            },
+            {
+                "client_request_id": "continue-archive-1",
+                "source": {"run_id": " archived-run", "session_id": "archived-session"},
+            },
+        )
+        for body in invalid_bodies:
+            with pytest.raises(urllib.error.HTTPError) as invalid:
+                _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/conversation-continuations",
+                    method="POST",
+                    body=body,
+                )
+            assert invalid.value.code == 400
+            assert _error(invalid.value)["code"] == "invalid_continuation_request"
+
+        with pytest.raises(urllib.error.HTTPError) as query:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/conversation-continuations?source=browser",
+                method="POST",
+                body={
+                    "client_request_id": "continue-archive-1",
+                    "source": {"run_id": "archived-run", "session_id": "archived-session"},
+                },
+            )
+        assert query.value.code == 400
+        assert _error(query.value)["code"] == "invalid_continuation_query"
+        assert archive.calls == []
+        assert target.sessions == []
+
+
+def test_archive_continuation_rechecks_auth_after_fetch_before_target_creation() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    archive = FakeArchive(
+        continuation_entered=entered,
+        continuation_release=release,
+    )
+    with running_operator(archive=archive) as (url, server, target):
+        opener, session = _login(url, server)
+        result: dict[str, Any] = {}
+
+        def request_continuation() -> None:
+            try:
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/conversation-continuations",
+                    method="POST",
+                    body={
+                        "client_request_id": "continue-archive-1",
+                        "source": {
+                            "run_id": "archived-run",
+                            "session_id": "archived-session",
+                        },
+                    },
+                ) as response:
+                    result["response"] = json.load(response)
+            except urllib.error.HTTPError as exc:
+                result["status"] = exc.code
+                result["error"] = _error(exc)
+
+        thread = threading.Thread(target=request_continuation)
+        thread.start()
+        assert entered.wait(timeout=2)
+        logout_opener = urllib.request.build_opener()
+        with _request(
+            logout_opener,
+            url,
+            server,
+            "/v1/auth/session",
+            method="DELETE",
+            headers={"Cookie": f"{COOKIE_NAME}={session}"},
+        ) as response:
+            assert json.load(response) == {"ok": True}
+        release.set()
+        thread.join(timeout=2)
+
+        assert result["status"] == 401
+        assert result["error"]["code"] == "operator_unauthorized"
+        assert target.sessions == []
+
+
+def test_archive_continuation_replay_does_not_refetch_a_changed_archive() -> None:
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        request = {
+            "client_request_id": "continue-archive-1",
+            "source": {"run_id": "archived-run", "session_id": "archived-session"},
+        }
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversation-continuations",
+            method="POST",
+            body=request,
+        ) as response:
+            first = json.load(response)["conversation"]
+
+        archive.continuation_body = continuation_transcript(
+            assistant="a later archived answer",
+        )
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversation-continuations",
+            method="POST",
+            body=request,
+        ) as response:
+            replay = json.load(response)["conversation"]
+
+        assert replay == first
+        assert archive.calls == [
+            (
+                "continuation",
+                {"run_id": "archived-run", "session_id": "archived-session"},
+            )
+        ]
+        assert len(target.sessions) == 1
+
+
+def test_archive_continuation_quota_rejects_unknown_ids_before_archive_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        operator_service_module,
+        "_MAX_CONTINUATION_REQUESTS_PER_OWNER",
+        1,
+    )
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        first_request = {
+            "client_request_id": "continue-archive-1",
+            "source": {"run_id": "archived-run", "session_id": "archived-session"},
+        }
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversation-continuations",
+            method="POST",
+            body=first_request,
+        ) as response:
+            first = json.load(response)["conversation"]
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={"seed": 44},
+        ) as response:
+            fresh = json.load(response)["conversation"]
+
+        with pytest.raises(urllib.error.HTTPError) as quota:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/conversation-continuations",
+                method="POST",
+                body={
+                    "client_request_id": "continue-archive-2",
+                    "source": {
+                        "run_id": "another-run",
+                        "session_id": "another-session",
+                    },
+                },
+            )
+        assert quota.value.code == 409
+        assert _error(quota.value)["code"] == "continuation_request_quota_exceeded"
+
+        with pytest.raises(urllib.error.HTTPError) as delayed:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/conversation-continuations",
+                method="POST",
+                body=first_request,
+            )
+        assert delayed.value.code == 409
+        assert _error(delayed.value)["code"] == "continuation_request_expired"
+        with _request(opener, url, server, "/v1/conversation") as response:
+            assert json.load(response)["conversation"] == fresh
+
+        assert first["id"] != fresh["id"]
+        assert archive.calls == [
+            (
+                "continuation",
+                {"run_id": "archived-run", "session_id": "archived-session"},
+            )
+        ]
+        assert len(target.sessions) == 2
+
+
+def test_archive_continuation_prefers_revoked_auth_over_archive_failure() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    archive = FakeArchive(
+        error=ObserverReaderError(502, "observer_internal_error", "private archive failure"),
+        continuation_entered=entered,
+        continuation_release=release,
+    )
+    with running_operator(archive=archive) as (url, server, target):
+        opener, session = _login(url, server)
+        result: dict[str, Any] = {}
+
+        def request_continuation() -> None:
+            try:
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/conversation-continuations",
+                    method="POST",
+                    body={
+                        "client_request_id": "continue-archive-1",
+                        "source": {
+                            "run_id": "archived-run",
+                            "session_id": "archived-session",
+                        },
+                    },
+                ) as response:
+                    result["response"] = json.load(response)
+            except urllib.error.HTTPError as exc:
+                result["status"] = exc.code
+                result["error"] = _error(exc)
+
+        thread = threading.Thread(target=request_continuation)
+        thread.start()
+        assert entered.wait(timeout=2)
+        logout_opener = urllib.request.build_opener()
+        with _request(
+            logout_opener,
+            url,
+            server,
+            "/v1/auth/session",
+            method="DELETE",
+            headers={"Cookie": f"{COOKIE_NAME}={session}"},
+        ) as response:
+            assert json.load(response) == {"ok": True}
+        release.set()
+        thread.join(timeout=2)
+
+        assert result["status"] == 401
+        assert result["error"]["code"] == "operator_unauthorized"
+        assert target.sessions == []
+
+
+def test_archive_continuation_prefers_revoked_auth_over_target_failure() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, target):
+        target.create_entered = entered
+        target.create_release = release
+        target.create_error = RuntimeError("private target failure")
+        opener, session = _login(url, server)
+        result: dict[str, Any] = {}
+
+        def request_continuation() -> None:
+            try:
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/conversation-continuations",
+                    method="POST",
+                    body={
+                        "client_request_id": "continue-archive-1",
+                        "source": {
+                            "run_id": "archived-run",
+                            "session_id": "archived-session",
+                        },
+                    },
+                ) as response:
+                    result["response"] = json.load(response)
+            except urllib.error.HTTPError as exc:
+                result["status"] = exc.code
+                result["error"] = _error(exc)
+
+        thread = threading.Thread(target=request_continuation)
+        thread.start()
+        assert entered.wait(timeout=2)
+        logout_opener = urllib.request.build_opener()
+        with _request(
+            logout_opener,
+            url,
+            server,
+            "/v1/auth/session",
+            method="DELETE",
+            headers={"Cookie": f"{COOKIE_NAME}={session}"},
+        ) as response:
+            assert json.load(response) == {"ok": True}
+        release.set()
+        thread.join(timeout=2)
+
+        assert result["status"] == 401
+        assert result["error"]["code"] == "operator_unauthorized"
+        assert target.sessions == []
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected_status", "expected_code"),
+    [
+        (404, "continuation_source_not_found", 404, "continuation_source_not_found"),
+        (409, "continuation_source_ineligible", 409, "continuation_source_ineligible"),
+        (502, "observer_internal_error", 502, "archive_unavailable"),
+        (504, "observer_timeout", 504, "archive_timeout"),
+    ],
+)
+def test_archive_continuation_maps_only_safe_source_errors(
+    status: int,
+    code: str,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    archive = FakeArchive(error=ObserverReaderError(status, code, "private observer detail"))
+    with running_operator(archive=archive) as (url, server, _target):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/conversation-continuations",
+                method="POST",
+                body={
+                    "client_request_id": "continue-archive-1",
+                    "source": {"run_id": "archived-run", "session_id": "archived-session"},
+                },
+            )
+
+    assert caught.value.code == expected_status
+    error = _error(caught.value)
+    assert error["code"] == expected_code
+    assert "private" not in error["message"]
 
 
 def test_model_control_state_and_transition_are_operator_authenticated() -> None:
@@ -1386,6 +1899,7 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
         ("/v1/archive/sessions?run_id=r", "DELETE", "GET, HEAD"),
         ("/v1/archive/events?run_id=r", "POST", "GET, HEAD"),
         ("/v1/conversation", "POST", "GET, HEAD"),
+        ("/v1/conversation-continuations", "GET", "POST"),
         ("/v1/conversations", "GET", "POST"),
         ("/v1/conversations/conversation-one", "GET", "DELETE"),
         ("/v1/conversations/conversation-one/messages", "GET", "POST"),
