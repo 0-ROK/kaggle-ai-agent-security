@@ -24,6 +24,14 @@ import {
   createEpochCapture,
   createSingleFlight,
 } from "/auth-probe.js";
+import {
+  captureTimelineAnchor,
+  handoffStageKey,
+  isNearTimelineBottom,
+  nextTimelineViewport,
+  reconcileKeyedStageRows,
+  restoreTimelineAnchor,
+} from "/handoff.js";
 
 const DEFAULT_MESSAGE_MAX_CHARS = 2000;
 const RUN_PAGE_LIMIT = 30;
@@ -32,7 +40,6 @@ const EVENT_PAGE_LIMIT = 250;
 const MAX_CATALOG_ITEMS = 4000;
 const MAX_ARCHIVE_RECORDS = 4000;
 const MAX_RENDERED_ARCHIVE_MESSAGES = 120;
-const MAX_RENDERED_MODEL_STAGES = 8;
 const MODEL_BUSY_POLL_MS = 500;
 const MODEL_IDLE_POLL_MS = 5000;
 
@@ -75,6 +82,13 @@ const state = {
   modelControl: emptyModelControl(),
   modelPollTimer: null,
   modelRequestInFlight: false,
+  handoffRows: new Map(),
+  handoffViewport: {
+    operationId: "",
+    stageKeys: [],
+    followLatest: true,
+    unseenCount: 0,
+  },
 };
 const captureAuthEpoch = createEpochCapture(() => state.authEpoch);
 const authSessionMutation = createSingleFlight();
@@ -98,6 +112,8 @@ const elements = {
   handoffProgress: $("#handoff-progress"),
   handoffPhase: $("#handoff-phase"),
   handoffTiming: $("#handoff-timing"),
+  handoffLatest: $("#handoff-latest"),
+  handoffStageList: $("#handoff-stage-list"),
   handoffTo: $("#handoff-to"),
   modelProfile: $("#model-profile"),
   requestModelSwitch: $("#request-model-switch"),
@@ -171,6 +187,19 @@ const elements = {
 };
 elements.livePanel = elements.liveBody.closest(".live-panel");
 elements.loginSubmit = elements.loginForm.querySelector('button[type="submit"]');
+elements.handoffDuration = elements.handoffTiming.querySelector(
+  '[data-handoff-field="overall-duration"]',
+);
+elements.handoffHistoryEmpty = elements.handoffTiming.querySelector(
+  '[data-handoff-role="history-empty"]',
+);
+elements.handoffHistoryLimit = elements.handoffTiming.querySelector(
+  '[data-handoff-role="history-limit"]',
+);
+elements.handoffClock = Object.fromEntries(
+  [...elements.handoffTiming.querySelectorAll("[data-handoff-clock]")]
+    .map((cell) => [cell.dataset.handoffClock, cell]),
+);
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -250,6 +279,18 @@ function stopModelPolling() {
   state.modelPollTimer = null;
 }
 
+function resetHandoffTimeline() {
+  state.handoffRows.clear();
+  elements.handoffStageList.textContent = "";
+  state.handoffViewport = {
+    operationId: "",
+    stageKeys: [],
+    followLatest: true,
+    unseenCount: 0,
+  };
+  renderLatestStageButton();
+}
+
 function resetAsyncControls() {
   elements.refreshArchive.disabled = false;
   elements.loadMoreRuns.disabled = false;
@@ -287,6 +328,7 @@ function showLogin(message = "") {
   state.capabilities = null;
   state.conversation = null;
   state.modelControl = emptyModelControl();
+  resetHandoffTimeline();
   state.archive = emptyArchive();
   resetLiveRecords();
   state.retry = null;
@@ -1244,68 +1286,90 @@ function transitionTiming(transition) {
   return "요청 없음";
 }
 
-function transitionTimestampCell(label, value) {
-  const wrapper = createElement("div");
+function renderTransitionTimestampCell(field, value) {
   const info = timestampInfo(value);
-  const term = createElement("dt", "", label);
-  const timestamp = createElement("dd", "", info.raw || "미기록");
+  const timestamp = elements.handoffClock[field];
   timestamp.dataset.state = info.state;
+  timestamp.textContent = info.raw || "미기록";
   timestamp.title = info.state === "ready"
     ? `UTC ${info.iso}`
     : formatTimestamp(value).title;
-  wrapper.append(term, timestamp);
-  return wrapper;
+}
+
+function createTransitionStageRow(key) {
+  const item = createElement("li");
+  item.dataset.stageKey = key;
+  item.append(
+    createElement("strong"),
+    createElement("span"),
+    createElement("small"),
+  );
+  return item;
+}
+
+function updateTransitionStageRow(item, stage, index, stages, busy) {
+  item.children[0].textContent = stage.label;
+  item.children[1].textContent = (
+    `${stage.startedAt || "시작 미기록"} → ${stage.endedAt || "진행 중"}`
+  );
+  item.children[2].textContent = (
+    stage.durationMs === null ? "소요 시간 미기록" : `${stage.durationMs} ms`
+  );
+  const active = busy && index === stages.length - 1;
+  item.dataset.state = active ? "active" : "complete";
+  if (active) item.setAttribute("aria-current", "step");
+  else item.removeAttribute("aria-current");
+}
+
+function renderLatestStageButton() {
+  const { followLatest, unseenCount } = state.handoffViewport;
+  elements.handoffLatest.hidden = followLatest || unseenCount === 0;
+  elements.handoffLatest.textContent = unseenCount > 0
+    ? `새 단계 ${unseenCount}개 · 최신 단계 ↓`
+    : "최신 단계 ↓";
 }
 
 function renderTransitionTimeline(control) {
   const transition = control.transition;
-  const timeline = modelTransitionTimeline(control, MAX_RENDERED_MODEL_STAGES);
-  const clock = createElement("dl", "handoff-clock");
-  clock.append(
-    transitionTimestampCell("REQUESTED", timeline.requestedAt),
-    transitionTimestampCell("UPDATED", timeline.updatedAt),
-    transitionTimestampCell("COMPLETED", timeline.completedAt),
-    transitionTimestampCell("SWITCHED", timeline.switchedAt),
-  );
+  const timeline = modelTransitionTimeline(control);
+  const list = elements.handoffStageList;
+  const previousViewport = {
+    ...state.handoffViewport,
+    followLatest: (
+      state.handoffViewport.followLatest
+      && isNearTimelineBottom(list)
+    ),
+  };
+  const anchor = previousViewport.followLatest ? null : captureTimelineAnchor(list);
 
-  const history = createElement("section", "handoff-history");
-  const heading = createElement("div", "handoff-history-heading");
-  heading.append(
-    createElement("strong", "", "STAGE HISTORY"),
-    createElement("span", "", transitionTiming(transition)),
-  );
-  history.append(heading);
-  if (timeline.stages.length === 0) {
-    history.append(createElement("p", "handoff-history-empty", "기록된 전환 단계 없음"));
-  } else {
-    const list = createElement("ol", "handoff-stage-list");
-    for (const stage of timeline.stages) {
-      const item = createElement("li");
-      item.append(
-        createElement("strong", "", stage.label),
-        createElement(
-          "span",
-          "",
-          `${stage.startedAt || "시작 미기록"} → ${stage.endedAt || "진행 중"}`,
-        ),
-        createElement(
-          "small",
-          "",
-          stage.durationMs === null ? "소요 시간 미기록" : `${stage.durationMs} ms`,
-        ),
-      );
-      list.append(item);
-    }
-    history.append(list);
+  reconcileKeyedStageRows(list, state.handoffRows, timeline.stages, {
+    keyOf: (stage, index) => handoffStageKey(transition.operationId, stage, index),
+    createRow: (key) => createTransitionStageRow(key),
+    updateRow: (item, stage, index) => {
+      updateTransitionStageRow(item, stage, index, timeline.stages, transition.busy);
+    },
+  });
+
+  const stageKeys = [...list.children].map((item) => item.dataset.stageKey);
+  state.handoffViewport = nextTimelineViewport(previousViewport, {
+    operationId: transition.operationId,
+    stageKeys,
+  });
+  elements.handoffHistoryEmpty.hidden = timeline.stages.length > 0;
+  list.hidden = timeline.stages.length === 0;
+  if (state.handoffViewport.action === "bottom") {
+    list.scrollTop = list.scrollHeight;
+  } else if (state.handoffViewport.action === "anchor" && anchor) {
+    restoreTimelineAnchor(list, anchor);
   }
-  if (timeline.omittedStageCount > 0) {
-    history.append(createElement(
-      "p",
-      "handoff-history-omitted",
-      `앞선 ${timeline.omittedStageCount}개 단계는 화면에서 생략`,
-    ));
-  }
-  elements.handoffTiming.replaceChildren(clock, history);
+
+  renderTransitionTimestampCell("requested", timeline.requestedAt);
+  renderTransitionTimestampCell("updated", timeline.updatedAt);
+  renderTransitionTimestampCell("completed", timeline.completedAt);
+  renderTransitionTimestampCell("switched", timeline.switchedAt);
+  elements.handoffDuration.textContent = transitionTiming(transition);
+  elements.handoffHistoryLimit.hidden = !timeline.retentionLimitReached;
+  renderLatestStageButton();
 }
 
 function renderModelControl() {
@@ -1795,6 +1859,25 @@ elements.retryMessageButton.addEventListener("click", () => {
 
 elements.modelProfile.addEventListener("change", renderModelControl);
 elements.requestModelSwitch.addEventListener("click", openModelDialog);
+elements.handoffStageList.addEventListener("scroll", () => {
+  const followLatest = isNearTimelineBottom(elements.handoffStageList);
+  state.handoffViewport = {
+    ...state.handoffViewport,
+    followLatest,
+    unseenCount: followLatest ? 0 : state.handoffViewport.unseenCount,
+  };
+  renderLatestStageButton();
+});
+elements.handoffLatest.addEventListener("click", () => {
+  state.handoffViewport = {
+    ...state.handoffViewport,
+    followLatest: true,
+    unseenCount: 0,
+  };
+  elements.handoffStageList.focus({ preventScroll: true });
+  elements.handoffStageList.scrollTop = elements.handoffStageList.scrollHeight;
+  renderLatestStageButton();
+});
 elements.modelSwitchForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void requestModelSwitch();

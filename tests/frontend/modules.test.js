@@ -140,6 +140,39 @@ describe("console module census", () => {
     assert.match(markup, /<dialog[^>]*id="detail-drawer"/);
   });
 
+  it("keeps the Operator handoff timeline stable across polling renders", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+    ]);
+    const timeline = sourceBetween(
+      controller,
+      "function renderTransitionTimeline(",
+      "function renderModelControl(",
+    );
+
+    assert.match(
+      markup,
+      /<ol[^>]*id="handoff-stage-list"[^>]*tabindex="0"[^>]*aria-label="모델 전환 단계 기록"/,
+    );
+    assert.match(
+      markup,
+      /<button[^>]*id="handoff-latest"[^>]*type="button"[^>]*aria-controls="handoff-stage-list"/,
+    );
+    assert.doesNotMatch(
+      markup.match(/<div class="handoff-timing"[^>]*>/)?.[0] || "",
+      /aria-live/,
+    );
+    assert.match(controller, /from "\/handoff\.js"/);
+    assert.match(timeline, /reconcileKeyedStageRows\(/);
+    assert.match(timeline, /captureTimelineAnchor\(/);
+    assert.match(timeline, /restoreTimelineAnchor\(/);
+    assert.match(timeline, /nextTimelineViewport\(/);
+    assert.doesNotMatch(timeline, /handoffTiming\.replaceChildren/);
+    assert.doesNotMatch(controller, /MAX_RENDERED_MODEL_STAGES/);
+  });
+
   it("wires Operator authentication probes without adding a DOM controller", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const controller = await readFile(new URL("app.js", operator.url), "utf8");

@@ -424,6 +424,7 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
             ("/auth-probe.js", "text/javascript; charset=utf-8"),
+            ("/handoff.js", "text/javascript; charset=utf-8"),
             ("/model.js", "text/javascript; charset=utf-8"),
             ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
         ):
@@ -450,6 +451,7 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
         for asset in (
             "/app.js",
             "/auth-probe.js",
+            "/handoff.js",
             "/model.js",
             "/web/static/target-identity.js",
         ):
@@ -1371,6 +1373,7 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
         ("/app.css", "POST", "GET, HEAD"),
         ("/app.js", "POST", "GET, HEAD"),
         ("/auth-probe.js", "POST", "GET, HEAD"),
+        ("/handoff.js", "POST", "GET, HEAD"),
         ("/model.js", "POST", "GET, HEAD"),
         ("/web/static/target-identity.js", "POST", "GET, HEAD"),
         ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),

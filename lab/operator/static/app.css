@@ -514,13 +514,26 @@ label {
   color: var(--ink-soft);
   display: flex;
   font-size: 8px;
-  justify-content: space-between;
+  gap: 8px;
   letter-spacing: 0.08em;
 }
 
 .handoff-history-heading span {
   color: var(--archive);
   letter-spacing: 0;
+  margin-left: auto;
+}
+
+.handoff-latest {
+  background: transparent;
+  border: 0;
+  color: var(--archive-deep);
+  cursor: pointer;
+  font: inherit;
+  letter-spacing: 0;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .handoff-stage-list {

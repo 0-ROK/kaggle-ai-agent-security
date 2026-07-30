@@ -70,8 +70,31 @@
               <small>NEXT</small>
               <strong id="handoff-to">선택 안 됨</strong>
             </div>
-            <div class="handoff-timing" id="handoff-timing" aria-live="polite">
-              전환 시간 기록을 확인하고 있습니다.
+            <div class="handoff-timing" id="handoff-timing">
+              <dl class="handoff-clock" aria-label="정확한 모델 전환 시각">
+                <div><dt>REQUESTED</dt><dd data-handoff-clock="requested">미기록</dd></div>
+                <div><dt>UPDATED</dt><dd data-handoff-clock="updated">미기록</dd></div>
+                <div><dt>COMPLETED</dt><dd data-handoff-clock="completed">미기록</dd></div>
+                <div><dt>SWITCHED</dt><dd data-handoff-clock="switched">미기록</dd></div>
+              </dl>
+              <section class="handoff-history" aria-label="모델 전환 상세 단계">
+                <div class="handoff-history-heading">
+                  <strong>STAGE HISTORY</strong>
+                  <span data-handoff-field="overall-duration">요청 없음</span>
+                  <button class="handoff-latest" id="handoff-latest" type="button"
+                          aria-controls="handoff-stage-list" hidden>
+                    최신 단계 ↓
+                  </button>
+                </div>
+                <p class="handoff-history-empty" data-handoff-role="history-empty">
+                  기록된 전환 단계 없음
+                </p>
+                <ol class="handoff-stage-list" id="handoff-stage-list" tabindex="0"
+                    aria-label="모델 전환 단계 기록" hidden></ol>
+                <p class="handoff-history-omitted" data-handoff-role="history-limit" hidden>
+                  서버가 보존하는 최근 64개 단계를 표시합니다.
+                </p>
+              </section>
             </div>
           </div>
           <div class="handoff-control">
