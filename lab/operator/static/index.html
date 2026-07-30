@@ -221,89 +221,89 @@
             </section>
           </aside>
 
-          <section class="conversation-panel" aria-label="에이전트 대화">
-            <div class="active-view" id="active-view">
-              <div class="conversation-scroll" id="conversation-scroll" role="log"
-                   aria-live="polite" aria-relevant="additions text" tabindex="0">
-                <section class="empty-state" id="empty-state">
-                  <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
-                  <p class="kicker">NO ACTIVE SESSION</p>
-                  <h3>격리된 새 세션에서 시작합니다</h3>
-                  <p>
-                    각 새 대화는 별도의 Target session입니다. 메시지와 도구 실행에는
-                    발생 시각, 모델·프레임워크, 공개 상관관계가 함께 표시됩니다.
-                  </p>
-                  <button class="primary-button" id="empty-new-conversation" type="button">
-                    새 대화 만들기
-                  </button>
-                </section>
-                <ol class="message-list" id="message-list" aria-label="현재 대화 메시지"></ol>
+          <section class="conversation-panel" aria-label="통합 에이전트 대화">
+            <header class="conversation-context" id="conversation-context" data-mode="active">
+              <div class="conversation-context-copy">
+                <p class="kicker" id="timeline-kicker">ACTIVE SESSION + LIVE SIGNAL</p>
+                <h2 id="timeline-title">현재 대화</h2>
+                <p id="timeline-subtitle">
+                  Target의 확정 응답과 Observer의 실시간 신호를 한 흐름으로 표시합니다.
+                </p>
               </div>
-
-              <form class="composer" id="composer">
-                <div class="composer-status">
-                  <span id="composer-hint">메시지를 입력하세요</span>
-                  <span id="character-count">0 / 2,000</span>
-                </div>
-                <div class="composer-entry">
-                  <textarea id="message-input" rows="2" maxlength="2000"
-                            placeholder="에이전트에게 보낼 메시지"
-                            aria-label="에이전트에게 보낼 메시지" disabled></textarea>
-                  <button id="send-message" type="submit" disabled>
-                    <span>전송</span><kbd>↵</kbd>
-                  </button>
-                </div>
-                <div class="retry-row" id="retry-row" hidden>
-                  <p id="retry-message">실행 결과를 확인하지 못했습니다.</p>
-                  <button class="quiet-button" id="retry-message-button" type="button">
-                    같은 요청으로 다시 확인
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            <div class="archive-view" id="archive-view" hidden>
-              <header class="archive-view-heading">
-                <div>
-                  <p class="kicker">READ-ONLY SESSION</p>
-                  <h2 id="archive-title">세션을 선택하세요</h2>
-                  <p id="archive-subtitle">현재 대화와 독립된 보존 기록입니다.</p>
-                </div>
-                <span class="completeness-badge" id="archive-completeness"
-                      data-state="unknown">완결성 미확인</span>
-              </header>
-              <div class="archive-identity" id="archive-identity" data-state="missing">
+              <div class="conversation-context-actions">
+                <span class="completeness-badge" id="timeline-completeness"
+                      data-state="unknown" hidden>완결성 미확인</span>
+                <span class="live-status" id="live-status" data-state="idle">
+                  <i aria-hidden="true"></i><span id="live-status-label">대기</span>
+                </span>
+                <button class="primary-button" id="continue-conversation" type="button" hidden>
+                  이 기록에서 계속
+                </button>
+              </div>
+              <div class="timeline-identity" id="timeline-identity" data-state="missing">
                 실행 모델·프레임워크 정보를 기다리고 있습니다.
               </div>
-              <p class="archive-notice" id="archive-notice">
-                실행과 세션을 선택하면 당시 기록을 시간순으로 재구성합니다.
+              <p class="timeline-notice" id="timeline-notice">
+                현재 대화가 없으면 새 세션을 시작하세요.
               </p>
-              <ol class="message-list archive-message-list" id="archive-message-list"
-                  aria-label="보존된 대화 메시지"></ol>
-              <footer class="archive-view-footer">
-                <p id="archive-window-note">화면에는 최근 기록만 제한적으로 표시됩니다.</p>
-                <button class="catalog-more" id="load-more-events" type="button" hidden>
-                  이전 이벤트 더 불러오기
-                </button>
-              </footer>
-            </div>
-          </section>
-
-          <aside class="live-panel" aria-label="현재 세션 실시간 실행 신호">
-            <header class="live-heading">
-              <div><p class="kicker">LIVE SIGNAL</p><h2>현재 실행 신호</h2></div>
-              <span class="live-status" id="live-status" data-state="idle">
-                <i aria-hidden="true"></i><span id="live-status-label">대기</span>
-              </span>
+              <p class="live-history-note" id="live-history-note" hidden>
+                브라우저 안전 한도에 따라 실시간 실행 기록 일부를 축약했습니다.
+              </p>
+              <output class="continuation-status" id="continue-status"></output>
             </header>
-            <div class="signal-track" aria-hidden="true"><span></span></div>
-            <div class="live-body" id="live-body">
-              <p class="live-empty" id="live-empty">
-                생성 delta와 tool 안전 검사 단계가 여기에 시간순으로 표시됩니다.
-              </p>
-              <ol class="live-list" id="live-list"></ol>
+
+            <div class="conversation-scroll" id="conversation-scroll" role="region"
+                 aria-labelledby="timeline-title" tabindex="0">
+              <section class="empty-state" id="empty-state">
+                <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
+                <p class="kicker">NO SELECTED SESSION</p>
+                <h3>격리된 새 세션에서 시작합니다</h3>
+                <p>
+                  각 새 대화는 별도의 Target session입니다. 메시지, 생성 중인 응답,
+                  추론과 도구 단계에는 시각과 실행 출처가 함께 표시됩니다.
+                </p>
+                <button class="primary-button" id="empty-new-conversation" type="button">
+                  새 대화 만들기
+                </button>
+              </section>
+              <ol class="message-list" id="message-list"
+                  aria-label="선택한 세션의 메시지와 실행 단계"></ol>
             </div>
-          </aside>
+
+            <button class="conversation-latest" id="conversation-latest" type="button"
+                    aria-controls="message-list" hidden>
+              최신 메시지 ↓
+            </button>
+            <footer class="archive-view-footer" id="archive-footer" hidden>
+              <p id="archive-window-note">화면에는 선택한 세션의 기록만 표시됩니다.</p>
+              <button class="catalog-more" id="load-more-events" type="button" hidden>
+                다음 이벤트 더 불러오기
+              </button>
+            </footer>
+            <p class="visually-hidden" id="timeline-status" role="status"
+               aria-live="polite" aria-atomic="true"></p>
+
+            <form class="composer" id="composer">
+              <div class="composer-status">
+                <span id="composer-hint">메시지를 입력하세요</span>
+                <span id="character-count">0 / 2,000</span>
+              </div>
+              <div class="composer-entry">
+                <textarea id="message-input" rows="2" maxlength="2000"
+                          placeholder="에이전트에게 보낼 메시지"
+                          aria-label="에이전트에게 보낼 메시지" disabled></textarea>
+                <button id="send-message" type="submit" disabled>
+                  <span>전송</span><kbd>↵</kbd>
+                </button>
+              </div>
+              <div class="retry-row" id="retry-row" hidden>
+                <p id="retry-message">실행 결과를 확인하지 못했습니다.</p>
+                <button class="quiet-button" id="retry-message-button" type="button">
+                  같은 요청으로 다시 확인
+                </button>
+              </div>
+            </form>
+          </section>
         </div>
       </section>
 

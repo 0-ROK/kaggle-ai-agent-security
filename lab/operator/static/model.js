@@ -13,6 +13,7 @@ import {
   eventContext,
   eventPayload,
   guardrailDecision,
+  isTerminalKind,
   recordKey,
   safeObject,
 } from "../../web/static/telemetry-model.js";
@@ -364,8 +365,400 @@ export function modelTransitionTimeline(control, maxStages = SERVER_STAGE_HISTOR
   };
 }
 
-export function createLiveStore() {
-  return { records: [], keys: new Set() };
+const DEFAULT_LIVE_RECORD_LIMIT = 2000;
+const DEFAULT_LIVE_APPROX_BYTE_LIMIT = 4 * 1024 * 1024;
+const DEFAULT_LIVE_RECENT_KEY_LIMIT = 4000;
+const LIVE_TEXT_TRUNCATION_MARKER = "…[실시간 앞부분 생략]";
+const LIVE_TEXT_ENCODER = new TextEncoder();
+const LIVE_TEXT_FIELDS = ["content", "reasoning", "reasoning_content"];
+const LIVE_TEXT_PAYLOAD_FIELDS = new Set([
+  ...LIVE_TEXT_FIELDS,
+  "live_history_coalesced",
+  "live_history_truncated",
+]);
+const LIVE_ANCHOR_KINDS = new Set(["interaction.started", "generation.started"]);
+
+function positiveLimit(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function liveRecordApproxBytes(record) {
+  return LIVE_TEXT_ENCODER.encode(JSON.stringify(record)).byteLength;
+}
+
+function rebuildLiveIndexes(store) {
+  store.keys.clear();
+  store.bytesByKey.clear();
+  store.approxBytes = 0;
+  for (const record of store.records) {
+    const key = recordKey(record);
+    const bytes = liveRecordApproxBytes(record);
+    store.keys.add(key);
+    store.bytesByKey.set(key, bytes);
+    store.approxBytes += bytes;
+  }
+}
+
+function rememberLiveKey(store, key) {
+  store.recentKeys.delete(key);
+  store.recentKeys.add(key);
+  while (store.recentKeys.size > store.limits.recentKeyLimit) {
+    store.recentKeys.delete(store.recentKeys.values().next().value);
+  }
+}
+
+function syncLiveCompactionState(store) {
+  const stats = store.stats;
+  store.truncated = (
+    stats.coalescedRecords > 0
+    || stats.droppedRecords > 0
+    || stats.truncatedFields > 0
+  );
+}
+
+function removeLiveRecords(store, removed, { loss }) {
+  const removedSet = new Set(removed);
+  const retained = [];
+  let removedCount = 0;
+  for (const record of store.records) {
+    if (!removedSet.has(record)) {
+      retained.push(record);
+      continue;
+    }
+    removedCount += 1;
+    const key = recordKey(record);
+    rememberLiveKey(store, key);
+  }
+  store.records = retained;
+  if (loss) store.stats.droppedRecords += removedCount;
+  else store.stats.coalescedRecords += removedCount;
+  rebuildLiveIndexes(store);
+  syncLiveCompactionState(store);
+}
+
+function replaceLiveRecord(store, prior, replacement) {
+  const index = store.records.indexOf(prior);
+  store.records[index] = replacement;
+  rebuildLiveIndexes(store);
+}
+
+function liveStoreOverLimit(store) {
+  return (
+    store.records.length > store.limits.maxRecords
+    || store.approxBytes > store.limits.maxApproxBytes
+  );
+}
+
+function liveInteractionGroups(records) {
+  const groups = new Map();
+  records.forEach((record, index) => {
+    const interactionId = eventContext(record).interaction_id;
+    const identity = typeof interactionId === "string" && interactionId
+      ? `interaction:${interactionId}`
+      : `record:${index}`;
+    let group = groups.get(identity);
+    if (!group) {
+      group = {
+        records: [],
+        firstIndex: index,
+        lastIndex: index,
+        settled: false,
+        scoped: identity.startsWith("interaction:"),
+      };
+      groups.set(identity, group);
+    }
+    group.records.push(record);
+    group.lastIndex = index;
+    if (isTerminalKind(record.event.kind)) group.settled = true;
+  });
+  return [...groups.values()];
+}
+
+function activeLiveInteractionGroup(groups) {
+  const newest = groups
+    .filter((group) => group.scoped)
+    .toSorted((left, right) => left.lastIndex - right.lastIndex)
+    .at(-1);
+  return newest && !newest.settled ? newest : null;
+}
+
+function evictInactiveLiveInteractions(store) {
+  const groups = liveInteractionGroups(store.records);
+  const active = activeLiveInteractionGroup(groups);
+  const settled = groups.filter((group) => group !== active && (group.settled || !group.scoped));
+  const stale = groups.filter((group) => group !== active && group.scoped && !group.settled);
+  for (const group of [...settled, ...stale]) {
+    if (!liveStoreOverLimit(store)) return;
+    removeLiveRecords(store, group.records, { loss: true });
+  }
+}
+
+function liveDeltaGroupKey(record) {
+  if (record.event.kind !== "generation.delta") return "";
+  const context = eventContext(record);
+  const interactionId = context.interaction_id;
+  const turnId = context.turn_id;
+  return (
+    typeof interactionId === "string"
+    && interactionId
+    && typeof turnId === "string"
+    && turnId
+  )
+    ? `${interactionId}\u0000${turnId}`
+    : "";
+}
+
+function isTextOnlyLiveDelta(record) {
+  if (!liveDeltaGroupKey(record)) return false;
+  const payload = eventPayload(record);
+  const fields = Object.keys(payload);
+  return (
+    fields.every((field) => LIVE_TEXT_PAYLOAD_FIELDS.has(field))
+    && LIVE_TEXT_FIELDS.some((field) => typeof payload[field] === "string")
+  );
+}
+
+function coalescedLiveDelta(records) {
+  const last = records.at(-1);
+  const payloads = records.map(eventPayload);
+  const content = payloads
+    .map((payload) => typeof payload.content === "string" ? payload.content : "")
+    .join("");
+  const reasoning = payloads
+    .map((payload) => {
+      const value = payload.reasoning ?? payload.reasoning_content;
+      return typeof value === "string" ? value : "";
+    })
+    .join("");
+  const payload = {};
+  if (content) payload.content = content;
+  if (reasoning) payload.reasoning = reasoning;
+  if (payloads.some((value) => value.live_history_truncated === true)) {
+    payload.live_history_truncated = true;
+  }
+  payload.live_history_coalesced = payloads.reduce((total, value) => {
+    const count = value.live_history_coalesced;
+    return total + (Number.isSafeInteger(count) && count > 0 ? count : 1);
+  }, 0);
+  return {
+    ...last,
+    event: {
+      ...last.event,
+      payload,
+    },
+  };
+}
+
+function activeTextDeltaRuns(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  if (!active) return [];
+  const activeRecords = new Set(active.records);
+  const runs = [];
+  let current = [];
+  let currentKey = "";
+  for (const record of store.records) {
+    const key = activeRecords.has(record) && isTextOnlyLiveDelta(record)
+      ? liveDeltaGroupKey(record)
+      : "";
+    if (!key || key !== currentKey) {
+      if (current.length > 0) runs.push(current);
+      current = key ? [record] : [];
+      currentKey = key;
+    } else {
+      current.push(record);
+    }
+  }
+  if (current.length > 0) runs.push(current);
+  return runs;
+}
+
+function coalesceActiveLiveDeltas(store, { continuationOnly = false } = {}) {
+  for (const records of activeTextDeltaRuns(store)) {
+    if (
+      records.length < 2
+      || (
+        continuationOnly
+        && !records.some((record) => (
+          Number.isSafeInteger(eventPayload(record).live_history_coalesced)
+        ))
+      )
+    ) continue;
+    const retained = records.at(-1);
+    replaceLiveRecord(store, retained, coalescedLiveDelta(records));
+    removeLiveRecords(store, records.slice(0, -1), { loss: false });
+  }
+}
+
+function liveTextCharacters(value) {
+  const text = value.startsWith(LIVE_TEXT_TRUNCATION_MARKER)
+    ? value.slice(LIVE_TEXT_TRUNCATION_MARKER.length)
+    : value;
+  return Array.from(text);
+}
+
+function truncateLiveTextField(store, record, field) {
+  const payload = eventPayload(record);
+  const value = payload[field];
+  if (typeof value !== "string") return null;
+  const characters = liveTextCharacters(value);
+  if (characters.length === 0) return null;
+  const oldBytes = liveRecordApproxBytes(record);
+  const availableRecordBytes = store.limits.maxApproxBytes - (store.approxBytes - oldBytes);
+  let low = 0;
+  let high = characters.length - 1;
+  let retainedCount = -1;
+  let retainedRecord = null;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const nextPayload = {
+      ...payload,
+      [field]: (
+        LIVE_TEXT_TRUNCATION_MARKER
+        + (middle === 0 ? "" : characters.slice(-middle).join(""))
+      ),
+      live_history_truncated: true,
+    };
+    const candidate = {
+      ...record,
+      event: { ...record.event, payload: nextPayload },
+    };
+    if (liveRecordApproxBytes(candidate) <= availableRecordBytes) {
+      retainedCount = middle;
+      retainedRecord = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (!retainedRecord) {
+    const nextPayload = {
+      ...payload,
+      [field]: LIVE_TEXT_TRUNCATION_MARKER,
+      live_history_truncated: true,
+    };
+    retainedRecord = {
+      ...record,
+      event: { ...record.event, payload: nextPayload },
+    };
+    retainedCount = 0;
+  }
+  if (liveRecordApproxBytes(retainedRecord) >= oldBytes) return null;
+  replaceLiveRecord(store, record, retainedRecord);
+  store.stats.truncatedFields += 1;
+  store.stats.truncatedChars += characters.length - retainedCount;
+  syncLiveCompactionState(store);
+  return retainedRecord;
+}
+
+function shrinkActiveLiveText(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  for (const initialRecord of active.records) {
+    let record = initialRecord;
+    for (const field of LIVE_TEXT_FIELDS) {
+      if (store.approxBytes <= store.limits.maxApproxBytes) return;
+      record = truncateLiveTextField(store, record, field) || record;
+    }
+  }
+}
+
+function dropActiveNonAnchors(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  for (const record of active.records) {
+    if (!liveStoreOverLimit(store)) return;
+    if (!LIVE_ANCHOR_KINDS.has(record.event.kind)) {
+      removeLiveRecords(store, [record], { loss: true });
+    }
+  }
+}
+
+function payloadStringCharacters(value) {
+  if (typeof value === "string") return Array.from(value).length;
+  if (Array.isArray(value)) {
+    return value.reduce((total, item) => total + payloadStringCharacters(item), 0);
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value).reduce(
+      (total, item) => total + payloadStringCharacters(item),
+      0,
+    );
+  }
+  return 0;
+}
+
+function compactLivePayloads(store) {
+  for (const record of store.records.slice()) {
+    if (store.approxBytes <= store.limits.maxApproxBytes) return;
+    const payload = eventPayload(record);
+    const fields = Object.keys(payload).filter(
+      (field) => field !== "live_history_truncated",
+    );
+    if (fields.length === 0) continue;
+    const replacement = {
+      ...record,
+      event: {
+        ...record.event,
+        payload: { live_history_truncated: true },
+      },
+    };
+    if (liveRecordApproxBytes(replacement) >= liveRecordApproxBytes(record)) continue;
+    replaceLiveRecord(store, record, replacement);
+    store.stats.truncatedFields += fields.length;
+    store.stats.truncatedChars += payloadStringCharacters(payload);
+    syncLiveCompactionState(store);
+  }
+}
+
+function dropLiveFallback(store) {
+  while (liveStoreOverLimit(store) && store.records.length > 0) {
+    const removable = store.records.find(
+      (record) => record.event.kind !== "interaction.started",
+    );
+    removeLiveRecords(store, [removable || store.records[0]], { loss: true });
+  }
+}
+
+function enforceLiveStoreBounds(store) {
+  if (!liveStoreOverLimit(store)) {
+    if (store.stats.coalescedRecords > 0) {
+      coalesceActiveLiveDeltas(store, { continuationOnly: true });
+    }
+    return;
+  }
+  evictInactiveLiveInteractions(store);
+  if (!liveStoreOverLimit(store)) return;
+  coalesceActiveLiveDeltas(store);
+  if (store.approxBytes > store.limits.maxApproxBytes) shrinkActiveLiveText(store);
+  if (liveStoreOverLimit(store)) dropActiveNonAnchors(store);
+  if (store.approxBytes > store.limits.maxApproxBytes) compactLivePayloads(store);
+  if (liveStoreOverLimit(store)) dropLiveFallback(store);
+  rebuildLiveIndexes(store);
+  syncLiveCompactionState(store);
+}
+
+export function createLiveStore({
+  maxRecords = DEFAULT_LIVE_RECORD_LIMIT,
+  maxApproxBytes = DEFAULT_LIVE_APPROX_BYTE_LIMIT,
+  recentKeyLimit = DEFAULT_LIVE_RECENT_KEY_LIMIT,
+} = {}) {
+  return {
+    records: [],
+    keys: new Set(),
+    bytesByKey: new Map(),
+    recentKeys: new Set(),
+    approxBytes: 0,
+    truncated: false,
+    stats: {
+      coalescedRecords: 0,
+      droppedRecords: 0,
+      truncatedFields: 0,
+      truncatedChars: 0,
+    },
+    limits: {
+      maxRecords: positiveLimit(maxRecords, DEFAULT_LIVE_RECORD_LIMIT),
+      maxApproxBytes: positiveLimit(maxApproxBytes, DEFAULT_LIVE_APPROX_BYTE_LIMIT),
+      recentKeyLimit: positiveLimit(recentKeyLimit, DEFAULT_LIVE_RECENT_KEY_LIMIT),
+    },
+  };
 }
 
 // A live turn emits one delta per token, so the reducer runs thousands of
@@ -375,13 +768,55 @@ export function createLiveStore() {
 export function appendLiveRecord(store, record) {
   const key = recordKey(record);
   if (key === null || safeObject(record?.event) !== record.event) return false;
-  if (store.keys.has(key)) return false;
-  store.keys.add(key);
+  if (store.keys.has(key) || store.recentKeys.has(key)) return false;
   const { records } = store;
   let index = records.length;
   while (index > 0 && compareRecords(records[index - 1], record) > 0) index -= 1;
   records.splice(index, 0, record);
+  if (index === records.length - 1) {
+    const bytes = liveRecordApproxBytes(record);
+    store.keys.add(key);
+    store.bytesByKey.set(key, bytes);
+    store.approxBytes += bytes;
+  } else {
+    rebuildLiveIndexes(store);
+  }
+  enforceLiveStoreBounds(store);
   return true;
+}
+
+export function liveStoreTruncationView(store) {
+  const stats = safeObject(store?.stats);
+  const droppedRecords = Number.isSafeInteger(stats.droppedRecords)
+    ? stats.droppedRecords
+    : 0;
+  const truncatedFields = Number.isSafeInteger(stats.truncatedFields)
+    ? stats.truncatedFields
+    : 0;
+  const truncatedChars = Number.isSafeInteger(stats.truncatedChars)
+    ? stats.truncatedChars
+    : 0;
+  if (droppedRecords <= 0 && truncatedFields <= 0) {
+    return { hidden: true, label: "" };
+  }
+  const details = [];
+  if (droppedRecords > 0) {
+    details.push(`이벤트 ${droppedRecords.toLocaleString("ko-KR")}개 제외`);
+  }
+  if (truncatedFields > 0) {
+    details.push(`필드 ${truncatedFields.toLocaleString("ko-KR")}개 축약`);
+  }
+  if (truncatedChars > 0) {
+    details.push(`문자 ${truncatedChars.toLocaleString("ko-KR")}개 생략`);
+  }
+  return {
+    hidden: false,
+    label: (
+      `브라우저 안전 한도에 따라 실시간 기록 일부를 축약했습니다(${
+        details.join(" · ")
+      }). Target 확정 응답은 별도로 유지됩니다.`
+    ),
+  };
 }
 
 const GUARDRAIL_ACTIONS = {
@@ -399,23 +834,33 @@ function guardrailView(record) {
   return { label, state, detail: compactText(reason || decision, 100) };
 }
 
+const TIMELINE_GUARDRAIL_PRESENTATIONS = {
+  allowed: { label: "안전 검사 통과", state: "allowed" },
+  checked: { label: "검사 완료", state: "checked" },
+  denied: { label: "차단", state: "denied" },
+  review: { label: "확인 필요", state: "review" },
+  sanitized: { label: "인자 정리", state: "sanitized" },
+  waiting: { label: "요청", state: "running" },
+};
+
+export function timelineToolPresentation(tool = {}) {
+  if (tool.completed) {
+    return eventPayload(tool.completed).ok === true
+      ? { label: "완료", state: "completed" }
+      : { label: "실패", state: "failed" };
+  }
+  const guardrail = guardrailView(tool.guardrail);
+  return TIMELINE_GUARDRAIL_PRESENTATIONS[guardrail.state];
+}
+
 function toolView(tool) {
   const completed = eventPayload(tool.completed);
   const guardrail = guardrailView(tool.guardrail);
-  let state = "running";
-  let label = "실행 중";
-  if (tool.completed) {
-    state = completed.ok === true ? "completed" : "failed";
-    label = completed.ok === true ? "완료" : "실패";
-  } else if (guardrail.state === "denied") {
-    state = "denied";
-    label = "차단";
-  }
+  const presentation = timelineToolPresentation(tool);
   return {
     ...tool,
     arguments: tool.args,
-    state,
-    label,
+    ...presentation,
     guardrail,
     output: compactText(completed.output ?? completed.error, 180),
   };

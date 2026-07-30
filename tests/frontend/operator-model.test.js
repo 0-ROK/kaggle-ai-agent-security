@@ -9,11 +9,13 @@ import {
   eventContext,
   eventPayload,
   formatInteractionResult,
+  liveStoreTruncationView,
   modelTransitionTimeline,
   modelTransitionView,
   normalizeModelControl,
   safeObject,
   telemetryScopeReference,
+  timelineToolPresentation,
 } from "../../lab/operator/static/model.js";
 
 // The console appends into a live store; these helpers keep the ordering and
@@ -516,7 +518,530 @@ function record(id, kind, payload = {}, context = {}) {
   };
 }
 
+function assertLiveStoreBounds(store) {
+  const encoder = new TextEncoder();
+  const keys = store.records.map((item) => `event:${item.event.event_id}`);
+  const measuredBytes = store.records.reduce(
+    (total, item) => total + encoder.encode(JSON.stringify(item)).byteLength,
+    0,
+  );
+  assert.equal(store.records.length <= store.limits.maxRecords, true);
+  assert.equal(store.approxBytes <= store.limits.maxApproxBytes, true);
+  assert.equal(store.approxBytes, measuredBytes);
+  assert.deepEqual([...store.keys], keys);
+  assert.equal(store.recentKeys.size <= store.limits.recentKeyLimit, true);
+}
+
 describe("operator live telemetry reducer", () => {
+  it("keeps hard bounds with stale starts, oversized anchors, and no-progress payloads", () => {
+    const countBounded = createLiveStore({
+      maxRecords: 1,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 2,
+    });
+    const staleStart = record(1, "interaction.started", { user_message: "old" }, {
+      interaction_id: "interaction_old",
+      turn_id: null,
+    });
+    const activeStart = record(2, "interaction.started", { user_message: "new" }, {
+      interaction_id: "interaction_new",
+      turn_id: null,
+    });
+    assert.equal(appendLiveRecord(countBounded, staleStart), true);
+    assert.equal(appendLiveRecord(countBounded, activeStart), true);
+    assert.deepEqual(idsOf(countBounded), [2]);
+    assert.equal(countBounded.stats.droppedRecords, 1);
+    assert.equal(appendLiveRecord(countBounded, staleStart), false);
+    assertLiveStoreBounds(countBounded);
+
+    const oversizedAnchor = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: 80,
+      recentKeyLimit: 2,
+    });
+    assert.equal(appendLiveRecord(
+      oversizedAnchor,
+      record(3, "interaction.started", {
+        user_message: "한".repeat(10_000),
+        nested: ["문자", 7, { detail: "값" }],
+        flag: true,
+      }, {
+        interaction_id: "interaction_huge",
+        turn_id: null,
+      }),
+    ), true);
+    assert.equal(oversizedAnchor.records.length, 0);
+    assert.equal(oversizedAnchor.stats.droppedRecords, 1);
+    assertLiveStoreBounds(oversizedAnchor);
+
+    const noProgress = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: 80,
+      recentKeyLimit: 2,
+    });
+    assert.equal(appendLiveRecord(
+      noProgress,
+      record(4, "generation.delta", { content: "…[실시간 앞부분 생략]" }),
+    ), true);
+    assert.equal(noProgress.records.length, 0);
+    assert.equal(noProgress.stats.droppedRecords, 1);
+    assertLiveStoreBounds(noProgress);
+
+    const markerFallback = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: 80,
+      recentKeyLimit: 2,
+    });
+    appendLiveRecord(
+      markerFallback,
+      record(5, "generation.delta", { content: "x".repeat(1000) }),
+    );
+    assert.equal(markerFallback.stats.truncatedFields, 1);
+    assert.equal(markerFallback.stats.droppedRecords, 1);
+    assertLiveStoreBounds(markerFallback);
+
+    const shortDelta = record(6, "generation.delta", { content: "x" });
+    const shortDeltaBytes = new TextEncoder().encode(JSON.stringify(shortDelta)).byteLength;
+    const largerMarker = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: shortDeltaBytes - 1,
+      recentKeyLimit: 2,
+    });
+    appendLiveRecord(largerMarker, shortDelta);
+    assert.equal(largerMarker.stats.truncatedFields, 0);
+    assert.equal(largerMarker.stats.droppedRecords, 1);
+    assertLiveStoreBounds(largerMarker);
+
+    const multipleFields = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: 1400,
+      recentKeyLimit: 4,
+    });
+    appendLiveRecord(
+      multipleFields,
+      record(7, "interaction.started", {}, { turn_id: null }),
+    );
+    appendLiveRecord(
+      multipleFields,
+      record(8, "generation.delta", {
+        content: "답".repeat(5000),
+        reasoning: "생각".repeat(5000),
+      }),
+    );
+    const retainedPayload = eventPayload(multipleFields.records.find(
+      (item) => item.event.kind === "generation.delta",
+    ));
+    assert.match(retainedPayload.content, /생략/);
+    assert.match(retainedPayload.reasoning, /생략/);
+    assert.equal(multipleFields.stats.truncatedFields, 2);
+    assert.equal(multipleFields.stats.droppedRecords, 0);
+    assertLiveStoreBounds(multipleFields);
+  });
+
+  it("coalesces only active text deltas and preserves tool-call payload shape", () => {
+    const settled = createLiveStore();
+    for (const item of [
+      record(10, "interaction.started", {}, { turn_id: null }),
+      record(11, "generation.delta", { content: "settled-" }),
+      record(12, "generation.delta", { content: "history" }),
+      record(13, "interaction.completed", {}, { turn_id: null }),
+    ]) appendLiveRecord(settled, item);
+    assert.equal(
+      settled.records.filter((item) => item.event.kind === "generation.delta").length,
+      2,
+    );
+    assert.equal(settled.stats.coalescedRecords, 0);
+
+    const active = createLiveStore({
+      maxRecords: 5,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 12,
+    });
+    for (const item of [
+      record(20, "interaction.started", {}, { turn_id: null }),
+      record(21, "generation.started"),
+      record(22, "generation.delta", { content: "가", reasoning: "하" }),
+      record(23, "generation.delta", { content: "나", reasoning_content: "나" }),
+      record(24, "generation.delta", { content: "다", reasoning: "씩" }),
+      record(25, "generation.delta", { content: "라" }),
+    ]) appendLiveRecord(active, item);
+    const firstToolCalls = [{ index: 0, function: { arguments: "{\"a\":" } }];
+    const secondToolCalls = [{ index: 0, function: { arguments: "1}" } }];
+    appendLiveRecord(active, record(26, "generation.delta", { tool_calls: firstToolCalls }));
+    appendLiveRecord(active, record(27, "generation.delta", { tool_calls: secondToolCalls }));
+
+    const toolPayloads = active.records
+      .map(eventPayload)
+      .filter((payload) => payload.tool_calls !== undefined)
+      .map((payload) => payload.tool_calls);
+    assert.deepEqual(toolPayloads, [firstToolCalls, secondToolCalls]);
+    assert.deepEqual(
+      buildLiveView(active.records)[0].turns[0],
+      {
+        ...buildLiveView(active.records)[0].turns[0],
+        content: "가나다라",
+        reasoning: "하나씩",
+        toolCallParts: [firstToolCalls, secondToolCalls],
+      },
+    );
+    assert.equal(active.stats.coalescedRecords, 3);
+    assert.equal(active.stats.droppedRecords, 0);
+    assert.deepEqual(liveStoreTruncationView(active), { hidden: true, label: "" });
+    assertLiveStoreBounds(active);
+
+    const continuedAggregate = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: 1400,
+      recentKeyLimit: 8,
+    });
+    for (const item of [
+      record(28, "interaction.started", {}, { turn_id: null }),
+      record(29, "generation.delta", { content: "한".repeat(5000) }),
+      record(30, "generation.delta", { content: "끝" }),
+    ]) appendLiveRecord(continuedAggregate, item);
+    const aggregate = continuedAggregate.records.find(
+      (item) => item.event.kind === "generation.delta",
+    );
+    assert.equal(eventPayload(aggregate).live_history_truncated, true);
+    assert.equal(continuedAggregate.stats.coalescedRecords, 1);
+    assertLiveStoreBounds(continuedAggregate);
+  });
+
+  it("reports actual live-history loss without calling lossless coalescing an omission", () => {
+    const store = createLiveStore({
+      maxRecords: 20,
+      maxApproxBytes: 1400,
+      recentKeyLimit: 8,
+    });
+    for (const item of [
+      record(30, "interaction.started", { user_message: "active" }, { turn_id: null }),
+      record(31, "generation.started"),
+      record(32, "generation.delta", { content: "한".repeat(5000) }),
+    ]) appendLiveRecord(store, item);
+
+    const view = liveStoreTruncationView(store);
+    assert.equal(store.stats.coalescedRecords, 0);
+    assert.equal(store.stats.droppedRecords, 0);
+    assert.equal(store.stats.truncatedFields, 1);
+    assert.equal(store.stats.truncatedChars > 0, true);
+    assert.equal(view.hidden, false);
+    assert.match(view.label, /필드 1개/);
+    assert.doesNotMatch(view.label, /이벤트 0개/);
+    assertLiveStoreBounds(store);
+
+    const dropped = createLiveStore({
+      maxRecords: 1,
+      maxApproxBytes: 100_000,
+    });
+    appendLiveRecord(dropped, record(40, "interaction.started", {}, {
+      interaction_id: "interaction_drop_1",
+      turn_id: null,
+    }));
+    appendLiveRecord(dropped, record(41, "interaction.started", {}, {
+      interaction_id: "interaction_drop_2",
+      turn_id: null,
+    }));
+    assert.match(liveStoreTruncationView(dropped).label, /이벤트 1개/);
+    assert.doesNotMatch(liveStoreTruncationView(dropped).label, /필드 0개/);
+    assert.deepEqual(liveStoreTruncationView(null), { hidden: true, label: "" });
+  });
+
+  it("measures the live byte budget as UTF-8 bytes", () => {
+    const store = createLiveStore();
+    appendLiveRecord(store, record(50, "generation.delta", { content: "한글" }));
+    const json = JSON.stringify(store.records[0]);
+    assert.equal(store.approxBytes, new TextEncoder().encode(json).byteLength);
+    assert.equal(store.approxBytes > json.length, true);
+
+    const tombstones = createLiveStore({
+      maxRecords: 1,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 1,
+    });
+    for (let id = 51; id <= 53; id += 1) {
+      appendLiveRecord(tombstones, record(id, "interaction.started", {}, {
+        interaction_id: `interaction_${id}`,
+        turn_id: null,
+      }));
+    }
+    assert.deepEqual(idsOf(tombstones), [53]);
+    assert.deepEqual([...tombstones.recentKeys], ["event:event_52"]);
+    assert.equal(appendLiveRecord(
+      tombstones,
+      record(52, "interaction.started", {}, {
+        interaction_id: "interaction_52",
+        turn_id: null,
+      }),
+    ), false);
+  });
+
+  it("keeps defensive live-store reducer paths bounded and deterministic", () => {
+    const defaults = createLiveStore({
+      maxRecords: 0,
+      maxApproxBytes: -1,
+      recentKeyLimit: 1.5,
+    });
+    assert.deepEqual(defaults.limits, {
+      maxRecords: 2000,
+      maxApproxBytes: 4 * 1024 * 1024,
+      recentKeyLimit: 4000,
+    });
+
+    const unscoped = createLiveStore({
+      maxRecords: 1,
+      maxApproxBytes: 100_000,
+    });
+    for (const id of [60, 61]) {
+      appendLiveRecord(unscoped, record(id, "interaction.started", {}, {
+        interaction_id: null,
+        turn_id: null,
+      }));
+    }
+    assert.deepEqual(idsOf(unscoped), [61]);
+    assert.equal(unscoped.stats.droppedRecords, 1);
+    assertLiveStoreBounds(unscoped);
+
+    const settledAfterCoalesce = createLiveStore({
+      maxRecords: 3,
+      maxApproxBytes: 100_000,
+    });
+    for (const item of [
+      record(70, "interaction.started", {}, { turn_id: null }),
+      record(71, "generation.delta", { content: "가" }),
+      record(72, "generation.delta", { content: "나" }),
+      record(73, "generation.delta", { content: "다" }),
+      record(74, "interaction.completed", {}, { turn_id: null }),
+    ]) appendLiveRecord(settledAfterCoalesce, item);
+    assert.equal(settledAfterCoalesce.stats.coalescedRecords, 2);
+    assertLiveStoreBounds(settledAfterCoalesce);
+
+    const reasoningOnly = createLiveStore({
+      maxRecords: 3,
+      maxApproxBytes: 100_000,
+    });
+    for (const item of [
+      record(80, "interaction.started", {}, { turn_id: null }),
+      record(81, "generation.delta", { reasoning: "하" }),
+      record(82, "generation.delta", { reasoning_content: "나" }),
+      record(83, "generation.delta", { reasoning: "씩" }),
+    ]) appendLiveRecord(reasoningOnly, item);
+    const reasoningAggregate = reasoningOnly.records.find(
+      (item) => item.event.kind === "generation.delta",
+    );
+    assert.equal(eventPayload(reasoningAggregate).content, undefined);
+    assert.equal(eventPayload(reasoningAggregate).reasoning, "하나씩");
+    assertLiveStoreBounds(reasoningOnly);
+
+    const invalidDelta = createLiveStore({
+      maxRecords: 3,
+      maxApproxBytes: 100_000,
+    });
+    for (const item of [
+      record(90, "interaction.started", {}, { turn_id: null }),
+      record(91, "generation.started"),
+      record(92, "generation.delta", { content: "scope 없음" }, { turn_id: null }),
+      record(93, "tool.requested", { tool_name: "noop" }),
+    ]) appendLiveRecord(invalidDelta, item);
+    assert.deepEqual(idsOf(invalidDelta), [90, 91, 93]);
+    assert.equal(invalidDelta.stats.droppedRecords, 1);
+    assertLiveStoreBounds(invalidDelta);
+  });
+
+  it("compacts non-text anchor payloads only as far as the byte budget requires", () => {
+    const encoder = new TextEncoder();
+    const bytes = (value) => encoder.encode(JSON.stringify(value)).byteLength;
+    const hugeFirst = record(100, "interaction.started", {
+      metadata: "x".repeat(1000),
+    }, { turn_id: null });
+    const following = record(101, "generation.started", {});
+    const compactedFirst = {
+      ...hugeFirst,
+      event: {
+        ...hugeFirst.event,
+        payload: { live_history_truncated: true },
+      },
+    };
+    const stopsAfterFit = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: bytes(hugeFirst) + Math.floor(bytes(following) / 2),
+    });
+    appendLiveRecord(stopsAfterFit, hugeFirst);
+    appendLiveRecord(stopsAfterFit, following);
+    assert.deepEqual(eventPayload(stopsAfterFit.records[0]), {
+      live_history_truncated: true,
+    });
+    assert.equal(
+      stopsAfterFit.approxBytes,
+      bytes(compactedFirst) + bytes(following),
+    );
+    assertLiveStoreBounds(stopsAfterFit);
+
+    const empty = record(110, "interaction.started", {}, { turn_id: null });
+    const tooSmallToCompact = record(111, "generation.started", { x: 1 });
+    const hugeLast = record(112, "generation.started", {
+      metadata: ["한".repeat(700), { nested: "값".repeat(200) }],
+    });
+    const compactedLast = {
+      ...hugeLast,
+      event: {
+        ...hugeLast.event,
+        payload: { live_history_truncated: true },
+      },
+    };
+    const examinesEveryPayload = createLiveStore({
+      maxRecords: 10,
+      maxApproxBytes: bytes(empty) + bytes(tooSmallToCompact) + bytes(compactedLast),
+    });
+    for (const item of [empty, tooSmallToCompact, hugeLast]) {
+      appendLiveRecord(examinesEveryPayload, item);
+    }
+    assert.deepEqual(eventPayload(examinesEveryPayload.records[0]), {});
+    assert.deepEqual(eventPayload(examinesEveryPayload.records[1]), { x: 1 });
+    assert.deepEqual(eventPayload(examinesEveryPayload.records[2]), {
+      live_history_truncated: true,
+    });
+    assert.equal(examinesEveryPayload.stats.truncatedFields, 1);
+    assertLiveStoreBounds(examinesEveryPayload);
+  });
+
+  it("evicts settled interactions before preserving active anchors within live bounds", () => {
+    const store = createLiveStore({
+      maxRecords: 5,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 4,
+    });
+    const settled = [
+      record(1, "interaction.started", {}, {
+        interaction_id: "interaction_settled",
+        turn_id: null,
+      }),
+      record(2, "generation.delta", { content: "old" }, {
+        interaction_id: "interaction_settled",
+        turn_id: "turn_settled",
+      }),
+      record(3, "interaction.completed", {}, {
+        interaction_id: "interaction_settled",
+        turn_id: null,
+      }),
+    ];
+    const active = [
+      record(4, "interaction.started", {}, {
+        interaction_id: "interaction_active",
+        turn_id: null,
+      }),
+      record(5, "generation.started", {}, {
+        interaction_id: "interaction_active",
+        turn_id: "turn_active",
+      }),
+      record(6, "generation.delta", { content: "new" }, {
+        interaction_id: "interaction_active",
+        turn_id: "turn_active",
+      }),
+    ];
+    for (const item of [...settled, ...active]) assert.equal(appendLiveRecord(store, item), true);
+
+    assert.deepEqual(idsOf(store), [4, 5, 6]);
+    assert.deepEqual(
+      [...store.keys],
+      store.records.map((item) => `event:${item.event.event_id}`),
+    );
+    assert.equal(store.recentKeys.size <= 4, true);
+    assert.equal(store.truncated, true);
+    assert.equal(store.stats.droppedRecords, 3);
+    assert.equal(appendLiveRecord(store, settled[0]), false);
+  });
+
+  it("coalesces and truncates active same-turn deltas without dropping lifecycle anchors", () => {
+    const countBounded = createLiveStore({
+      maxRecords: 4,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 8,
+    });
+    const anchors = [
+      record(10, "interaction.started", { user_message: "active" }, { turn_id: null }),
+      record(11, "generation.started"),
+    ];
+    const deltas = Array.from({ length: 6 }, (_, index) => (
+      record(12 + index, "generation.delta", { content: String(index) })
+    ));
+    for (const item of [...anchors, ...deltas]) appendLiveRecord(countBounded, item);
+
+    assert.equal(countBounded.records.length <= 4, true);
+    assert.equal(countBounded.records.some(
+      (item) => item.event.kind === "interaction.started",
+    ), true);
+    assert.equal(countBounded.records.some(
+      (item) => item.event.kind === "generation.started",
+    ), true);
+    assert.equal(
+      countBounded.records.filter((item) => item.event.kind === "generation.delta").length,
+      1,
+    );
+    assert.equal(buildLiveView(countBounded.records)[0].turns[0].content, "012345");
+    assert.equal(countBounded.keys.size, countBounded.records.length);
+    assert.equal(countBounded.recentKeys.size <= 8, true);
+    assert.equal(countBounded.truncated, true);
+    assert.equal(countBounded.stats.coalescedRecords, 5);
+    assert.equal(countBounded.stats.droppedRecords, 0);
+
+    const byteBounded = createLiveStore({
+      maxRecords: 20,
+      maxApproxBytes: 1400,
+      recentKeyLimit: 8,
+    });
+    for (const item of [
+      record(30, "interaction.started", { user_message: "active" }, { turn_id: null }),
+      record(31, "generation.started"),
+      record(32, "generation.delta", { content: "x".repeat(5000) }),
+    ]) appendLiveRecord(byteBounded, item);
+    const compacted = buildLiveView(byteBounded.records)[0].turns[0].content;
+    assert.equal(byteBounded.approxBytes <= byteBounded.limits.maxApproxBytes, true);
+    assert.equal(compacted.length < 5000, true);
+    assert.match(compacted, /생략/);
+    assert.equal(byteBounded.truncated, true);
+  });
+
+  it("labels tool completion and every guardrail outcome without implying denial", () => {
+    const completed = record(1, "tool.completed", { ok: true });
+    const failed = record(2, "tool.completed", { ok: false });
+    const guarded = (id, action) => record(id, "guardrail.decided", {
+      decision: { action },
+    });
+
+    assert.deepEqual(timelineToolPresentation({ completed }), {
+      label: "완료",
+      state: "completed",
+    });
+    assert.deepEqual(timelineToolPresentation({ completed: failed }), {
+      label: "실패",
+      state: "failed",
+    });
+    assert.deepEqual(timelineToolPresentation({ guardrail: guarded(3, "ALLOW") }), {
+      label: "안전 검사 통과",
+      state: "allowed",
+    });
+    assert.deepEqual(timelineToolPresentation({ guardrail: guarded(4, "DENY") }), {
+      label: "차단",
+      state: "denied",
+    });
+    assert.deepEqual(timelineToolPresentation({ guardrail: guarded(5, "CONFIRM") }), {
+      label: "확인 필요",
+      state: "review",
+    });
+    assert.deepEqual(timelineToolPresentation({ guardrail: guarded(6, "SANITIZE") }), {
+      label: "인자 정리",
+      state: "sanitized",
+    });
+    assert.deepEqual(timelineToolPresentation({ guardrail: guarded(7, "NEW_ACTION") }), {
+      label: "검사 완료",
+      state: "checked",
+    });
+    assert.deepEqual(timelineToolPresentation({}), {
+      label: "요청",
+      state: "running",
+    });
+  });
+
   it("appends valid records by stable identity, ordered and deduplicated", () => {
     const first = record(2, "generation.delta", { content: "둘" });
     const earlier = {
@@ -739,8 +1264,10 @@ describe("operator live telemetry reducer", () => {
     assert.equal(interaction.turns[0].tools[1].state, "failed");
     assert.equal(interaction.turns[0].tools[1].guardrail.state, "sanitized");
     assert.equal(interaction.turns[0].tools[1].output.length, 180);
-    assert.equal(interaction.turns[0].tools[2].state, "running");
+    assert.equal(interaction.turns[0].tools[2].state, "checked");
+    assert.equal(interaction.turns[0].tools[2].label, "검사 완료");
     assert.equal(interaction.turns[0].tools[2].guardrail.state, "checked");
+    assert.equal(interaction.turns[0].tools[3].state, "checked");
     assert.equal(interaction.turns[0].tools[3].name, "tool");
     assert.equal(interaction.turns[0].tools[3].guardrail.state, "checked");
     assert.equal(interaction.turns[0].tools[4].state, "running");

@@ -62,6 +62,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/auth-probe.js": ("auth-probe.js", "text/javascript; charset=utf-8"),
+    "/conversation-timeline.js": (
+        "conversation-timeline.js",
+        "text/javascript; charset=utf-8",
+    ),
     "/handoff.js": ("handoff.js", "text/javascript; charset=utf-8"),
     "/model.js": ("model.js", "text/javascript; charset=utf-8"),
     "/web/static/target-identity.js": (

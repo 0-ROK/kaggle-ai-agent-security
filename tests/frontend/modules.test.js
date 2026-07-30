@@ -140,6 +140,164 @@ describe("console module census", () => {
     assert.match(markup, /<dialog[^>]*id="detail-drawer"/);
   });
 
+  it("uses one non-live keyed timeline for active, archived, and streaming records", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const timeline = sourceBetween(
+      controller,
+      "function renderConversation(",
+      "function scrollConversation(",
+    );
+    const toolRenderer = sourceBetween(
+      controller,
+      "function renderTimelineTool(",
+      "function createConversationRow(",
+    );
+    const log = markup.match(/<div[^>]*id="conversation-scroll"[^>]*>/)?.[0] || "";
+    const status = markup.match(/<p[^>]*id="timeline-status"[^>]*>/)?.[0] || "";
+
+    assert.match(controller, /from "\/conversation-timeline\.js"/);
+    assert.match(controller, /projectConversationTimeline\(/);
+    assert.match(controller, /conversationAnnouncementKey\(/);
+    assert.match(controller, /timelineToolPresentation/);
+    assert.match(toolRenderer, /timelineToolPresentation\(tool\)/);
+    assert.doesNotMatch(toolRenderer, /guardrail && !allowed/);
+    assert.match(timeline, /currentTimelineProjection\(/);
+    assert.match(timeline, /reconcileConversationRows\(/);
+    assert.match(controller, /reconcileKeyedConversationRows\(/);
+    assert.match(timeline, /nextConversationViewport\(/);
+    assert.doesNotMatch(timeline, /messageList\.replaceChildren/);
+    assert.doesNotMatch(timeline, /archiveMessageList/);
+    assert.doesNotMatch(controller, /function renderLive\(/);
+    assert.doesNotMatch(markup, /id="archive-message-list"/);
+    assert.doesNotMatch(markup, /id="live-list"/);
+    assert.doesNotMatch(markup, /class="live-panel"/);
+    assert.equal([...markup.matchAll(/id="message-list"/g)].length, 1);
+    assert.match(log, /role="region"/);
+    assert.match(log, /aria-labelledby="timeline-title"/);
+    assert.doesNotMatch(log, /role="log"/);
+    assert.doesNotMatch(log, /aria-live/);
+    assert.match(status, /role="status"/);
+    assert.match(status, /aria-live="polite"/);
+    assert.match(
+      styles,
+      /\.timeline-tool\[data-state="completed"\],\s*\.timeline-tool\[data-state="allowed"\]/,
+    );
+    assert.match(status, /aria-atomic="true"/);
+    assert.match(
+      markup,
+      /<button[^>]*id="conversation-latest"[^>]*aria-controls="message-list"[^>]*hidden/,
+    );
+    assert.match(markup, /id="continue-conversation"/);
+    assert.match(markup, /id="timeline-completeness"/);
+    assert.match(markup, /id="timeline-identity"/);
+    assert.match(markup, /id="live-history-note"[^>]*hidden/);
+    assert.match(controller, /liveStoreTruncationView\(state\.live\)/);
+    assert.match(styles, /\.conversation-context/);
+    assert.match(styles, /\.lineage-divider/);
+    assert.match(styles, /\.conversation-latest/);
+    const rowUpdater = sourceBetween(
+      controller,
+      "function conversationPartKey(",
+      "function reconcileConversationRows(",
+    );
+    assert.doesNotMatch(rowUpdater, /row\.replaceChildren/);
+    assert.match(rowUpdater, /patchPersistentDetails/);
+    assert.match(rowUpdater, /prior\.replaceWith\(child\)/);
+    assert.match(rowUpdater, /OBSERVER SIGNAL · PROVISIONAL/);
+    assert.match(rowUpdater, /cutoff 인접 기록 창/);
+  });
+
+  it("continues only an eligible exact archive scope behind the auth epoch", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+    const workflow = sourceBetween(
+      controller,
+      "async function continueArchivedConversation(",
+      "function resetArchiveAndReload(",
+    );
+    const hydration = sourceBetween(
+      controller,
+      "async function hydrateContinuationPrefix(",
+      "async function continueArchivedConversation(",
+    );
+    const runSelection = sourceBetween(
+      controller,
+      "function selectRun(",
+      "async function loadSessions(",
+    );
+    const sessionSelection = sourceBetween(
+      controller,
+      "function selectSession(",
+      "async function loadEvents(",
+    );
+    const eventLoading = sourceBetween(
+      controller,
+      "async function loadEvents(",
+      "async function hydrateContinuationPrefix(",
+    );
+    const authProbeWiring = sourceBetween(
+      controller,
+      "const authProbe = createAuthProbe(",
+      "function probeAuthentication(",
+    );
+    const authReconciliation = sourceBetween(
+      controller,
+      "function reconcileAuthenticatedConversation(",
+      "async function loadConsole(",
+    );
+
+    assert.match(controller, /capabilities\?\.archive\?\.continuation === true/);
+    assert.match(workflow, /const authEpochCurrent = captureAuthEpoch\(\);/);
+    assert.match(workflow, /if \(!authEpochCurrent\(\)\) return;/);
+    assert.match(workflow, /"\/v1\/conversation-continuations"/);
+    assert.match(workflow, /continuationRequestAttempt\(/);
+    assert.match(workflow, /continuationAttemptAfter\(/);
+    assert.match(workflow, /continuationRequestPayload\(/);
+    assert.match(workflow, /pending\.blocked/);
+    assert.match(workflow, /snapshot:\s*state\.archive\.snapshot/);
+    assert.match(workflow, /snapshotState !== "ready"/);
+    assert.match(workflow, /code:\s*error instanceof RequestError \? error\.code : null/);
+    assert.match(workflow, /body:\s*JSON\.stringify\(payload\)/);
+    assert.doesNotMatch(workflow, /messages:/);
+    assert.doesNotMatch(workflow, /transcript:/);
+    assert.match(workflow, /archiveCompleteness === "best_effort"/);
+    assert.match(controller, /continuationPrefixIdentity\(/);
+    assert.match(controller, /continuationPrefixIdentityMatches\(/);
+    assert.match(controller, /continuationAttemptFromRecoveryResponse\(/);
+    assert.match(controller, /archiveContinuationSnapshotAfter\(/);
+    assert.match(controller, /syncContinuationRecovery\(current\)/);
+    assert.match(controller, /currentContinuationPending\(\)\.pending/);
+    assert.match(controller, /const ready = projection\.capability\.canSend && conversationCanSend\(\)/);
+    assert.match(controller, /isSending:\s*\(\) => state\.sending \|\| state\.continuing/);
+    assert.match(authProbeWiring, /reconcileAuthenticatedConversation\(current\)/);
+    assert.match(authReconciliation, /state\.conversation = nextConversation/);
+    assert.match(authReconciliation, /syncContinuationRecovery\(current\)/);
+    assert.match(authReconciliation, /syncContinuationPrefix\(nextConversation\)/);
+    assert.match(authReconciliation, /syncConversationRetry\(nextConversation\)/);
+    assert.match(authReconciliation, /if \(identityChanged\) startStream\(\)/);
+    assert.match(authReconciliation, /else renderConversation\(\)/);
+    assert.match(authReconciliation, /void hydrateContinuationPrefix\(\)/);
+    assert.doesNotMatch(authReconciliation, /setMode\(/);
+    assert.doesNotMatch(runSelection, /state\.continuationAttempt\s*=\s*null/);
+    assert.doesNotMatch(sessionSelection, /state\.continuationAttempt\s*=\s*null/);
+    assert.match(eventLoading, /archiveContinuationSnapshotAfter\(/);
+    assert.match(eventLoading, /response\.snapshot/);
+    assert.doesNotMatch(controller, /textContent\s*=\s*state\.archive\.snapshot/);
+    assert.match(hydration, /startContinuationPrefixScan\(/);
+    assert.match(hydration, /continuationPrefixScanRequestLimit\(/);
+    assert.match(hydration, /advanceContinuationPrefixScan\(/);
+    assert.match(hydration, /continuationPrefixScanResult\(/);
+    assert.doesNotMatch(
+      hydration,
+      /continuationPrefix\.records\.length < MAX_ARCHIVE_RECORDS/,
+    );
+  });
+
   it("keeps the Operator handoff timeline stable across polling renders", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const [markup, controller] = await Promise.all([
@@ -241,6 +399,8 @@ describe("console module census", () => {
       ["async function loadRuns(", "function selectRun("],
       ["async function loadSessions(", "function selectSession("],
       ["async function loadEvents(", "function resetArchiveAndReload("],
+      ["async function hydrateContinuationPrefix(", "async function continueArchivedConversation("],
+      ["async function continueArchivedConversation(", "function resetArchiveAndReload("],
       ["async function loadModelControl(", "function openModelDialog("],
       ["async function requestModelSwitch(", "async function loadConsole("],
       ["async function loadConsole(", "async function createConversation("],
