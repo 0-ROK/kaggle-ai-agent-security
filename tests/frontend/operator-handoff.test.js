@@ -6,6 +6,7 @@ import {
   handoffOutcome,
   handoffPhaseProgress,
   handoffPollFreshness,
+  handoffStagePresentation,
   handoffStageKey,
   isNearTimelineBottom,
   nextTimelineViewport,
@@ -141,6 +142,51 @@ describe("operator model handoff lifecycle", () => {
     assert.equal(progress.currentStageLabel, "이전 Target 시작");
     assert.equal(progress.currentStageDurationMs, 3200);
     assert.equal(progress.recoveryState, "active");
+  });
+
+  it("marks the failed switch milestone without implying completion", () => {
+    const progress = handoffPhaseProgress({
+      status: "failed",
+      phase: "starting_target",
+      busy: false,
+      stages: [
+        { phase: "quiescing", label: "새 요청 차단" },
+        { phase: "stopping_target", label: "기존 Target 종료" },
+        { phase: "starting_target", label: "새 Target 시작" },
+      ],
+    });
+
+    assert.deepEqual(progress.milestones.map(({ state }) => state), [
+      "complete",
+      "complete",
+      "failed",
+      "pending",
+      "pending",
+    ]);
+    assert.equal(progress.context, "switch");
+  });
+
+  it("projects every stage after rollback in the previous-model context", () => {
+    const stages = handoffStagePresentation({
+      busy: true,
+      stages: [
+        { phase: "starting_target", label: "새 Target 시작", startedAt: "start-1" },
+        { phase: "rolling_back", label: "이전 모델 복구", startedAt: "start-2" },
+        { phase: "starting_worker", label: "새 모델 시작", startedAt: "start-3" },
+        { phase: "verifying_manifest", label: "모델·프레임워크 검증", startedAt: "start-4" },
+      ],
+    });
+
+    assert.deepEqual(stages.map(({ context, label, active }) => ({
+      context,
+      label,
+      active,
+    })), [
+      { context: "switch", label: "새 Target 시작", active: false },
+      { context: "recovery", label: "이전 모델 복구 준비", active: false },
+      { context: "recovery", label: "이전 모델 시작", active: false },
+      { context: "recovery", label: "이전 모델·프레임워크 검증", active: true },
+    ]);
   });
 
   it("reuses keyed stage rows while updating, appending, reordering, and removing", () => {
@@ -373,6 +419,15 @@ describe("operator model handoff lifecycle", () => {
   });
 
   it("covers terminal, unknown-code, and recovery presentation fallbacks", () => {
+    assert.deepEqual(handoffStagePresentation({
+      busy: false,
+      stages: [{}],
+    }), [{
+      phase: "",
+      context: "switch",
+      label: "단계 미기록",
+      active: false,
+    }]);
     assert.deepEqual(handoffOutcome(null), {
       state: "idle",
       label: "전환 대기",

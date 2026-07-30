@@ -57,20 +57,71 @@
             <p class="kicker">MODEL HANDOFF</p>
             <h2 id="handoff-heading">안전한 모델 전환</h2>
           </div>
-          <div class="handoff-route" aria-label="현재 모델에서 새 모델로의 전환 상태">
+          <div class="handoff-route" role="group" aria-label="모델 전환 및 복구 상태">
             <div class="handoff-node">
-              <small>ACTIVE</small>
+              <small>기존 모델</small>
               <strong id="handoff-from">확인 중</strong>
             </div>
             <div class="handoff-track">
-              <span id="handoff-progress"></span>
               <strong id="handoff-phase">전환 대기</strong>
             </div>
             <div class="handoff-node handoff-node-next">
-              <small>NEXT</small>
+              <small>선택 모델</small>
               <strong id="handoff-to">선택 안 됨</strong>
             </div>
             <div class="handoff-timing" id="handoff-timing">
+              <dl class="handoff-summary" aria-label="모델 전환 진행 요약">
+                <div>
+                  <dt>CURRENT STAGE</dt>
+                  <dd data-handoff-field="current-stage">전환 대기</dd>
+                </div>
+                <div>
+                  <dt>STAGE TIME</dt>
+                  <dd data-handoff-field="current-duration">요청 없음</dd>
+                </div>
+                <div>
+                  <dt>TOTAL</dt>
+                  <dd data-handoff-field="total-duration">요청 없음</dd>
+                </div>
+                <div>
+                  <dt>TARGET</dt>
+                  <dd data-handoff-field="target-availability" data-state="missing">확인 중</dd>
+                </div>
+                <div>
+                  <dt>LAST RESPONSE</dt>
+                  <dd data-handoff-field="freshness" data-state="missing">상태 수신 대기</dd>
+                </div>
+              </dl>
+              <ol class="handoff-milestones" data-handoff-role="milestones"
+                  data-context="switch" aria-label="모델 전환 5구간">
+                <li data-milestone="archive" data-state="pending">
+                  <span aria-hidden="true">○</span><strong>기록 정리</strong>
+                  <small data-milestone-state>대기</small>
+                </li>
+                <li data-milestone="stop" data-state="pending">
+                  <span aria-hidden="true">○</span><strong>기존 모델 종료</strong>
+                  <small data-milestone-state>대기</small>
+                </li>
+                <li data-milestone="start" data-state="pending">
+                  <span aria-hidden="true">○</span><strong>새 모델 시작</strong>
+                  <small data-milestone-state>대기</small>
+                </li>
+                <li data-milestone="verify" data-state="pending">
+                  <span aria-hidden="true">○</span><strong>무결성 검증</strong>
+                  <small data-milestone-state>대기</small>
+                </li>
+                <li data-milestone="activate" data-state="pending">
+                  <span aria-hidden="true">○</span><strong>연결 활성화</strong>
+                  <small data-milestone-state>대기</small>
+                </li>
+              </ol>
+              <div class="handoff-diagnostics">
+                <p data-handoff-role="recovery" hidden></p>
+                <p data-handoff-role="codes" hidden>
+                  <span data-handoff-field="error-code" hidden></span>
+                  <span data-handoff-field="rollback-code" hidden></span>
+                </p>
+              </div>
               <dl class="handoff-clock" aria-label="정확한 모델 전환 시각">
                 <div><dt>REQUESTED</dt><dd data-handoff-clock="requested">미기록</dd></div>
                 <div><dt>UPDATED</dt><dd data-handoff-clock="updated">미기록</dd></div>
@@ -92,7 +143,7 @@
                 <ol class="handoff-stage-list" id="handoff-stage-list" tabindex="0"
                     aria-label="모델 전환 단계 기록" hidden></ol>
                 <p class="handoff-history-omitted" data-handoff-role="history-limit" hidden>
-                  서버가 보존하는 최근 64개 단계를 표시합니다.
+                  64개 보존 한계에 도달해 이전 단계가 생략되었을 수 있습니다.
                 </p>
               </section>
             </div>
@@ -107,7 +158,9 @@
                 모델 교체
               </button>
             </div>
-            <p id="handoff-status" role="status">모델 제어 상태를 확인하고 있습니다.</p>
+            <p id="handoff-status" role="status" aria-live="polite" aria-atomic="true">
+              모델 제어 상태를 확인하고 있습니다.
+            </p>
           </div>
         </section>
 

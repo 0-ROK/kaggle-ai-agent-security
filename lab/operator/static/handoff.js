@@ -87,6 +87,26 @@ function recoveryStageLabel(stage, phase) {
   return label.startsWith("새 ") ? `이전 ${label.slice(2)}` : label || phase || "복구 상태 확인";
 }
 
+export function handoffStagePresentation(transitionValue) {
+  const transition = objectValue(transitionValue);
+  const stages = Array.isArray(transition.stages) ? transition.stages : [];
+  let recovering = false;
+  return stages.map((stageValue, index) => {
+    const stage = objectValue(stageValue);
+    const phase = textValue(stage.phase).toLowerCase();
+    if (phase === "rolling_back" || phase === "rollback") recovering = true;
+    return {
+      ...stage,
+      phase,
+      context: recovering ? "recovery" : "switch",
+      label: recovering
+        ? recoveryStageLabel(stage, phase)
+        : textValue(stage.label) || phase || "단계 미기록",
+      active: transition.busy === true && index === stages.length - 1,
+    };
+  });
+}
+
 export function handoffStageKey(operationId, stageValue, index = 0) {
   const stage = objectValue(stageValue);
   const phase = textValue(stage.phase);
@@ -263,25 +283,25 @@ export function handoffOutcome(controlValue) {
 
 export function handoffPhaseProgress(transitionValue) {
   const transition = objectValue(transitionValue);
-  const stages = Array.isArray(transition.stages) ? transition.stages : [];
+  const stages = handoffStagePresentation(transition);
   const currentStage = objectValue(stages.at(-1));
   const phase = textValue(currentStage.phase || transition.phase).toLowerCase();
-  const rollbackIndex = stages.findIndex((stageValue) => {
-    const stagePhase = textValue(objectValue(stageValue).phase).toLowerCase();
-    return stagePhase === "rolling_back" || stagePhase === "rollback";
-  });
-  const recovering = rollbackIndex >= 0;
-  const normalStages = recovering ? stages.slice(0, rollbackIndex) : stages;
+  const recovering = stages.some((stage) => stage.context === "recovery");
+  const normalStages = recovering
+    ? stages.filter((stage) => stage.context === "switch")
+    : stages;
   const milestoneStage = objectValue(normalStages.at(-1) || currentStage);
   const milestonePhase = textValue(milestoneStage.phase || transition.phase).toLowerCase();
   const activeMilestone = PHASE_MILESTONE[milestonePhase] || "";
   const activeIndex = MILESTONES.findIndex(({ id }) => id === activeMilestone);
+  const status = textValue(transition.status).toLowerCase();
+  const switchFailed = recovering || status.startsWith("failed");
   const milestones = MILESTONES.map((milestone, index) => ({
     ...milestone,
     state: index < activeIndex
       ? "complete"
       : index === activeIndex
-        ? recovering
+        ? switchFailed
           ? "failed"
           : transition.busy === true
             ? "active"
@@ -289,14 +309,11 @@ export function handoffPhaseProgress(transitionValue) {
         : "pending",
   }));
   const durationMs = currentStage.durationMs;
-  const status = textValue(transition.status).toLowerCase();
 
   return {
     milestones,
     context: recovering ? "recovery" : "switch",
-    currentStageLabel: recovering
-      ? recoveryStageLabel(currentStage, phase)
-      : textValue(currentStage.label) || phase || "전환 대기",
+    currentStageLabel: textValue(currentStage.label) || phase || "전환 대기",
     currentStageDurationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : null,
     recoveryState: recovering
       ? status === "failed_recovered"

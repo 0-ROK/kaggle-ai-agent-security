@@ -12,7 +12,6 @@ import {
   mergeArchiveRecords,
   mergeUniquePage,
   modelTransitionTimeline,
-  modelTransitionView,
   normalizeModelControl,
   normalizeTargetManifest,
   runCompleteness,
@@ -26,7 +25,11 @@ import {
 } from "/auth-probe.js";
 import {
   captureTimelineAnchor,
+  handoffOutcome,
+  handoffPhaseProgress,
+  handoffPollFreshness,
   handoffStageKey,
+  handoffStagePresentation,
   isNearTimelineBottom,
   nextTimelineViewport,
   reconcileKeyedStageRows,
@@ -82,6 +85,9 @@ const state = {
   modelControl: emptyModelControl(),
   modelPollTimer: null,
   modelRequestInFlight: false,
+  modelFreshnessTimer: null,
+  modelControlReceivedAt: null,
+  handoffAnnouncementKey: "",
   handoffRows: new Map(),
   handoffViewport: {
     operationId: "",
@@ -109,7 +115,6 @@ const elements = {
   modelHandoff: $("#model-handoff"),
   handoffHeading: $("#handoff-heading"),
   handoffFrom: $("#handoff-from"),
-  handoffProgress: $("#handoff-progress"),
   handoffPhase: $("#handoff-phase"),
   handoffTiming: $("#handoff-timing"),
   handoffLatest: $("#handoff-latest"),
@@ -187,8 +192,9 @@ const elements = {
 };
 elements.livePanel = elements.liveBody.closest(".live-panel");
 elements.loginSubmit = elements.loginForm.querySelector('button[type="submit"]');
-elements.handoffDuration = elements.handoffTiming.querySelector(
-  '[data-handoff-field="overall-duration"]',
+elements.handoffFields = Object.fromEntries(
+  [...elements.handoffTiming.querySelectorAll("[data-handoff-field]")]
+    .map((field) => [field.dataset.handoffField, field]),
 );
 elements.handoffHistoryEmpty = elements.handoffTiming.querySelector(
   '[data-handoff-role="history-empty"]',
@@ -199,6 +205,19 @@ elements.handoffHistoryLimit = elements.handoffTiming.querySelector(
 elements.handoffClock = Object.fromEntries(
   [...elements.handoffTiming.querySelectorAll("[data-handoff-clock]")]
     .map((cell) => [cell.dataset.handoffClock, cell]),
+);
+elements.handoffMilestoneList = elements.handoffTiming.querySelector(
+  '[data-handoff-role="milestones"]',
+);
+elements.handoffMilestones = Object.fromEntries(
+  [...elements.handoffMilestoneList.querySelectorAll("[data-milestone]")]
+    .map((item) => [item.dataset.milestone, item]),
+);
+elements.handoffRecovery = elements.handoffTiming.querySelector(
+  '[data-handoff-role="recovery"]',
+);
+elements.handoffCodes = elements.handoffTiming.querySelector(
+  '[data-handoff-role="codes"]',
 );
 
 function createElement(tag, className, text) {
@@ -279,15 +298,23 @@ function stopModelPolling() {
   state.modelPollTimer = null;
 }
 
+function stopModelFreshness() {
+  window.clearInterval(state.modelFreshnessTimer);
+  state.modelFreshnessTimer = null;
+}
+
 function resetHandoffTimeline() {
   state.handoffRows.clear();
   elements.handoffStageList.textContent = "";
+  state.modelControlReceivedAt = null;
+  state.handoffAnnouncementKey = "";
   state.handoffViewport = {
     operationId: "",
     stageKeys: [],
     followLatest: true,
     unseenCount: 0,
   };
+  stopModelFreshness();
   renderLatestStageButton();
 }
 
@@ -1307,7 +1334,7 @@ function createTransitionStageRow(key) {
   return item;
 }
 
-function updateTransitionStageRow(item, stage, index, stages, busy) {
+function updateTransitionStageRow(item, stage) {
   item.children[0].textContent = stage.label;
   item.children[1].textContent = (
     `${stage.startedAt || "시작 미기록"} → ${stage.endedAt || "진행 중"}`
@@ -1315,9 +1342,9 @@ function updateTransitionStageRow(item, stage, index, stages, busy) {
   item.children[2].textContent = (
     stage.durationMs === null ? "소요 시간 미기록" : `${stage.durationMs} ms`
   );
-  const active = busy && index === stages.length - 1;
-  item.dataset.state = active ? "active" : "complete";
-  if (active) item.setAttribute("aria-current", "step");
+  item.dataset.context = stage.context;
+  item.dataset.state = stage.active ? "active" : "complete";
+  if (stage.active) item.setAttribute("aria-current", "step");
   else item.removeAttribute("aria-current");
 }
 
@@ -1332,6 +1359,14 @@ function renderLatestStageButton() {
 function renderTransitionTimeline(control) {
   const transition = control.transition;
   const timeline = modelTransitionTimeline(control);
+  const stages = handoffStagePresentation({
+    ...transition,
+    stages: timeline.stages,
+  });
+  const progress = handoffPhaseProgress({
+    ...transition,
+    stages: timeline.stages,
+  });
   const list = elements.handoffStageList;
   const previousViewport = {
     ...state.handoffViewport,
@@ -1342,12 +1377,10 @@ function renderTransitionTimeline(control) {
   };
   const anchor = previousViewport.followLatest ? null : captureTimelineAnchor(list);
 
-  reconcileKeyedStageRows(list, state.handoffRows, timeline.stages, {
+  reconcileKeyedStageRows(list, state.handoffRows, stages, {
     keyOf: (stage, index) => handoffStageKey(transition.operationId, stage, index),
     createRow: (key) => createTransitionStageRow(key),
-    updateRow: (item, stage, index) => {
-      updateTransitionStageRow(item, stage, index, timeline.stages, transition.busy);
-    },
+    updateRow: (item, stage) => updateTransitionStageRow(item, stage),
   });
 
   const stageKeys = [...list.children].map((item) => item.dataset.stageKey);
@@ -1355,8 +1388,8 @@ function renderTransitionTimeline(control) {
     operationId: transition.operationId,
     stageKeys,
   });
-  elements.handoffHistoryEmpty.hidden = timeline.stages.length > 0;
-  list.hidden = timeline.stages.length === 0;
+  elements.handoffHistoryEmpty.hidden = stages.length > 0;
+  list.hidden = stages.length === 0;
   if (state.handoffViewport.action === "bottom") {
     list.scrollTop = list.scrollHeight;
   } else if (state.handoffViewport.action === "anchor" && anchor) {
@@ -1367,15 +1400,131 @@ function renderTransitionTimeline(control) {
   renderTransitionTimestampCell("updated", timeline.updatedAt);
   renderTransitionTimestampCell("completed", timeline.completedAt);
   renderTransitionTimestampCell("switched", timeline.switchedAt);
-  elements.handoffDuration.textContent = transitionTiming(transition);
+  elements.handoffFields["overall-duration"].textContent = transitionTiming(transition);
   elements.handoffHistoryLimit.hidden = !timeline.retentionLimitReached;
   renderLatestStageButton();
+  return progress;
+}
+
+function formatHandoffDuration(durationMs) {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return "요청 없음";
+  if (durationMs < 1000) return `${Math.round(durationMs)} ms`;
+  return `${(durationMs / 1000).toFixed(1)}초`;
+}
+
+function updateHandoffFreshness() {
+  const freshness = handoffPollFreshness(
+    state.modelControlReceivedAt,
+    Date.now(),
+    modelTransitionBusy(),
+  );
+  const field = elements.handoffFields.freshness;
+  field.dataset.state = freshness.state;
+  field.textContent = freshness.text;
+}
+
+function syncHandoffFreshnessTimer() {
+  updateHandoffFreshness();
+  if (!modelTransitionBusy()) {
+    stopModelFreshness();
+    return;
+  }
+  if (state.modelFreshnessTimer === null) {
+    state.modelFreshnessTimer = window.setInterval(updateHandoffFreshness, 1000);
+  }
+}
+
+function renderHandoffMilestones(progress) {
+  elements.handoffMilestoneList.dataset.context = progress.context;
+  elements.handoffMilestoneList.setAttribute(
+    "aria-label",
+    progress.context === "recovery"
+      ? "새 모델 전환 실패 구간과 이전 모델 복구 상태"
+      : "모델 전환 5구간",
+  );
+  const symbols = {
+    complete: "✓",
+    active: "●",
+    pending: "○",
+    failed: "×",
+  };
+  const stateLabels = {
+    complete: "완료",
+    active: "진행 중",
+    pending: "대기",
+    failed: "실패",
+  };
+  for (const milestone of progress.milestones) {
+    const item = elements.handoffMilestones[milestone.id];
+    item.dataset.state = milestone.state;
+    item.children[0].textContent = symbols[milestone.state];
+    item.children[1].textContent = milestone.label;
+    item.children[2].textContent = stateLabels[milestone.state];
+    if (milestone.state === "active") item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+  }
+}
+
+function renderHandoffDiagnostics(control, progress, outcome) {
+  const status = control.transition.status;
+  const showRecovery = (
+    progress.context === "recovery"
+    || outcome.state === "recovering"
+    || ["failed_recovered", "failed_unavailable"].includes(status)
+  );
+  elements.handoffRecovery.hidden = !showRecovery;
+  elements.handoffRecovery.dataset.state = progress.recoveryState || outcome.state;
+  elements.handoffRecovery.textContent = showRecovery ? outcome.label : "";
+
+  for (const [fieldName, prefix, codeView] of [
+    ["error-code", "전환 오류", outcome.error],
+    ["rollback-code", "복구 결과", outcome.rollback],
+  ]) {
+    const field = elements.handoffFields[fieldName];
+    field.hidden = codeView === null;
+    field.textContent = codeView === null ? "" : `${prefix}: ${codeView.text}`;
+  }
+  elements.handoffCodes.hidden = outcome.error === null && outcome.rollback === null;
+}
+
+function renderHandoffSummary(control, progress, outcome) {
+  const transition = control.transition;
+  const hasStages = transition.stages.length > 0;
+  const totalDuration = transitionTiming(transition);
+  const generation = transition.operationGeneration ?? control.generation;
+  const availability = outcome.targetAvailable ? "사용 가능" : "사용 불가";
+  elements.handoffFields["current-stage"].textContent = hasStages
+    ? progress.currentStageLabel
+    : outcome.label;
+  elements.handoffFields["current-duration"].textContent = hasStages
+    ? formatHandoffDuration(progress.currentStageDurationMs)
+    : "요청 없음";
+  elements.handoffFields["total-duration"].textContent = totalDuration;
+  elements.handoffFields["overall-duration"].textContent = totalDuration;
+  elements.handoffFields["target-availability"].dataset.state = outcome.targetAvailable
+    ? "available"
+    : "unavailable";
+  elements.handoffFields["target-availability"].textContent = (
+    generation === null ? availability : `${availability} · generation ${generation}`
+  );
+  syncHandoffFreshnessTimer();
+}
+
+function renderHandoffStatus(control, outcome) {
+  const announcementKey = control.configured
+    ? `configured|${outcome.announcementKey}`
+    : "unconfigured";
+  elements.handoffStatus.dataset.state = control.configured ? outcome.state : "idle";
+  if (state.handoffAnnouncementKey === announcementKey) return;
+  state.handoffAnnouncementKey = announcementKey;
+  elements.handoffStatus.textContent = control.configured
+    ? outcome.label
+    : "서버에 모델 프로필 전환 기능이 구성되지 않았습니다.";
 }
 
 function renderModelControl() {
   const control = state.modelControl;
   const transition = control.transition;
-  const view = modelTransitionView(control);
   const selectedBefore = elements.modelProfile.value;
   elements.modelProfile.replaceChildren();
 
@@ -1405,27 +1554,25 @@ function renderModelControl() {
   const toId = transition.toProfileId || selected;
   elements.handoffFrom.textContent = profileLabel(fromId);
   elements.handoffTo.textContent = profileLabel(toId);
-  elements.handoffPhase.textContent = view.label;
-  renderTransitionTimeline(control);
-  elements.handoffStatus.textContent = control.configured
-    ? `${view.detail}${control.generation === null ? "" : ` · generation ${control.generation}`}`
-    : "서버에 모델 프로필 전환 기능이 구성되지 않았습니다.";
-  elements.modelHandoff.dataset.state = view.failed
-    ? "failed"
-    : view.busy
-      ? "busy"
-      : ["completed", "succeeded"].includes(transition.status)
-        ? "complete"
-        : "idle";
-  elements.modelProfile.disabled = !control.configured || view.busy;
+  const progress = renderTransitionTimeline(control);
+  const outcome = handoffOutcome(control);
+  elements.handoffPhase.textContent = transition.stages.length > 0
+    ? progress.currentStageLabel
+    : outcome.label;
+  renderHandoffSummary(control, progress, outcome);
+  renderHandoffMilestones(progress);
+  renderHandoffDiagnostics(control, progress, outcome);
+  renderHandoffStatus(control, outcome);
+  elements.modelHandoff.dataset.state = outcome.state;
+  elements.modelProfile.disabled = !control.configured || transition.busy;
   elements.requestModelSwitch.disabled = (
     !control.configured
-    || view.busy
+    || transition.busy
     || !selected
     || selected === control.activeProfileId
     || control.profiles.find((profile) => profile.id === selected)?.available === false
   );
-  elements.confirmModelSwitch.disabled = view.busy;
+  elements.confirmModelSwitch.disabled = transition.busy;
   renderConversation();
 }
 
@@ -1450,6 +1597,7 @@ async function loadModelControl() {
   try {
     const response = await request("/v1/model-control");
     if (!authEpochCurrent()) return;
+    state.modelControlReceivedAt = Date.now();
     state.modelControl = normalizeModelControl(response);
     renderModelControl();
     const completedNewOperation = (
@@ -1463,9 +1611,11 @@ async function loadModelControl() {
       if (!authEpochCurrent()) return;
       await resetArchiveAndReload();
       if (!authEpochCurrent()) return;
-      showToast(state.modelControl.transition.failureCode
+      showToast(
+        state.modelControl.transition.errorCode || state.modelControl.transition.rollbackCode
         ? "모델 전환이 실패해 이전 상태를 확인했습니다."
-        : "새 모델로 안전하게 전환했습니다.");
+        : "새 모델로 안전하게 전환했습니다.",
+      );
     }
   } catch (error) {
     if (!authEpochCurrent()) return;
@@ -1474,9 +1624,11 @@ async function loadModelControl() {
       return;
     }
     if (error instanceof RequestError && [404, 503].includes(error.status)) {
+      state.modelControlReceivedAt = null;
       state.modelControl = emptyModelControl();
       renderModelControl();
     } else {
+      state.handoffAnnouncementKey = "";
       elements.handoffStatus.textContent = error.message || "모델 제어 상태를 확인하지 못했습니다.";
     }
   } finally {
@@ -1516,6 +1668,7 @@ async function requestModelSwitch() {
       }),
     });
     if (!authEpochCurrent()) return;
+    state.modelControlReceivedAt = Date.now();
     const transition = normalizeModelControl(response);
     const current = state.modelControl;
     state.modelControl = {

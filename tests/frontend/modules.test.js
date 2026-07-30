@@ -173,6 +173,55 @@ describe("console module census", () => {
     assert.doesNotMatch(controller, /MAX_RENDERED_MODEL_STAGES/);
   });
 
+  it("renders factual handoff progress through one accessible status boundary", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+
+    for (const field of [
+      "current-stage",
+      "current-duration",
+      "total-duration",
+      "target-availability",
+      "freshness",
+    ]) {
+      assert.match(markup, new RegExp(`data-handoff-field="${field}"`));
+    }
+    assert.equal(
+      [...markup.matchAll(/data-milestone="(archive|stop|start|verify|activate)"/g)].length,
+      5,
+    );
+    assert.equal([...markup.matchAll(/data-milestone-state/g)].length, 5);
+    assert.doesNotMatch(markup, /id="handoff-progress"/);
+    assert.doesNotMatch(controller, /handoffProgress/);
+    const status = markup.match(/<p[^>]*id="handoff-status"[^>]*>/)?.[0] || "";
+    assert.match(status, /role="status"/);
+    assert.match(status, /aria-live="polite"/);
+    assert.match(status, /aria-atomic="true"/);
+
+    for (const helper of [
+      "handoffOutcome",
+      "handoffPhaseProgress",
+      "handoffPollFreshness",
+      "handoffStagePresentation",
+    ]) {
+      assert.match(controller, new RegExp(`${helper}\\(`));
+    }
+    assert.match(controller, /window\.setInterval\(updateHandoffFreshness,\s*1000\)/);
+    assert.doesNotMatch(styles, /@keyframes handoff-progress/);
+    assert.doesNotMatch(styles, /animation:\s*handoff-progress/);
+    assert.match(styles, /\.handoff-milestones/);
+    assert.match(styles, /\.handoff-summary/);
+    assert.match(styles, /\.handoff-stage-list li\[data-state="active"\]/);
+    assert.match(styles, /\.handoff-stage-list li\[data-context="recovery"\]/);
+    for (const label of ["완료", "진행 중", "대기", "실패"]) {
+      assert.match(controller, new RegExp(`"${label}"`));
+    }
+  });
+
   it("wires Operator authentication probes without adding a DOM controller", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const controller = await readFile(new URL("app.js", operator.url), "utf8");
