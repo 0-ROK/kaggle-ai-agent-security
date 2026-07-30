@@ -200,6 +200,8 @@ export function nextTimelineViewport(previousValue, nextValue) {
   const newStageCount = nextKeys.filter((key) => !existing.has(key)).length;
   const followLatest = operationChanged || previous.followLatest !== false;
   return {
+    operationId: textValue(next.operationId),
+    stageKeys: [...nextKeys],
     operationChanged,
     followLatest,
     unseenCount: followLatest ? 0 : (previous.unseenCount || 0) + newStageCount,

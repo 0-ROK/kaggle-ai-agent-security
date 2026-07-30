@@ -276,6 +276,8 @@ describe("operator model handoff lifecycle", () => {
       operationId: "operation_5",
       stageKeys: ["stage-1", "stage-2", "stage-3"],
     }), {
+      operationId: "operation_5",
+      stageKeys: ["stage-1", "stage-2", "stage-3"],
       operationChanged: false,
       followLatest: false,
       unseenCount: 2,
@@ -291,12 +293,36 @@ describe("operator model handoff lifecycle", () => {
       operationId: "operation_6",
       stageKeys: ["stage-a"],
     }), {
+      operationId: "operation_6",
+      stageKeys: ["stage-a"],
       operationChanged: true,
       followLatest: true,
       unseenCount: 0,
       newStageCount: 1,
       action: "bottom",
     });
+  });
+
+  it("retains operation and stage identity across consecutive polling renders", () => {
+    const afterAppend = nextTimelineViewport({
+      operationId: "operation_stable",
+      stageKeys: ["stage-1"],
+      followLatest: false,
+      unseenCount: 0,
+    }, {
+      operationId: "operation_stable",
+      stageKeys: ["stage-1", "stage-2"],
+    });
+    const afterDurationTick = nextTimelineViewport(afterAppend, {
+      operationId: "operation_stable",
+      stageKeys: ["stage-1", "stage-2"],
+    });
+
+    assert.equal(afterDurationTick.operationChanged, false);
+    assert.equal(afterDurationTick.followLatest, false);
+    assert.equal(afterDurationTick.unseenCount, 1);
+    assert.equal(afterDurationTick.newStageCount, 0);
+    assert.equal(afterDurationTick.action, "anchor");
   });
 
   it("reports client poll freshness without treating model loading as a stall", () => {
@@ -394,6 +420,8 @@ describe("operator model handoff lifecycle", () => {
     assert.equal(restoreTimelineAnchor({ scrollTop: 0, children: [] }, null), false);
 
     assert.deepEqual(nextTimelineViewport(null, null), {
+      operationId: "",
+      stageKeys: [],
       operationChanged: false,
       followLatest: true,
       unseenCount: 0,
