@@ -6,7 +6,6 @@
 // presentation stays with the console that owns it.
 
 const TERMINAL_KINDS = new Set(["interaction.completed", "interaction.rolled_back"]);
-
 export function safeObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
@@ -95,9 +94,10 @@ export function guardrailDecision(record) {
   };
 }
 
-function newTurn(id, record) {
+function newTurn(id, record, syntheticRecordKey = null) {
   return {
     id,
+    syntheticRecordKey,
     records: [],
     contentParts: [],
     reasoningParts: [],
@@ -180,6 +180,7 @@ function applyRecordToTurn(turn, record) {
  */
 export function buildInteractionCore(interaction) {
   const turns = new Map();
+  const unscopedFinalTurnKey = {};
   let userRecord;
   let terminalRecord;
 
@@ -187,12 +188,30 @@ export function buildInteractionCore(interaction) {
     const kind = record.event.kind;
     if (userRecord === undefined && kind === "interaction.started") userRecord = record;
     if (isTerminalKind(kind)) terminalRecord = record;
-    const turnId = eventContext(record).turn_id;
-    if (!turnId) continue;
-    let turn = turns.get(turnId);
+    const explicitTurnId = eventContext(record).turn_id;
+    const payload = eventPayload(record);
+    // The continuation contract permits an authoritative final decision
+    // without a turn id. Preserve only that conversational fallback: folding
+    // every unscoped model/tool record together would invent a tool lifecycle.
+    const finalDecisionType = "type" in payload
+      ? payload.type
+      : safeObject(payload.decision_payload).type;
+    const syntheticRecordKey = (
+      !explicitTurnId
+      && kind === "agent.decision_emitted"
+      && finalDecisionType === "final_response"
+      && decisionText(record)
+    ) ? recordKey(record) : null;
+    if (!explicitTurnId && syntheticRecordKey === null) continue;
+    const turnKey = explicitTurnId || unscopedFinalTurnKey;
+    let turn = turns.get(turnKey);
     if (!turn) {
-      turn = newTurn(turnId, record);
-      turns.set(turnId, turn);
+      turn = newTurn(
+        explicitTurnId || null,
+        record,
+        syntheticRecordKey,
+      );
+      turns.set(turnKey, turn);
     }
     applyRecordToTurn(turn, record);
   }

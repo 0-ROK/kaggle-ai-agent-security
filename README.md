@@ -584,6 +584,16 @@ filesystem·guardrail·agent state는 가져오거나 재실행하지 않습니�
 transport 결과가 불명확하면 다른 문맥으로 자동 재시도하지 않고, 보존한 동일
 snapshot·seed·request identity로만 명시적 복구를 허용합니다.
 
+클라이언트는 `best_effort` 표시만으로 continuation을 허용하지 않습니다. 선택한
+session의 exact snapshot을 URL에 노출하지 않는 read-only POST preflight로
+검증하고, transcript를 받지 않은 채 안전한 판정만 사용합니다. 실제 생성 시에도
+같은 snapshot을 다시 검증하므로 preflight 이후 삭제·권한 변경을 우회할 수
+없습니다.
+
+클라이언트는 인증 세션, 현재 대화의 authority mutation, archive 선택을 서로 다른
+epoch로 관리합니다. 따라서 이전 상태 조회나 다른 보존 세션의 늦은 실패 응답이
+새 대화·새 선택의 상태를 덮어쓰지 않습니다.
+
 화면 header와 각 message/tool record의 MODEL·FRAMEWORK·RUNTIME, 발생·완료
 시각과 공개 interaction correlation은 path-free manifest와 공유 DOM-free
 telemetry projection을 사용합니다. archive tool도 해당 interaction turn 안에

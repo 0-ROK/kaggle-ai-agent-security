@@ -8,6 +8,10 @@ import {
   liveStoreTruncationView,
   mergeArchiveRecords,
   mergeUniquePage,
+  modelSwitchAttemptMatchesOperation,
+  modelSwitchRequestAttempt,
+  modelTransitionRequiresReconciliation,
+  modelTransitionReconciliationIsCurrent,
   modelTransitionTimeline,
   normalizeModelControl,
   normalizeTargetManifest,
@@ -40,7 +44,11 @@ import {
   captureConversationAnchor,
   continuationAttemptAfter,
   continuationAttemptFromRecoveryResponse,
+  continuationEligibilityAfterResponse,
+  continuationEligibilityAfterTransport,
+  continuationFailureSelectionMatches,
   continuationPendingView,
+  continuationRecoveryView,
   continuationPrefixIdentity,
   continuationPrefixIdentityMatches,
   continuationPrefixScanRequestLimit,
@@ -49,6 +57,7 @@ import {
   continuationRequestAttempt,
   conversationAnnouncementKey,
   conversationItemRevision,
+  conversationReadFenceMatches,
   conversationScopeKey,
   nextConversationViewport,
   projectConversationTimeline,
@@ -77,8 +86,13 @@ class RequestError extends Error {
 }
 
 const emptyModelControl = () => normalizeModelControl({ configured: false });
-const emptyArchive = () => ({
-  epoch: 0,
+const emptyContinuationEligibility = () => ({
+  state: "none",
+  reasonCode: null,
+  reason: "",
+});
+const emptyArchive = (epoch = 0) => ({
+  epoch,
   runs: [],
   sessions: [],
   records: [],
@@ -92,6 +106,7 @@ const emptyArchive = () => ({
   snapshot: "",
   snapshotState: "none",
   snapshotError: "",
+  continuationEligibility: emptyContinuationEligibility(),
 });
 const emptyContinuationPrefix = () => ({
   identity: null,
@@ -106,6 +121,8 @@ const emptyContinuationPrefix = () => ({
 
 const state = {
   authEpoch: 0,
+  conversationMutationEpoch: 0,
+  modelControlMutationEpoch: 0,
   capabilities: null,
   conversation: null,
   mode: "active",
@@ -132,6 +149,11 @@ const state = {
     unseenCount: 0,
   },
   modelControl: emptyModelControl(),
+  modelReconciledOperationId: "",
+  modelReconciliationPendingOperationId: "",
+  modelSwitchUncertainAttempt: null,
+  modelSwitchObservedOperationId: "",
+  modelSwitchSubmitInFlight: false,
   modelPollTimer: null,
   modelRequestInFlight: false,
   modelFreshnessTimer: null,
@@ -146,6 +168,9 @@ const state = {
   },
 };
 const captureAuthEpoch = createEpochCapture(() => state.authEpoch);
+const captureModelControlEpoch = createEpochCapture(
+  () => state.modelControlMutationEpoch,
+);
 const authSessionMutation = createSingleFlight();
 
 const $ = (selector) => document.querySelector(selector);
@@ -376,6 +401,7 @@ function resetAsyncControls() {
   elements.continueConversation.disabled = false;
   elements.confirmNewConversation.disabled = false;
   elements.confirmModelSwitch.disabled = false;
+  elements.cancelModelSwitch.disabled = false;
 }
 
 function syncAuthMutationControls() {
@@ -387,9 +413,76 @@ function syncAuthMutationControls() {
 
 function advanceAuthEpoch() {
   state.authEpoch += 1;
+  state.modelControlMutationEpoch += 1;
+  state.modelReconciledOperationId = "";
+  state.modelReconciliationPendingOperationId = "";
+  state.modelSwitchUncertainAttempt = null;
+  state.modelSwitchObservedOperationId = "";
+  state.modelSwitchSubmitInFlight = false;
   state.modelRequestInFlight = false;
   state.continuationAttempt = null;
   authProbe.resetThrottle();
+}
+
+function currentConversationReadFence() {
+  return {
+    authEpoch: state.authEpoch,
+    mutationEpoch: state.conversationMutationEpoch,
+  };
+}
+
+function conversationReadFenceIsCurrent(fence) {
+  return conversationReadFenceMatches(fence, currentConversationReadFence());
+}
+
+function beginConversationAuthorityMutation() {
+  state.conversationMutationEpoch += 1;
+  return currentConversationReadFence();
+}
+
+function settleConversationAuthorityMutation(fence) {
+  if (!conversationReadFenceIsCurrent(fence)) return false;
+  state.conversationMutationEpoch += 1;
+  return true;
+}
+
+function currentModelControlMutationFence() {
+  return {
+    authEpoch: state.authEpoch,
+    mutationEpoch: state.modelControlMutationEpoch,
+  };
+}
+
+function modelControlMutationFenceIsCurrent(fence) {
+  return conversationReadFenceMatches(fence, currentModelControlMutationFence());
+}
+
+function beginModelControlAuthorityMutation() {
+  state.modelControlMutationEpoch += 1;
+  return currentModelControlMutationFence();
+}
+
+function settleModelControlAuthorityMutation(fence) {
+  if (!modelControlMutationFenceIsCurrent(fence)) return false;
+  state.modelControlMutationEpoch += 1;
+  return true;
+}
+
+async function readConversationWithFence() {
+  const fence = currentConversationReadFence();
+  try {
+    const response = await request("/v1/conversation");
+    return { fence, response };
+  } catch (error) {
+    if (!conversationReadFenceIsCurrent(fence)) {
+      return { fence, response: null };
+    }
+    throw error;
+  }
+}
+
+function conversationReadIsCurrent(read) {
+  return conversationReadFenceIsCurrent(read?.fence);
 }
 
 function showLogin(message = "") {
@@ -456,9 +549,10 @@ const authProbe = createAuthProbe({
   getAuthEpoch: () => state.authEpoch,
   isSending: () => state.sending || state.continuing,
   now: () => Date.now(),
-  requestConversation: () => request("/v1/conversation"),
-  onAuthenticated: (current) => {
-    reconcileAuthenticatedConversation(current);
+  requestConversation: readConversationWithFence,
+  onAuthenticated: (read) => {
+    if (!conversationReadIsCurrent(read)) return;
+    reconcileAuthenticatedConversation(read.response);
     setConnection("online", "Target 연결됨");
   },
   onOffline: () => setConnection("offline", "Operator 연결 끊김"),
@@ -570,7 +664,39 @@ function conversationMessages(conversation) {
 }
 
 function modelTransitionBusy() {
-  return state.modelControl.transition.busy;
+  return (
+    state.modelControl.transition.busy
+    || Boolean(state.modelReconciliationPendingOperationId)
+    || Boolean(state.modelSwitchUncertainAttempt)
+    || modelTransitionRequiresReconciliation(
+      state.modelControl,
+      state.modelReconciledOperationId,
+    )
+  );
+}
+
+function modelSwitchRetryPending() {
+  const attempt = state.modelSwitchUncertainAttempt;
+  return (
+    attempt !== null
+    && attempt.authEpoch === state.authEpoch
+    && attempt.profileId === elements.modelProfile.value
+  );
+}
+
+function modelSwitchConfirmationDisabled() {
+  return (
+    state.modelSwitchSubmitInFlight
+    || currentContinuationPending().pending
+    || (modelTransitionBusy() && !modelSwitchRetryPending())
+  );
+}
+
+function syncModelSwitchDialogControls() {
+  elements.confirmModelSwitch.disabled = modelSwitchConfirmationDisabled();
+  elements.cancelModelSwitch.disabled = (
+    state.modelSwitchSubmitInFlight || state.modelSwitchUncertainAttempt !== null
+  );
 }
 
 function currentContinuationPending() {
@@ -581,6 +707,12 @@ function currentContinuationPending() {
       session_id: sessionId(state.archive.selectedSession),
       snapshot: state.archive.snapshot,
     },
+  });
+}
+
+function currentContinuationRecovery() {
+  return continuationRecoveryView(state.continuationAttempt, {
+    authEpoch: state.authEpoch,
   });
 }
 
@@ -610,6 +742,8 @@ function updateComposerHint() {
       ? "보존 문맥으로 새 Target 세션을 준비하고 있습니다"
       : currentContinuationPending().pending
         ? "결과가 불확실한 보존 기록 계속하기를 먼저 다시 확인하세요"
+      : state.modelSwitchUncertainAttempt !== null
+        ? "모델 전환 요청의 결과를 확인하거나 같은 요청 ID로 다시 확인하세요"
       : modelTransitionBusy()
         ? "모델 전환이 끝날 때까지 현재 대화는 잠깁니다"
         : state.sending
@@ -762,6 +896,7 @@ function currentTimelineProjection() {
   const scope = selectedTimelineScope();
   const completeness = runCompleteness(state.archive.selectedRun);
   const lineage = archive ? null : conversationLineage();
+  const continuationRecovery = currentContinuationRecovery();
   return projectConversationTimeline({
     scope,
     prefixScope: archive ? null : state.continuationPrefix.scope,
@@ -775,6 +910,8 @@ function currentTimelineProjection() {
     targetAvailable: state.modelControl.targetAvailable,
     resumeConfigured: state.capabilities?.archive?.continuation === true,
     archiveCompleteness: completeness.state,
+    resumeEligibility: state.archive.continuationEligibility.state,
+    resumeRecoveryRetry: continuationRecovery.retry,
     transitionBusy: modelTransitionBusy() || state.continuing,
   });
 }
@@ -1116,14 +1253,19 @@ function renderTimelineContext(projection) {
   const summary = formatTargetSummary(identity);
   const conversation = state.conversation;
   const continuationPending = currentContinuationPending();
+  const continuationRecovery = currentContinuationRecovery();
+  const continuationAction = continuationRecovery.retry
+    ? continuationRecovery
+    : continuationPending;
   const snapshotUnavailable = (
     archive
     && Boolean(session)
-    && projection.capability.canContinue
-    && !continuationPending.retry
+    && state.capabilities?.archive?.continuation === true
+    && completeness.state === "best_effort"
+    && !continuationRecovery.retry
     && state.archive.snapshotState !== "ready"
   );
-  const continuationBoundaryReason = continuationPending.reason || (
+  const continuationBoundaryReason = continuationAction.reason || (
     snapshotUnavailable
       ? (
         state.archive.snapshotError
@@ -1164,7 +1306,7 @@ function renderTimelineContext(projection) {
         `${completeness.detail} 이전 기록은 읽기 전용이며 계속하기는 새 Target 세션을 만듭니다.`
       )
       : "실행과 세션을 선택하면 당시 메시지와 도구 단계를 재구성합니다."
-    : continuationPending.reason
+    : continuationAction.reason
       || projection.capability.reason
       || state.continuationPrefix.error
       || (state.continuationPrefix.loading
@@ -1173,20 +1315,29 @@ function renderTimelineContext(projection) {
   const liveHistory = liveStoreTruncationView(state.live);
   elements.liveHistoryNote.hidden = archive || liveHistory.hidden;
   elements.liveHistoryNote.textContent = archive ? "" : liveHistory.label;
-  elements.continueConversation.hidden = !archive || !session;
-  elements.continueConversation.disabled = (
-    !projection.capability.canContinue
-    || state.continuing
-    || continuationPending.blocked
-    || snapshotUnavailable
+  elements.continueConversation.hidden = (
+    (!archive || !session)
+    && !continuationRecovery.retry
   );
+  elements.continueConversation.disabled = continuationRecovery.retry
+    ? (
+      state.continuing
+      || modelTransitionBusy()
+      || !state.modelControl.targetAvailable
+    )
+    : (
+      !projection.capability.canContinue
+      || state.continuing
+      || continuationPending.blocked
+      || snapshotUnavailable
+    );
   elements.continueConversation.textContent = state.continuing
     ? "새 대화 준비 중…"
-    : continuationPending.retry
+    : continuationRecovery.retry
       ? "같은 요청으로 다시 확인"
       : "이 기록에서 계속";
-  if (continuationPending.pending) {
-    elements.continueStatus.textContent = continuationPending.reason;
+  if (continuationAction.pending) {
+    elements.continueStatus.textContent = continuationAction.reason;
   }
   elements.liveStatus.hidden = archive;
   elements.archiveFooter.hidden = !archive || !session;
@@ -1491,13 +1642,17 @@ function normalizeArchiveRecord(value) {
 async function loadRuns({ append = false } = {}) {
   const authEpochCurrent = captureAuthEpoch();
   const epoch = state.archive.epoch;
+  const stillCurrent = () => (
+    authEpochCurrent()
+    && epoch === state.archive.epoch
+  );
   elements.refreshArchive.disabled = true;
   try {
     const response = await request(queryPath("/v1/archive/runs", {
       cursor: append ? state.archive.nextRunCursor : null,
       limit: RUN_PAGE_LIMIT,
     }));
-    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    if (!stillCurrent()) return;
     const incoming = arrayValue(response, "runs", "items");
     state.archive.runs = mergeUniquePage(
       append ? state.archive.runs : [],
@@ -1508,7 +1663,7 @@ async function loadRuns({ append = false } = {}) {
     state.archive.nextRunCursor = cursorValue(response);
     renderRunCatalog();
   } catch (error) {
-    if (!authEpochCurrent()) return;
+    if (!stillCurrent()) return;
     if (error instanceof RequestError && error.status === 401) {
       showLogin("Operator 세션이 만료되었습니다. 다시 로그인하세요.");
       return;
@@ -1535,6 +1690,7 @@ function selectRun(run) {
   state.archive.snapshot = "";
   state.archive.snapshotState = "none";
   state.archive.snapshotError = "";
+  state.archive.continuationEligibility = emptyContinuationEligibility();
   setMode("archive");
   renderRunCatalog();
   renderSessionCatalog();
@@ -1546,6 +1702,11 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
   const authEpochCurrent = captureAuthEpoch();
   const id = runId(state.archive.selectedRun);
   if (!id) return;
+  const stillCurrent = () => (
+    authEpochCurrent()
+    && epoch === state.archive.epoch
+    && runId(state.archive.selectedRun) === id
+  );
   elements.loadMoreSessions.disabled = true;
   try {
     const response = await request(queryPath("/v1/archive/sessions", {
@@ -1553,7 +1714,7 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
       cursor: append ? state.archive.nextSessionCursor : null,
       limit: SESSION_PAGE_LIMIT,
     }));
-    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    if (!stillCurrent()) return;
     const incoming = arrayValue(response, "sessions", "items");
     state.archive.sessions = mergeUniquePage(
       append ? state.archive.sessions : [],
@@ -1564,10 +1725,10 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
     state.archive.nextSessionCursor = cursorValue(response);
     renderSessionCatalog();
   } catch (error) {
-    if (!authEpochCurrent()) return;
+    if (!stillCurrent()) return;
     handleError(error, "세션 목록을 불러오지 못했습니다.");
   } finally {
-    if (authEpochCurrent()) elements.loadMoreSessions.disabled = false;
+    if (stillCurrent()) elements.loadMoreSessions.disabled = false;
   }
 }
 
@@ -1582,10 +1743,51 @@ function selectSession(session) {
   state.archive.snapshot = "";
   state.archive.snapshotState = "none";
   state.archive.snapshotError = "";
+  state.archive.continuationEligibility = emptyContinuationEligibility();
   renderSessionCatalog();
   elements.continueStatus.textContent = "";
   renderConversation();
   return loadEvents({ epoch });
+}
+
+async function loadContinuationEligibility({
+  epoch,
+  selectedRunId,
+  selectedSessionId,
+  snapshot,
+}) {
+  const authEpochCurrent = captureAuthEpoch();
+  const stillCurrent = () => (
+    authEpochCurrent()
+    && epoch === state.archive.epoch
+    && runId(state.archive.selectedRun) === selectedRunId
+    && sessionId(state.archive.selectedSession) === selectedSessionId
+    && state.archive.snapshot === snapshot
+  );
+  try {
+    const response = await request("/v1/archive/continuation-eligibility", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: {
+          run_id: selectedRunId,
+          session_id: selectedSessionId,
+          snapshot,
+        },
+      }),
+    });
+    if (!stillCurrent()) return;
+    state.archive.continuationEligibility = continuationEligibilityAfterResponse(response);
+  } catch (error) {
+    if (!stillCurrent()) return;
+    if (error instanceof RequestError && error.status === 401) {
+      handleError(error, "보존 기록의 재개 가능성을 확인하지 못했습니다.");
+      return;
+    }
+    state.archive.continuationEligibility = continuationEligibilityAfterTransport(error);
+  } finally {
+    if (stillCurrent()) renderConversation();
+  }
 }
 
 async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) {
@@ -1593,6 +1795,12 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
   const id = runId(state.archive.selectedRun);
   const selectedSessionId = sessionId(state.archive.selectedSession);
   if (!id || !selectedSessionId) return;
+  const stillCurrent = () => (
+    authEpochCurrent()
+    && epoch === state.archive.epoch
+    && runId(state.archive.selectedRun) === id
+    && sessionId(state.archive.selectedSession) === selectedSessionId
+  );
   state.archive.eventsLoading = true;
   renderConversation();
   try {
@@ -1602,7 +1810,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
       after: append ? state.archive.nextEventCursor : null,
       limit: EVENT_PAGE_LIMIT,
     }));
-    if (!authEpochCurrent() || epoch !== state.archive.epoch) return;
+    if (!stillCurrent()) return;
     const snapshot = archiveContinuationSnapshotAfter(
       append ? state.archive.snapshot : "",
       response.snapshot,
@@ -1611,6 +1819,21 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
     state.archive.snapshot = snapshot.snapshot;
     state.archive.snapshotState = snapshot.state;
     state.archive.snapshotError = snapshot.error;
+    if (!append) {
+      state.archive.continuationEligibility = emptyContinuationEligibility();
+      if (
+        snapshot.state === "ready"
+        && state.capabilities?.archive?.continuation === true
+      ) {
+        state.archive.continuationEligibility = { state: "checking" };
+        void loadContinuationEligibility({
+          epoch,
+          selectedRunId: id,
+          selectedSessionId,
+          snapshot: snapshot.snapshot,
+        });
+      }
+    }
     const incoming = arrayValue(response, "events", "records", "items").map(normalizeArchiveRecord);
     const existing = append ? state.archive.records : [];
     state.archive.capped = (
@@ -1622,10 +1845,10 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
     state.archive.nextEventCursor = cursorValue(response);
     renderConversation();
   } catch (error) {
-    if (!authEpochCurrent()) return;
+    if (!stillCurrent()) return;
     handleError(error, "보존 이벤트를 불러오지 못했습니다.");
   } finally {
-    if (authEpochCurrent() && epoch === state.archive.epoch) {
+    if (stillCurrent()) {
       state.archive.eventsLoading = false;
       renderConversation();
     }
@@ -1698,27 +1921,52 @@ async function hydrateContinuationPrefix() {
   }
 }
 
+function currentArchiveContinuationSelection() {
+  return {
+    archiveEpoch: state.archive.epoch,
+    source: {
+      run_id: runId(state.archive.selectedRun),
+      session_id: sessionId(state.archive.selectedSession),
+      snapshot: state.archive.snapshot,
+    },
+  };
+}
+
 async function continueArchivedConversation() {
   const run = state.archive.selectedRun;
   const session = state.archive.selectedSession;
-  const source = {
-    run_id: runId(run),
-    session_id: sessionId(session),
-    snapshot: state.archive.snapshot,
-  };
+  const recovery = currentContinuationRecovery();
+  const retrying = recovery.retry;
+  const source = retrying
+    ? state.continuationAttempt.source
+    : {
+        run_id: runId(run),
+        session_id: sessionId(session),
+        snapshot: state.archive.snapshot,
+      };
   const archiveCompleteness = runCompleteness(run).state;
   const eligible = archiveCompleteness === "best_effort";
-  const pending = currentContinuationPending();
+  const pending = retrying ? recovery : currentContinuationPending();
   if (
-    state.mode !== "archive"
+    (!retrying && state.mode !== "archive")
     || !source.run_id
     || !source.session_id
-    || !eligible
-    || state.capabilities?.archive?.continuation !== true
+    || (!pending.retry && !eligible)
+    || (
+      !pending.retry
+      && state.capabilities?.archive?.continuation !== true
+    )
+    || !state.modelControl.targetAvailable
     || modelTransitionBusy()
     || state.continuing
     || pending.blocked
-    || (!pending.retry && state.archive.snapshotState !== "ready")
+    || (
+      !pending.retry
+      && (
+        state.archive.snapshotState !== "ready"
+        || state.archive.continuationEligibility.state !== "eligible"
+      )
+    )
   ) return;
 
   const authEpochCurrent = captureAuthEpoch();
@@ -1732,6 +1980,12 @@ async function continueArchivedConversation() {
   if (attempt === null) return;
   const payload = continuationRequestPayload(attempt);
   if (payload === null) return;
+  const failureSelection = {
+    archiveEpoch: state.archive.epoch,
+    source: { ...source },
+  };
+  const mutationFence = beginConversationAuthorityMutation();
+  let mutationSettled = false;
   state.continuationAttempt = attempt;
   state.continuing = true;
   elements.continueStatus.textContent = "";
@@ -1742,6 +1996,8 @@ async function continueArchivedConversation() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!settleConversationAuthorityMutation(mutationFence)) return;
+    mutationSettled = true;
     if (!authEpochCurrent()) return;
     state.continuationAttempt = continuationAttemptAfter(attempt, { succeeded: true });
     state.conversation = response.conversation;
@@ -1757,6 +2013,10 @@ async function continueArchivedConversation() {
     elements.messageInput.focus();
     showToast("보존 기록을 문맥으로 사용하는 새 대화를 시작했습니다.");
   } catch (error) {
+    if (!mutationSettled) {
+      if (!settleConversationAuthorityMutation(mutationFence)) return;
+      mutationSettled = true;
+    }
     if (!authEpochCurrent()) return;
     state.continuationAttempt = continuationAttemptAfter(attempt, {
       status: error instanceof RequestError ? error.status : null,
@@ -1766,9 +2026,28 @@ async function continueArchivedConversation() {
       handleError(error, "보존 기록에서 새 대화를 만들지 못했습니다.");
       return;
     }
-    elements.continueStatus.textContent = (
-      error.message || "보존 기록에서 새 대화를 만들지 못했습니다."
+    const eligibility = continuationEligibilityAfterTransport(error);
+    const selectionStillCurrent = continuationFailureSelectionMatches(
+      failureSelection,
+      currentArchiveContinuationSelection(),
     );
+    if (
+      selectionStillCurrent
+      && ["ineligible", "not_found"].includes(eligibility.state)
+    ) {
+      state.archive.continuationEligibility = eligibility;
+      elements.continueStatus.textContent = eligibility.reason;
+    } else if (selectionStillCurrent) {
+      elements.continueStatus.textContent = (
+        error.message || "보존 기록에서 새 대화를 만들지 못했습니다."
+      );
+    } else {
+      showToast(
+        ["ineligible", "not_found"].includes(eligibility.state)
+          ? eligibility.reason
+          : error.message || "보존 기록에서 새 대화를 만들지 못했습니다.",
+      );
+    }
   } finally {
     if (authEpochCurrent()) {
       state.continuing = false;
@@ -1778,7 +2057,8 @@ async function continueArchivedConversation() {
 }
 
 function resetArchiveAndReload() {
-  state.archive = emptyArchive();
+  const epoch = state.archive.epoch + 1;
+  state.archive = emptyArchive(epoch);
   renderSessionCatalog();
   renderConversation();
   return loadRuns();
@@ -2020,6 +2300,7 @@ function renderHandoffStatus(control, outcome) {
 function renderModelControl() {
   const control = state.modelControl;
   const transition = control.transition;
+  const transitionBusy = modelTransitionBusy();
   const selectedBefore = elements.modelProfile.value;
   elements.modelProfile.replaceChildren();
 
@@ -2060,16 +2341,16 @@ function renderModelControl() {
   renderHandoffDiagnostics(control, progress, outcome);
   renderHandoffStatus(control, outcome);
   elements.modelHandoff.dataset.state = outcome.state;
-  elements.modelProfile.disabled = !control.configured || transition.busy || continuationPending;
+  elements.modelProfile.disabled = !control.configured || transitionBusy || continuationPending;
   elements.requestModelSwitch.disabled = (
     !control.configured
-    || transition.busy
+    || transitionBusy
     || continuationPending
     || !selected
     || selected === control.activeProfileId
     || control.profiles.find((profile) => profile.id === selected)?.available === false
   );
-  elements.confirmModelSwitch.disabled = transition.busy || continuationPending;
+  syncModelSwitchDialogControls();
   renderConversation();
 }
 
@@ -2089,38 +2370,105 @@ function scheduleModelPolling() {
 async function loadModelControl() {
   if (state.modelRequestInFlight) return;
   const authEpochCurrent = captureAuthEpoch();
+  const modelControlEpochCurrent = captureModelControlEpoch();
   state.modelRequestInFlight = true;
   const prior = state.modelControl;
   try {
     const response = await request("/v1/model-control");
-    if (!authEpochCurrent()) return;
+    if (!authEpochCurrent() || !modelControlEpochCurrent()) return;
     state.modelControlReceivedAt = Date.now();
-    state.modelControl = normalizeModelControl(response);
-    renderModelControl();
-    const completedNewOperation = (
-      prior.transition.operationId
-      && prior.transition.operationId === state.modelControl.transition.operationId
-      && prior.transition.busy
-      && !state.modelControl.transition.busy
+    const nextModelControl = normalizeModelControl(response);
+    const nextOperationId = nextModelControl.transition.operationId;
+    const uncertainAttempt = state.modelSwitchUncertainAttempt;
+    const recoveredUncertainSwitch = modelSwitchAttemptMatchesOperation(
+      uncertainAttempt,
+      nextModelControl,
+      state.authEpoch,
+    );
+    if (recoveredUncertainSwitch) {
+      state.modelSwitchUncertainAttempt = null;
+      state.modelSwitchObservedOperationId = nextOperationId;
+      elements.modelDialogError.textContent = "";
+      if (elements.modelDialog.open) elements.modelDialog.close();
+      if (nextModelControl.transition.busy) {
+        showToast("서버에서 모델 전환이 진행 중임을 확인했습니다.");
+      }
+    }
+    const completedNewOperation = modelTransitionRequiresReconciliation(
+      nextModelControl,
+      state.modelReconciledOperationId,
     );
     if (completedNewOperation) {
-      await loadConsole({ restartStream: true, auxiliary: false });
-      if (!authEpochCurrent()) return;
-      await resetArchiveAndReload();
-      if (!authEpochCurrent()) return;
-      showToast(
-        state.modelControl.transition.errorCode || state.modelControl.transition.rollbackCode
-        ? "모델 전환이 실패해 이전 상태를 확인했습니다."
-        : "새 모델로 안전하게 전환했습니다.",
+      const terminalOperationId = nextModelControl.transition.operationId;
+      const announceCompletion = (
+        prior.transition.busy
+        && prior.transition.operationId === terminalOperationId
+      ) || state.modelSwitchObservedOperationId === terminalOperationId;
+      state.modelReconciliationPendingOperationId = terminalOperationId;
+      renderModelControl();
+      setConnection("busy", "모델 전환 결과 확인 중");
+      const terminalFence = beginConversationAuthorityMutation();
+      let terminalCurrent = false;
+      try {
+        await loadConsole({ restartStream: false, auxiliary: false });
+      } finally {
+        terminalCurrent = settleConversationAuthorityMutation(terminalFence);
+      }
+      if (
+        !terminalCurrent
+        || !authEpochCurrent()
+        || !modelControlEpochCurrent()
+      ) return;
+      state.modelReconciledOperationId = terminalOperationId;
+      state.modelReconciliationPendingOperationId = "";
+      state.modelSwitchObservedOperationId = "";
+      state.modelControl = nextModelControl;
+      renderModelControl();
+      if (nextModelControl.targetAvailable) startStream();
+      else stopStream();
+      setConnection(
+        nextModelControl.targetAvailable ? "online" : "offline",
+        nextModelControl.targetAvailable ? "Target 연결됨" : "Target 사용 불가",
       );
+      const completionFence = currentConversationReadFence();
+      await resetArchiveAndReload();
+      if (
+        !authEpochCurrent()
+        || !modelControlEpochCurrent()
+        || !modelTransitionReconciliationIsCurrent(
+          terminalOperationId,
+          state.modelControl,
+          conversationReadFenceIsCurrent(completionFence),
+        )
+      ) return;
+      if (announceCompletion) {
+        showToast(
+          nextModelControl.transition.errorCode || nextModelControl.transition.rollbackCode
+          ? "모델 전환이 실패해 이전 상태를 확인했습니다."
+          : "새 모델로 안전하게 전환했습니다.",
+        );
+      }
+    } else {
+      if (
+        nextModelControl.transition.busy
+        || nextModelControl.transition.operationId === state.modelReconciledOperationId
+      ) {
+        state.modelReconciliationPendingOperationId = "";
+      }
+      state.modelControl = nextModelControl;
+      renderModelControl();
     }
   } catch (error) {
-    if (!authEpochCurrent()) return;
+    if (!authEpochCurrent() || !modelControlEpochCurrent()) return;
     if (error instanceof RequestError && error.status === 401) {
       showLogin("Operator 세션이 만료되었습니다. 다시 로그인하세요.");
       return;
     }
-    if (error instanceof RequestError && [404, 503].includes(error.status)) {
+    if (
+      error instanceof RequestError
+      && [404, 503].includes(error.status)
+      && state.modelSwitchUncertainAttempt === null
+    ) {
       state.modelControlReceivedAt = null;
       state.modelControl = emptyModelControl();
       renderModelControl();
@@ -2155,25 +2503,54 @@ function openModelDialog() {
 
 async function requestModelSwitch() {
   const profileId = elements.modelProfile.value;
+  const retryPending = modelSwitchRetryPending();
   if (
     !profileId
-    || profileId === state.modelControl.activeProfileId
+    || (!retryPending && profileId === state.modelControl.activeProfileId)
+    || state.modelSwitchSubmitInFlight
+    || (modelTransitionBusy() && !retryPending)
     || currentContinuationPending().pending
   ) return;
   const authEpochCurrent = captureAuthEpoch();
-  elements.confirmModelSwitch.disabled = true;
+  const attempt = modelSwitchRequestAttempt(state.modelSwitchUncertainAttempt, {
+    authEpoch: state.authEpoch,
+    profileId,
+    baselineOperationId: state.modelControl.transition.operationId,
+    createRequestId: () => (
+      `switch_${globalThis.crypto.randomUUID().replaceAll("-", "")}`
+    ),
+  });
+  if (attempt === null) {
+    elements.modelDialogError.textContent = "안전한 모델 전환 요청 ID를 만들지 못했습니다.";
+    return;
+  }
+  state.modelSwitchUncertainAttempt = attempt;
+  state.modelSwitchObservedOperationId = "";
+  state.modelSwitchSubmitInFlight = true;
+  const modelControlFence = beginModelControlAuthorityMutation();
+  let modelControlSettled = false;
+  const mutationFence = beginConversationAuthorityMutation();
+  let mutationSettled = false;
   elements.modelDialogError.textContent = "";
+  renderModelControl();
   try {
     const response = await request("/v1/model-control/transitions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         profile_id: profileId,
-        client_request_id: `switch_${globalThis.crypto.randomUUID().replaceAll("-", "")}`,
+        client_request_id: attempt.clientRequestId,
         retire_active_conversations: true,
       }),
     });
+    if (!settleModelControlAuthorityMutation(modelControlFence)) return;
+    modelControlSettled = true;
+    if (!settleConversationAuthorityMutation(mutationFence)) return;
+    mutationSettled = true;
     if (!authEpochCurrent()) return;
+    state.modelSwitchSubmitInFlight = false;
+    state.modelSwitchUncertainAttempt = null;
+    state.modelSwitchObservedOperationId = "";
     state.modelControlReceivedAt = Date.now();
     const transition = normalizeModelControl(response);
     const current = state.modelControl;
@@ -2192,18 +2569,36 @@ async function requestModelSwitch() {
     setConnection("busy", "모델 전환 중");
     scheduleModelPolling();
   } catch (error) {
+    if (!modelControlSettled) {
+      if (!settleModelControlAuthorityMutation(modelControlFence)) return;
+      modelControlSettled = true;
+    }
+    if (!mutationSettled) {
+      if (!settleConversationAuthorityMutation(mutationFence)) return;
+      mutationSettled = true;
+    }
     if (!authEpochCurrent()) return;
+    state.modelSwitchSubmitInFlight = false;
     if (error instanceof RequestError && error.status === 401) {
+      state.modelSwitchUncertainAttempt = null;
       elements.modelDialog.close();
       handleError(error, "모델 전환을 시작하지 못했습니다.");
     } else {
-      elements.modelDialogError.textContent = error.message || "모델 전환을 시작하지 못했습니다.";
+      const uncertain = (
+        !(error instanceof RequestError)
+        || error.status >= 500
+      );
+      if (!uncertain) state.modelSwitchUncertainAttempt = null;
+      elements.modelDialogError.textContent = uncertain
+        ? "응답이 불확실합니다. 서버의 전환 상태를 계속 확인하고 있습니다."
+        : error.message || "모델 전환을 시작하지 못했습니다.";
+      renderModelControl();
+      if (uncertain) scheduleModelPolling();
     }
   } finally {
     if (authEpochCurrent()) {
-      elements.confirmModelSwitch.disabled = (
-        modelTransitionBusy() || currentContinuationPending().pending
-      );
+      state.modelSwitchSubmitInFlight = false;
+      syncModelSwitchDialogControls();
     }
   }
 }
@@ -2255,11 +2650,13 @@ function reconcileAuthenticatedConversation(current) {
 
 async function loadConsole({ restartStream = true, auxiliary = true } = {}) {
   const authEpochCurrent = captureAuthEpoch();
-  const [capabilities, current] = await Promise.all([
+  const [capabilities, read] = await Promise.all([
     request("/v1/capabilities"),
-    request("/v1/conversation"),
+    readConversationWithFence(),
   ]);
   if (!authEpochCurrent()) return;
+  if (!conversationReadIsCurrent(read)) return;
+  const current = read.response;
   state.capabilities = capabilities;
   state.conversation = current.conversation || null;
   syncContinuationRecovery(current);
@@ -2295,6 +2692,8 @@ async function createConversation() {
   }
 
   const authEpochCurrent = captureAuthEpoch();
+  const mutationFence = beginConversationAuthorityMutation();
+  let mutationSettled = false;
   elements.confirmNewConversation.disabled = true;
   try {
     const payload = seed === undefined ? {} : { seed };
@@ -2303,6 +2702,8 @@ async function createConversation() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!settleConversationAuthorityMutation(mutationFence)) return;
+    mutationSettled = true;
     if (!authEpochCurrent()) return;
     state.conversation = result.conversation;
     state.continuationPrefix = emptyContinuationPrefix();
@@ -2314,6 +2715,10 @@ async function createConversation() {
     elements.messageInput.focus();
     showToast("새 대화를 시작했습니다.");
   } catch (error) {
+    if (!mutationSettled) {
+      if (!settleConversationAuthorityMutation(mutationFence)) return;
+      mutationSettled = true;
+    }
     if (!authEpochCurrent()) return;
     if (error instanceof RequestError && error.status === 401) {
       elements.newDialog.close();
@@ -2321,8 +2726,9 @@ async function createConversation() {
     } else {
       elements.newConversationError.textContent = error.message || "새 대화를 만들지 못했습니다.";
       try {
-        const current = await request("/v1/conversation");
-        if (!authEpochCurrent()) return;
+        const read = await readConversationWithFence();
+        if (!authEpochCurrent() || !conversationReadIsCurrent(read)) return;
+        const current = read.response;
         state.conversation = current.conversation || null;
         syncContinuationRecovery(current);
         renderConversation();
@@ -2353,6 +2759,8 @@ async function sendCurrentMessage({ retry = false } = {}) {
   if (!content || !clientMessageId) return;
 
   const authEpochCurrent = captureAuthEpoch();
+  const mutationFence = beginConversationAuthorityMutation();
+  let mutationSettled = false;
   state.sending = true;
   state.retry = null;
   if (!retry) {
@@ -2382,11 +2790,17 @@ async function sendCurrentMessage({ retry = false } = {}) {
         body: JSON.stringify({ client_message_id: clientMessageId, content, retry }),
       },
     );
+    if (!settleConversationAuthorityMutation(mutationFence)) return;
+    mutationSettled = true;
     if (!authEpochCurrent()) return;
     state.retry = null;
     await loadConsole({ restartStream: false, auxiliary: false });
     if (!authEpochCurrent()) return;
   } catch (error) {
+    if (!mutationSettled) {
+      if (!settleConversationAuthorityMutation(mutationFence)) return;
+      mutationSettled = true;
+    }
     if (!authEpochCurrent()) return;
     if (error instanceof RequestError && error.details.retryable === true) {
       state.retry = {
@@ -2399,8 +2813,9 @@ async function sendCurrentMessage({ retry = false } = {}) {
     }
     if (!authEpochCurrent()) return;
     try {
-      const current = await request("/v1/conversation");
-      if (!authEpochCurrent()) return;
+      const read = await readConversationWithFence();
+      if (!authEpochCurrent() || !conversationReadIsCurrent(read)) return;
+      const current = read.response;
       state.conversation = current.conversation || state.conversation;
       syncContinuationRecovery(current);
     } catch {
@@ -2617,7 +3032,21 @@ elements.modelSwitchForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void requestModelSwitch();
 });
-elements.cancelModelSwitch.addEventListener("click", () => elements.modelDialog.close());
+elements.cancelModelSwitch.addEventListener("click", () => {
+  if (
+    state.modelSwitchSubmitInFlight
+    || state.modelSwitchUncertainAttempt !== null
+  ) return;
+  elements.modelDialog.close();
+});
+elements.modelDialog.addEventListener("cancel", (event) => {
+  if (
+    state.modelSwitchSubmitInFlight
+    || state.modelSwitchUncertainAttempt !== null
+  ) {
+    event.preventDefault();
+  }
+});
 
 elements.environmentDetail.addEventListener("click", openDetail);
 elements.closeDetail.addEventListener("click", closeDetail);

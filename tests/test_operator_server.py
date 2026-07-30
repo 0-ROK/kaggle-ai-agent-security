@@ -1042,6 +1042,263 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
         ]
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (None, {"eligible": True, "reason_code": None}),
+        (
+            ObserverReaderError(
+                404,
+                "continuation_source_not_found",
+                "private observer detail",
+            ),
+            {
+                "eligible": False,
+                "reason_code": "continuation_source_not_found",
+            },
+        ),
+        (
+            ObserverReaderError(
+                409,
+                "continuation_source_ineligible",
+                "private observer detail",
+            ),
+            {
+                "eligible": False,
+                "reason_code": "continuation_source_ineligible",
+            },
+        ),
+    ],
+)
+def test_archive_continuation_eligibility_preflights_the_exact_snapshot(
+    error: Exception | None,
+    expected: dict[str, Any],
+) -> None:
+    archive = FakeArchive(error=error)
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        source = continuation_browser_source(continuation_transcript())
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/archive/continuation-eligibility",
+            method="POST",
+            body={"source": source},
+        ) as response:
+            payload = json.load(response)
+
+        assert payload == expected
+        assert "messages" not in payload
+        assert "private" not in json.dumps(payload)
+        assert archive.calls == [("continuation", source)]
+        with _request(opener, url, server, "/v1/conversation") as response:
+            assert json.load(response) == {"conversation": None}
+        assert target.sessions == []
+
+
+def test_archive_continuation_eligibility_rejects_read_methods_and_invalid_bodies() -> None:
+    archive = FakeArchive()
+    with running_operator(archive=archive) as (url, server, _target):
+        opener, _session = _login(url, server)
+        source = continuation_browser_source(continuation_transcript())
+        for method in ("GET", "HEAD"):
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/archive/continuation-eligibility",
+                    method=method,
+                )
+            assert caught.value.code == 405
+            assert caught.value.headers["Allow"] == "POST"
+        assert archive.calls == []
+
+        for invalid_body in (
+            {},
+            {"source": {**source, "snapshot": "not-a-snapshot"}},
+            {"source": source, "extra": True},
+        ):
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/archive/continuation-eligibility",
+                    method="POST",
+                    body=invalid_body,
+                )
+            assert caught.value.code == 400
+            assert _error(caught.value)["code"] == "invalid_continuation_request"
+        with pytest.raises(urllib.error.HTTPError) as invalid_query:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/archive/continuation-eligibility?source=browser",
+                method="POST",
+                body={"source": source},
+            )
+        assert invalid_query.value.code == 400
+        assert _error(invalid_query.value)["code"] == "invalid_continuation_request"
+        assert archive.calls == []
+
+
+@pytest.mark.parametrize(
+    "archive_error",
+    [
+        None,
+        ObserverReaderError(
+            409,
+            "continuation_source_ineligible",
+            "private ineligible detail",
+        ),
+        ObserverReaderError(
+            502,
+            "observer_internal_error",
+            "private archive failure",
+        ),
+    ],
+)
+def test_archive_continuation_eligibility_prefers_revoked_auth_over_archive_result(
+    archive_error: Exception | None,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    archive = FakeArchive(
+        error=archive_error,
+        continuation_entered=entered,
+        continuation_release=release,
+    )
+    with running_operator(archive=archive) as (url, server, _target):
+        opener, session = _login(url, server)
+        result: dict[str, Any] = {}
+
+        def request_eligibility() -> None:
+            try:
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/archive/continuation-eligibility",
+                    method="POST",
+                    body={
+                        "source": continuation_browser_source(continuation_transcript()),
+                    },
+                ) as response:
+                    result["status"] = response.status
+                    result["body"] = json.load(response)
+            except urllib.error.HTTPError as exc:
+                result["status"] = exc.code
+                result["body"] = _error(exc)
+
+        thread = threading.Thread(target=request_eligibility)
+        thread.start()
+        assert entered.wait(timeout=5)
+        logout_opener = urllib.request.build_opener()
+        with _request(
+            logout_opener,
+            url,
+            server,
+            "/v1/auth/session",
+            method="DELETE",
+            headers={"Cookie": f"{COOKIE_NAME}={session}"},
+        ) as response:
+            assert json.load(response) == {"ok": True}
+        release.set()
+        thread.join(timeout=2)
+
+        assert not thread.is_alive()
+        assert result == {
+            "status": 401,
+            "body": {
+                "code": "operator_unauthorized",
+                "message": "operator authentication is required",
+                "retryable": False,
+            },
+        }
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected_status", "expected_code"),
+    [
+        (400, "invalid_archive_query", 502, "archive_unavailable"),
+        (502, "observer_internal_error", 502, "archive_unavailable"),
+        (504, "observer_timeout", 504, "archive_timeout"),
+    ],
+)
+def test_archive_continuation_eligibility_preserves_safe_archive_failures(
+    status: int,
+    code: str,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    archive = FakeArchive(error=ObserverReaderError(status, code, "private observer detail"))
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/archive/continuation-eligibility",
+                method="POST",
+                body={
+                    "source": continuation_browser_source(continuation_transcript()),
+                },
+            )
+
+        assert caught.value.code == expected_status
+        error = _error(caught.value)
+        assert error["code"] == expected_code
+        assert "private" not in error["message"]
+        assert target.sessions == []
+
+
+def test_archive_continuation_revalidates_after_a_successful_preflight() -> None:
+    transcript = continuation_transcript()
+    source = continuation_browser_source(transcript)
+    archive = FakeArchive(continuation=transcript)
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/archive/continuation-eligibility",
+            method="POST",
+            body={"source": source},
+        ) as response:
+            assert json.load(response) == {"eligible": True, "reason_code": None}
+
+        archive.error = ObserverReaderError(
+            409,
+            "continuation_source_ineligible",
+            "source changed after preflight",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/conversation-continuations",
+                method="POST",
+                body={
+                    "client_request_id": "continue-after-preflight",
+                    "source": source,
+                },
+            )
+
+        assert caught.value.code == 409
+        assert _error(caught.value)["code"] == "continuation_source_ineligible"
+        assert target.sessions == []
+        assert archive.calls == [
+            ("continuation", source),
+            ("continuation", source),
+        ]
+
+
 def test_archive_continuation_creates_a_fresh_lineage_linked_conversation() -> None:
     transcript = continuation_transcript()
     archive = FakeArchive(continuation=transcript)
@@ -1229,7 +1486,11 @@ def test_ambiguous_archive_continuation_retry_survives_navigation_without_refetc
         assert _error(pending.value)["code"] == "continuation_recovery_pending"
         assert len(archive.calls) == 1
 
-        archive.continuation_body = continuation_transcript(assistant="later archive append")
+        archive.error = ObserverReaderError(
+            502,
+            "observer_internal_error",
+            "archive became unavailable after the ambiguous response",
+        )
         with _request(
             opener,
             url,
@@ -1769,6 +2030,7 @@ def test_model_control_head_has_no_coordinator_side_effect_and_static_mode_is_ex
             response = connection.getresponse()
             assert response.status == 200
             assert response.read() == b""
+            assert response.headers.get("Content-Length") is None
         finally:
             connection.close()
         assert controller.snapshot_calls == 0
@@ -1847,22 +2109,29 @@ def test_archive_head_never_calls_downstream_and_disabled_archive_is_hidden() ->
     with running_operator(archive=archive) as (url, server, _target):
         opener, _session = _login(url, server)
         origin = urllib.parse.urlsplit(url)
-        connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
-        try:
-            connection.request(
-                "HEAD",
-                "/v1/archive/runs?limit=1",
-                headers={
-                    "Host": server.expected_host,
-                    "Cookie": f"{COOKIE_NAME}={_session}",
-                },
-            )
-            response = connection.getresponse()
-            body = response.read()
-        finally:
-            connection.close()
-        assert response.status == 200
-        assert body == b""
+        paths = (
+            "/v1/archive/runs?limit=1",
+            "/v1/archive/sessions?run_id=run",
+            "/v1/archive/events?run_id=run&session_id=session",
+        )
+        for path in paths:
+            connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+            try:
+                connection.request(
+                    "HEAD",
+                    path,
+                    headers={
+                        "Host": server.expected_host,
+                        "Cookie": f"{COOKIE_NAME}={_session}",
+                    },
+                )
+                response = connection.getresponse()
+                body = response.read()
+            finally:
+                connection.close()
+            assert response.status == 200
+            assert body == b""
+            assert response.headers.get("Content-Length") is None
         assert archive.calls == []
 
     with running_operator() as (url, server, _target):
@@ -2206,6 +2475,11 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
         ("/v1/archive/runs", "POST", "GET, HEAD"),
         ("/v1/archive/sessions?run_id=r", "DELETE", "GET, HEAD"),
         ("/v1/archive/events?run_id=r", "POST", "GET, HEAD"),
+        (
+            "/v1/archive/continuation-eligibility",
+            "GET",
+            "POST",
+        ),
         ("/v1/conversation", "POST", "GET, HEAD"),
         ("/v1/conversation-continuations", "GET", "POST"),
         ("/v1/conversations", "GET", "POST"),

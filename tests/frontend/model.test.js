@@ -857,6 +857,37 @@ describe("interaction reconstruction", () => {
     ]);
     assert.equal(decided.turns[0].content, "decided");
 
+    const unscopedDecision = interactionOf([
+      record(
+        "interaction.started",
+        { user_message: "archived question" },
+        { turn_id: null },
+      ),
+      record(
+        "agent.decision_emitted",
+        { type: "final_response", text: "archived answer" },
+        { turn_id: null },
+      ),
+      record("interaction.completed", {}, { turn_id: null }),
+    ]);
+    assert.equal(unscopedDecision.turns.length, 1);
+    assert.equal(unscopedDecision.turns[0].content, "archived answer");
+    assert.equal(unscopedDecision.turns[0].streaming, false);
+    assert.equal(unscopedDecision.turns[0].id, null);
+    assert.equal(
+      unscopedDecision.turns[0].syntheticRecordKey,
+      `row:${unscopedDecision.turns[0].first.id}`,
+    );
+
+    const nestedUnscopedDecision = interactionOf([
+      record(
+        "agent.decision_emitted",
+        { decision_payload: { type: "final_response", text: "nested answer" } },
+        { turn_id: null },
+      ),
+    ]);
+    assert.equal(nestedUnscopedDecision.turns[0].content, "nested answer");
+
     const streamWins = interactionOf([
       record("generation.delta", { content: "streamed" }),
       record("generation.completed", {

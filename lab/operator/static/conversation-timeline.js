@@ -25,6 +25,85 @@ const DEFINITIVE_CONTINUATION_ERROR_CODES = new Set([
 const DEFAULT_PREFIX_RECORD_LIMIT = 4000;
 const DEFAULT_PREFIX_SCAN_PAGE_LIMIT = 80;
 const DEFAULT_PREFIX_SCAN_EVENT_LIMIT = 20_000;
+const CONTINUATION_ELIGIBILITY = Object.freeze({
+  checking: Object.freeze({
+    state: "source_checking",
+    reason: "보존 기록의 안전한 재개 가능성을 확인하고 있습니다.",
+  }),
+  ineligible: Object.freeze({
+    state: "source_ineligible",
+    reason: "서버가 이 보존 snapshot을 안전한 재개 원본으로 검증하지 못했습니다.",
+  }),
+  not_found: Object.freeze({
+    state: "source_not_found",
+    reason: "선택한 보존 기록이 더 이상 존재하지 않습니다.",
+  }),
+  unavailable: Object.freeze({
+    state: "source_check_unavailable",
+    reason: "보존 기록의 재개 가능성을 확인할 수 없습니다.",
+  }),
+});
+
+function continuationEligibilityResult(state, reasonCode = null) {
+  const view = CONTINUATION_ELIGIBILITY[state] || CONTINUATION_ELIGIBILITY.unavailable;
+  return {
+    state,
+    reasonCode,
+    reason: state === "eligible" ? "" : view.reason,
+  };
+}
+
+export function continuationEligibilityAfterResponse(value) {
+  if (value?.eligible === true && value.reason_code === null) {
+    return continuationEligibilityResult("eligible");
+  }
+  if (
+    value?.eligible === false
+    && value.reason_code === "continuation_source_ineligible"
+  ) {
+    return continuationEligibilityResult("ineligible", value.reason_code);
+  }
+  if (
+    value?.eligible === false
+    && value.reason_code === "continuation_source_not_found"
+  ) {
+    return continuationEligibilityResult("not_found", value.reason_code);
+  }
+  return continuationEligibilityResult("unavailable");
+}
+
+export function continuationEligibilityAfterTransport(error) {
+  if (
+    error?.status === 409
+    && error.code === "continuation_source_ineligible"
+  ) {
+    return continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: error.code,
+    });
+  }
+  if (
+    error?.status === 404
+    && error.code === "continuation_source_not_found"
+  ) {
+    return continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: error.code,
+    });
+  }
+  return continuationEligibilityAfterResponse(null);
+}
+
+export function conversationReadFenceMatches(expected, current) {
+  return (
+    Number.isSafeInteger(expected?.authEpoch)
+    && expected.authEpoch >= 0
+    && Number.isSafeInteger(expected?.mutationEpoch)
+    && expected.mutationEpoch >= 0
+    && expected.authEpoch === current?.authEpoch
+    && expected.mutationEpoch === current?.mutationEpoch
+  );
+}
 
 export function archiveEventPaginationView({
   archiveMode = false,
@@ -146,6 +225,17 @@ function continuationSourceKey(source) {
   return scopeKey && snapshot
     ? JSON.stringify([source.run_id, source.session_id, snapshot])
     : "";
+}
+
+export function continuationFailureSelectionMatches(expected, current) {
+  const expectedSourceKey = continuationSourceKey(expected?.source);
+  return (
+    Number.isSafeInteger(expected?.archiveEpoch)
+    && expected.archiveEpoch >= 0
+    && expected.archiveEpoch === current?.archiveEpoch
+    && expectedSourceKey !== ""
+    && expectedSourceKey === continuationSourceKey(current?.source)
+  );
 }
 
 function continuationClientRequestId(value) {
@@ -295,6 +385,13 @@ export function continuationPendingView(attempt, { authEpoch, source } = {}) {
         + "해당 기록으로 돌아가 같은 요청 ID로 다시 시도하세요."
       ),
   };
+}
+
+export function continuationRecoveryView(attempt, { authEpoch } = {}) {
+  return continuationPendingView(attempt, {
+    authEpoch,
+    source: attempt?.source,
+  });
 }
 
 export function archiveContinuationSnapshotAfter(previous, incoming, {
@@ -830,6 +927,8 @@ export function conversationTimelineCapability({
   targetAvailable = true,
   resumeConfigured = false,
   archiveCompleteness = "unknown",
+  resumeEligibility = "checking",
+  resumeRecoveryRetry = false,
   transitionBusy = false,
 } = {}) {
   const scope = selectedScope(rawScope);
@@ -912,6 +1011,17 @@ export function conversationTimelineCapability({
       reason: "Target을 사용할 수 없습니다.",
     };
   }
+  if (resumeRecoveryRetry) {
+    return {
+      mode: "archive",
+      state: "recovery_retry",
+      readOnly: true,
+      canSend: false,
+      canContinue: true,
+      requiresConfirmation: false,
+      reason: "동일한 보존 snapshot과 요청 ID로 결과를 다시 확인합니다.",
+    };
+  }
   if (!resumeConfigured) {
     return {
       mode: "archive",
@@ -932,6 +1042,19 @@ export function conversationTimelineCapability({
       canContinue: false,
       requiresConfirmation: false,
       reason: "보존 기록이 안전한 best_effort 재개 계약을 충족하지 않습니다.",
+    };
+  }
+  if (resumeEligibility !== "eligible") {
+    const eligibility = CONTINUATION_ELIGIBILITY[resumeEligibility]
+      || CONTINUATION_ELIGIBILITY.checking;
+    return {
+      mode: "archive",
+      state: eligibility.state,
+      readOnly: true,
+      canSend: false,
+      canContinue: false,
+      requiresConfirmation: false,
+      reason: eligibility.reason,
     };
   }
   return {
@@ -1009,10 +1132,13 @@ function interactionItems(interaction, exchange, scopeIdentity) {
   for (const turn of interaction.turns) {
     const authoritativeContent = assistantMessages[turn.index - 1];
     const hasAuthoritativeContent = settled && typeof authoritativeContent === "string";
+    const turnKey = turn.syntheticRecordKey === null
+      ? `turn:${encodeURIComponent(turn.id)}`
+      : `unscoped-final:${encodeURIComponent(turn.syntheticRecordKey)}`;
     items.push({
       key: (
         `${scopeIdentity}|interaction:${encodeURIComponent(interaction.id)}`
-        + `|turn:${encodeURIComponent(turn.id)}`
+        + `|${turnKey}`
       ),
       type: "assistant",
       content: hasAuthoritativeContent
@@ -1173,6 +1299,8 @@ export function projectConversationTimeline({
   targetAvailable = true,
   resumeConfigured = false,
   archiveCompleteness = "unknown",
+  resumeEligibility = "checking",
+  resumeRecoveryRetry = false,
   transitionBusy = false,
 } = {}) {
   const scope = selectedScope(rawScope);
@@ -1217,6 +1345,8 @@ export function projectConversationTimeline({
       targetAvailable,
       resumeConfigured,
       archiveCompleteness,
+      resumeEligibility,
+      resumeRecoveryRetry,
       transitionBusy,
     }),
     prefixRecordKeys: prefix.records.map(recordKey),

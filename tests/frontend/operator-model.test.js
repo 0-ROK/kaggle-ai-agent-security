@@ -10,6 +10,10 @@ import {
   eventPayload,
   formatInteractionResult,
   liveStoreTruncationView,
+  modelSwitchAttemptMatchesOperation,
+  modelSwitchRequestAttempt,
+  modelTransitionRequiresReconciliation,
+  modelTransitionReconciliationIsCurrent,
   modelTransitionTimeline,
   modelTransitionView,
   normalizeModelControl,
@@ -36,6 +40,196 @@ const INTERACTION = "interaction_operator";
 const TURN = "turn_operator";
 
 describe("operator model handoff projection", () => {
+  it("reuses the exact request identity while a model switch result is uncertain", () => {
+    let created = 0;
+    const createRequestId = () => {
+      created += 1;
+      return `switch_${created}`;
+    };
+    const first = modelSwitchRequestAttempt(null, {
+      authEpoch: 7,
+      profileId: "profile_new",
+      baselineOperationId: "operation_old",
+      createRequestId,
+    });
+    const retry = modelSwitchRequestAttempt(first, {
+      authEpoch: 7,
+      profileId: "profile_new",
+      baselineOperationId: "operation_changed_locally",
+      createRequestId,
+    });
+
+    assert.deepEqual(first, {
+      authEpoch: 7,
+      profileId: "profile_new",
+      clientRequestId: "switch_1",
+      baselineOperationId: "operation_old",
+    });
+    assert.deepEqual(retry, first);
+    assert.equal(created, 1);
+  });
+
+  it("starts a fresh model-switch identity across auth or profile boundaries", () => {
+    let created = 0;
+    const createRequestId = () => `switch_${++created}`;
+    const first = modelSwitchRequestAttempt(null, {
+      authEpoch: 2,
+      profileId: "profile_a",
+      baselineOperationId: "",
+      createRequestId,
+    });
+    const otherProfile = modelSwitchRequestAttempt(first, {
+      authEpoch: 2,
+      profileId: "profile_b",
+      baselineOperationId: "operation_a",
+      createRequestId,
+    });
+    const otherAuth = modelSwitchRequestAttempt(otherProfile, {
+      authEpoch: 3,
+      profileId: "profile_b",
+      baselineOperationId: "operation_b",
+      createRequestId,
+    });
+
+    assert.equal(otherProfile.clientRequestId, "switch_2");
+    assert.equal(otherProfile.baselineOperationId, "operation_a");
+    assert.equal(otherAuth.clientRequestId, "switch_3");
+    assert.equal(otherAuth.baselineOperationId, "operation_b");
+    assert.equal(created, 3);
+  });
+
+  it("attributes a recovered operation only to the exact uncertain request", () => {
+    const attempt = {
+      authEpoch: 4,
+      clientRequestId: "switch_exact",
+      baselineOperationId: "operation_old",
+      profileId: "profile_new",
+    };
+    const exact = normalizeModelControl({
+      operation: {
+        operation_id: "operation_new",
+        client_request_id: "switch_exact",
+        status: "running",
+      },
+    });
+    const otherTab = normalizeModelControl({
+      operation: {
+        operation_id: "operation_other",
+        client_request_id: "switch_from_other_tab",
+        status: "running",
+      },
+    });
+    const unchanged = normalizeModelControl({
+      operation: {
+        operation_id: "operation_old",
+        client_request_id: "switch_exact",
+        status: "completed",
+      },
+    });
+
+    assert.equal(modelSwitchAttemptMatchesOperation(attempt, exact, 4), true);
+    assert.equal(modelSwitchAttemptMatchesOperation(attempt, otherTab, 4), false);
+    assert.equal(modelSwitchAttemptMatchesOperation(attempt, unchanged, 4), false);
+    assert.equal(modelSwitchAttemptMatchesOperation(attempt, exact, 5), false);
+    assert.equal(modelSwitchAttemptMatchesOperation(null, exact, 4), false);
+  });
+
+  it("rejects incomplete model-switch attempts instead of sending an unstable ID", () => {
+    assert.equal(modelSwitchRequestAttempt(null, {
+      authEpoch: -1,
+      profileId: "profile_a",
+      baselineOperationId: "",
+      createRequestId: () => "switch_1",
+    }), null);
+    assert.equal(modelSwitchRequestAttempt(null, {
+      authEpoch: 1,
+      profileId: " ",
+      baselineOperationId: "",
+      createRequestId: () => "switch_1",
+    }), null);
+    assert.equal(modelSwitchRequestAttempt(null, {
+      authEpoch: 1,
+      profileId: "profile_a",
+      baselineOperationId: "",
+      createRequestId: () => " ",
+    }), null);
+    assert.equal(modelSwitchRequestAttempt(null, {
+      authEpoch: 1,
+      profileId: "profile_a",
+      baselineOperationId: "",
+    }), null);
+  });
+
+  it("keeps every unseen terminal operation pending until reconciliation commits", () => {
+    const busy = normalizeModelControl({
+      operation: {
+        operation_id: "operation_retry",
+        status: "running",
+      },
+    });
+    const terminal = normalizeModelControl({
+      operation: {
+        operation_id: "operation_retry",
+        status: "completed",
+      },
+    });
+
+    assert.equal(modelTransitionRequiresReconciliation(busy, ""), false);
+    assert.equal(modelTransitionRequiresReconciliation(terminal, ""), true);
+    assert.equal(modelTransitionRequiresReconciliation(terminal, ""), true);
+    assert.equal(
+      modelTransitionRequiresReconciliation(terminal, "operation_retry"),
+      false,
+    );
+    assert.equal(modelTransitionRequiresReconciliation(normalizeModelControl({
+      operation: {
+        operation_id: "operation_other",
+        status: "completed",
+      },
+    }), "operation_retry"), true);
+    assert.equal(modelTransitionRequiresReconciliation(null, ""), false);
+  });
+
+  it("accepts a terminal reconcile only for the same operation and authority epoch", () => {
+    const terminal = normalizeModelControl({
+      operation: {
+        operation_id: "operation_current",
+        status: "failed_recovered",
+      },
+    });
+    const busy = normalizeModelControl({
+      operation: {
+        operation_id: "operation_current",
+        status: "running",
+      },
+    });
+
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("operation_current", terminal, true),
+      true,
+    );
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("operation_current", terminal, false),
+      false,
+    );
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("operation_other", terminal, true),
+      false,
+    );
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("", terminal, true),
+      false,
+    );
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("operation_current", busy, true),
+      false,
+    );
+    assert.equal(
+      modelTransitionReconciliationIsCurrent("operation_current", null, true),
+      false,
+    );
+  });
+
   it("normalizes the path-free profile catalog and an active transition", () => {
     const activeManifest = { schema_version: 3 };
     const control = normalizeModelControl({
@@ -53,6 +247,7 @@ describe("operator model handoff projection", () => {
         switched_at: "2026-07-29T00:00:00Z",
         transition: {
           operation_id: "operation_1",
+          client_request_id: "switch_exact",
           status: " STARTING ",
           phase: "staging",
           from_profile_id: "rules",
@@ -94,6 +289,7 @@ describe("operator model handoff projection", () => {
     assert.equal(control.switchedAt, "2026-07-29T00:00:00Z");
     assert.deepEqual(control.transition, {
       operationId: "operation_1",
+      clientRequestId: "switch_exact",
       status: "starting",
       phase: "staging",
       fromProfileId: "rules",

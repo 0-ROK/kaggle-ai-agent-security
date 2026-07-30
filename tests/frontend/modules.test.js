@@ -240,6 +240,11 @@ describe("console module census", () => {
       "async function loadEvents(",
       "async function hydrateContinuationPrefix(",
     );
+    const eligibilityCheck = sourceBetween(
+      controller,
+      "async function loadContinuationEligibility(",
+      "async function loadEvents(",
+    );
     const authProbeWiring = sourceBetween(
       controller,
       "const authProbe = createAuthProbe(",
@@ -259,8 +264,18 @@ describe("console module census", () => {
     assert.match(workflow, /continuationAttemptAfter\(/);
     assert.match(workflow, /continuationRequestPayload\(/);
     assert.match(workflow, /pending\.blocked/);
+    assert.match(workflow, /const recovery = currentContinuationRecovery\(\)/);
+    assert.match(workflow, /const retrying = recovery\.retry/);
+    assert.match(workflow, /retrying\s*\?\s*state\.continuationAttempt\.source/);
     assert.match(workflow, /snapshot:\s*state\.archive\.snapshot/);
     assert.match(workflow, /snapshotState !== "ready"/);
+    assert.match(workflow, /!pending\.retry/);
+    assert.match(workflow, /continuationEligibility\.state !== "eligible"/);
+    assert.match(workflow, /const failureSelection = \{/);
+    assert.match(workflow, /archiveEpoch:\s*state\.archive\.epoch/);
+    assert.match(workflow, /continuationFailureSelectionMatches\(/);
+    assert.match(workflow, /currentArchiveContinuationSelection\(\)/);
+    assert.match(workflow, /selectionStillCurrent/);
     assert.match(workflow, /code:\s*error instanceof RequestError \? error\.code : null/);
     assert.match(workflow, /body:\s*JSON\.stringify\(payload\)/);
     assert.doesNotMatch(workflow, /messages:/);
@@ -269,12 +284,26 @@ describe("console module census", () => {
     assert.match(controller, /continuationPrefixIdentity\(/);
     assert.match(controller, /continuationPrefixIdentityMatches\(/);
     assert.match(controller, /continuationAttemptFromRecoveryResponse\(/);
+    assert.match(controller, /continuationRecoveryView\(/);
     assert.match(controller, /archiveContinuationSnapshotAfter\(/);
+    assert.match(controller, /resumeRecoveryRetry:\s*continuationRecovery\.retry/);
+    assert.match(
+      eligibilityCheck,
+      /request\("\/v1\/archive\/continuation-eligibility",\s*\{/,
+    );
+    assert.match(eligibilityCheck, /method:\s*"POST"/);
+    assert.match(eligibilityCheck, /body:\s*JSON\.stringify\(\{\s*source:/);
+    assert.match(eligibilityCheck, /epoch === state\.archive\.epoch/);
+    assert.match(eligibilityCheck, /state\.archive\.snapshot === snapshot/);
+    assert.equal(
+      controller.match(/"\/v1\/archive\/continuation-eligibility"/g)?.length,
+      1,
+    );
     assert.match(controller, /syncContinuationRecovery\(current\)/);
     assert.match(controller, /currentContinuationPending\(\)\.pending/);
     assert.match(controller, /const ready = projection\.capability\.canSend && conversationCanSend\(\)/);
     assert.match(controller, /isSending:\s*\(\) => state\.sending \|\| state\.continuing/);
-    assert.match(authProbeWiring, /reconcileAuthenticatedConversation\(current\)/);
+    assert.match(authProbeWiring, /reconcileAuthenticatedConversation\(read\.response\)/);
     assert.match(authReconciliation, /state\.conversation = nextConversation/);
     assert.match(authReconciliation, /syncContinuationRecovery\(current\)/);
     assert.match(authReconciliation, /syncContinuationPrefix\(nextConversation\)/);
@@ -296,6 +325,171 @@ describe("console module census", () => {
       hydration,
       /continuationPrefix\.records\.length < MAX_ARCHIVE_RECORDS/,
     );
+  });
+
+  it("fences conversation reads behind a separate authority-mutation epoch", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+    const fenceHelpers = sourceBetween(
+      controller,
+      "function currentConversationReadFence(",
+      "function showLogin(",
+    );
+    const authEpoch = sourceBetween(
+      controller,
+      "function advanceAuthEpoch(",
+      "function currentConversationReadFence(",
+    );
+    const authProbeWiring = sourceBetween(
+      controller,
+      "const authProbe = createAuthProbe(",
+      "function probeAuthentication(",
+    );
+    const continuation = sourceBetween(
+      controller,
+      "async function continueArchivedConversation(",
+      "function resetArchiveAndReload(",
+    );
+    const modelSwitch = sourceBetween(
+      controller,
+      "async function requestModelSwitch(",
+      "function syncContinuationRecovery(",
+    );
+    const modelPolling = sourceBetween(
+      controller,
+      "async function loadModelControl(",
+      "function openModelDialog(",
+    );
+    const loadConsole = sourceBetween(
+      controller,
+      "async function loadConsole(",
+      "async function createConversation(",
+    );
+    const creation = sourceBetween(
+      controller,
+      "async function createConversation(",
+      "function newClientMessageId(",
+    );
+    const messageSend = sourceBetween(
+      controller,
+      "async function sendCurrentMessage(",
+      "function messageMaxChars(",
+    );
+
+    assert.match(controller, /conversationMutationEpoch:\s*0/);
+    assert.match(controller, /modelControlMutationEpoch:\s*0/);
+    assert.match(controller, /modelReconciledOperationId:\s*""/);
+    assert.match(controller, /modelSwitchUncertainAttempt:\s*null/);
+    assert.match(controller, /modelSwitchSubmitInFlight:\s*false/);
+    assert.match(controller, /modelSwitchObservedOperationId:\s*""/);
+    assert.match(fenceHelpers, /conversationReadFenceMatches\(/);
+    assert.match(fenceHelpers, /state\.authEpoch/);
+    assert.match(fenceHelpers, /state\.conversationMutationEpoch/);
+    assert.match(fenceHelpers, /async function readConversationWithFence\(\)/);
+    assert.match(fenceHelpers, /function conversationReadIsCurrent\(read\)/);
+    assert.match(fenceHelpers, /conversationReadFenceIsCurrent\(read\?\.fence\)/);
+    assert.equal(
+      controller.match(/request\("\/v1\/conversation"\)/g)?.length,
+      1,
+    );
+    assert.doesNotMatch(authEpoch, /conversationMutationEpoch/);
+    assert.match(authProbeWiring, /requestConversation:\s*readConversationWithFence/);
+    assert.match(authProbeWiring, /if \(!conversationReadIsCurrent\(read\)\) return/);
+    assert.match(loadConsole, /readConversationWithFence\(\)/);
+    for (const consumer of [loadConsole, creation, messageSend]) {
+      assert.match(consumer, /readConversationWithFence\(\)/);
+      assert.match(consumer, /conversationReadIsCurrent\(read\)/);
+      assert.doesNotMatch(consumer, /read\.current/);
+    }
+    for (const authorityMutation of [
+      continuation,
+      modelSwitch,
+      creation,
+      messageSend,
+    ]) {
+      assert.match(authorityMutation, /beginConversationAuthorityMutation\(\)/);
+      assert.match(authorityMutation, /settleConversationAuthorityMutation\(/);
+    }
+    const terminal = sourceBetween(
+      modelPolling,
+      "if (completedNewOperation) {",
+      "\n    }",
+    );
+    const terminalBegin = terminal.indexOf("beginConversationAuthorityMutation()");
+    const consoleRefresh = terminal.indexOf("await loadConsole(");
+    const finallyBlock = terminal.indexOf("finally {");
+    const terminalSettle = terminal.indexOf("settleConversationAuthorityMutation(");
+    const currentGuard = terminal.indexOf("!terminalCurrent");
+    const reconcileCommit = terminal.indexOf(
+      "state.modelReconciledOperationId = terminalOperationId",
+    );
+    const terminalCommit = terminal.indexOf("state.modelControl = nextModelControl");
+    const archiveRefresh = terminal.indexOf("await resetArchiveAndReload()");
+    const completionGuard = terminal.indexOf("modelTransitionReconciliationIsCurrent(");
+    assert.ok(terminalBegin >= 0);
+    assert.ok(terminalBegin < consoleRefresh);
+    assert.ok(consoleRefresh < finallyBlock);
+    assert.ok(finallyBlock < terminalSettle);
+    assert.ok(terminalSettle < currentGuard);
+    assert.ok(currentGuard < reconcileCommit);
+    assert.ok(reconcileCommit < terminalCommit);
+    assert.ok(terminalCommit < archiveRefresh);
+    assert.ok(archiveRefresh < completionGuard);
+    assert.match(
+      modelPolling,
+      /modelTransitionRequiresReconciliation\(\s*nextModelControl,\s*state\.modelReconciledOperationId,\s*\)/,
+    );
+    assert.match(modelPolling, /const modelControlEpochCurrent = captureModelControlEpoch\(\)/);
+    assert.match(modelPolling, /if \(!authEpochCurrent\(\) \|\| !modelControlEpochCurrent\(\)\) return/);
+    assert.match(
+      modelPolling,
+      /const recoveredUncertainSwitch = modelSwitchAttemptMatchesOperation\(/,
+    );
+    assert.match(modelPolling, /elements\.modelDialog\.open\) elements\.modelDialog\.close\(\)/);
+    assert.match(modelPolling, /state\.modelSwitchObservedOperationId === terminalOperationId/);
+    assert.match(modelSwitch, /beginModelControlAuthorityMutation\(\)/);
+    assert.match(modelSwitch, /settleModelControlAuthorityMutation\(/);
+    assert.match(modelSwitch, /modelSwitchRequestAttempt\(/);
+    assert.match(modelSwitch, /client_request_id:\s*attempt\.clientRequestId/);
+    assert.doesNotMatch(modelSwitch, /client_request_id:\s*`switch_/);
+    assert.match(modelSwitch, /error\.status >= 500/);
+    assert.match(controller, /Boolean\(state\.modelSwitchUncertainAttempt\)/);
+    assert.match(controller, /modelSwitchRetryPending\(\)/);
+    assert.match(controller, /elements\.modelDialog\.addEventListener\("cancel"/);
+  });
+
+  it("keeps archive epochs monotonic and binds delayed pages to exact selections", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+    const reset = sourceBetween(
+      controller,
+      "function resetArchiveAndReload(",
+      "function setMode(",
+    );
+    const sessions = sourceBetween(
+      controller,
+      "async function loadSessions(",
+      "function selectSession(",
+    );
+    const events = sourceBetween(
+      controller,
+      "async function loadEvents(",
+      "async function hydrateContinuationPrefix(",
+    );
+
+    assert.match(controller, /const emptyArchive = \(epoch = 0\) => \(\{\s*epoch,/);
+    assert.match(reset, /const epoch = state\.archive\.epoch \+ 1/);
+    assert.match(reset, /state\.archive = emptyArchive\(epoch\)/);
+    assert.match(sessions, /runId\(state\.archive\.selectedRun\) === id/);
+    assert.match(events, /runId\(state\.archive\.selectedRun\) === id/);
+    assert.match(
+      events,
+      /sessionId\(state\.archive\.selectedSession\) === selectedSessionId/,
+    );
+    for (const workflow of [sessions, events]) {
+      assert.match(workflow, /const stillCurrent = \(\) => \(/);
+      assert.match(workflow, /if \(!stillCurrent\(\)\) return/);
+    }
   });
 
   it("keeps the Operator handoff timeline stable across polling renders", async () => {

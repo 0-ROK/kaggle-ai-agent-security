@@ -215,6 +215,7 @@ export function normalizeModelControl(response) {
     targetAvailable: value.target_available !== false,
     transition: {
       operationId,
+      clientRequestId: nonEmptyString(rawTransition.client_request_id),
       status,
       phase,
       fromProfileId: nonEmptyString(
@@ -247,6 +248,78 @@ export function normalizeModelControl(response) {
       ),
     },
   };
+}
+
+export function modelSwitchRequestAttempt(previous, request) {
+  const input = safeObject(request);
+  const authEpoch = input.authEpoch;
+  const profileId = nonEmptyString(input.profileId);
+  if (!Number.isSafeInteger(authEpoch) || authEpoch < 0 || !profileId) return null;
+
+  const prior = safeObject(previous);
+  const priorRequestId = nonEmptyString(prior.clientRequestId);
+  if (
+    prior.authEpoch === authEpoch
+    && nonEmptyString(prior.profileId) === profileId
+    && priorRequestId
+  ) {
+    return {
+      authEpoch,
+      profileId,
+      clientRequestId: priorRequestId,
+      baselineOperationId: nonEmptyString(prior.baselineOperationId),
+    };
+  }
+
+  const clientRequestId = nonEmptyString(
+    typeof input.createRequestId === "function" ? input.createRequestId() : "",
+  );
+  if (!clientRequestId) return null;
+  return {
+    authEpoch,
+    profileId,
+    clientRequestId,
+    baselineOperationId: nonEmptyString(input.baselineOperationId),
+  };
+}
+
+export function modelSwitchAttemptMatchesOperation(attempt, control, authEpoch) {
+  const pending = safeObject(attempt);
+  const transition = safeObject(safeObject(control).transition);
+  const clientRequestId = nonEmptyString(pending.clientRequestId);
+  const operationId = nonEmptyString(transition.operationId);
+  return (
+    pending.authEpoch === authEpoch
+    && Boolean(clientRequestId)
+    && clientRequestId === nonEmptyString(transition.clientRequestId)
+    && Boolean(operationId)
+    && operationId !== nonEmptyString(pending.baselineOperationId)
+  );
+}
+
+export function modelTransitionRequiresReconciliation(control, reconciledOperationId) {
+  const transition = safeObject(safeObject(control).transition);
+  const operationId = nonEmptyString(transition.operationId);
+  return (
+    Boolean(operationId)
+    && operationId !== nonEmptyString(reconciledOperationId)
+    && transition.busy === false
+  );
+}
+
+export function modelTransitionReconciliationIsCurrent(
+  operationId,
+  control,
+  authorityCurrent,
+) {
+  const transition = safeObject(safeObject(control).transition);
+  const expectedOperationId = nonEmptyString(operationId);
+  return (
+    authorityCurrent === true
+    && Boolean(expectedOperationId)
+    && expectedOperationId === nonEmptyString(transition.operationId)
+    && transition.busy === false
+  );
 }
 
 const PHASE_LABELS = {

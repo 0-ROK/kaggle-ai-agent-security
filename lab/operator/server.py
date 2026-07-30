@@ -416,6 +416,15 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/archive/events":
             self._archive_events(method, parsed)
             return
+        if parsed.path == "/v1/archive/continuation-eligibility":
+            if method != "POST":
+                raise MethodNotAllowed(["POST"])
+            self._archive_continuation_eligibility(
+                presented_session,
+                owner_id,
+                parsed,
+            )
+            return
         if parsed.path == "/v1/conversation":
             self._require_get(method, parsed)
             payload = {"conversation": self.operator.service.current_conversation(owner_id)}
@@ -442,7 +451,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
     def _model_control(self, method: str, parsed: Any) -> None:
         self._require_get(method, parsed)
         if method == "HEAD":
-            self._json(200, {})
+            self._dynamic_json_head(200)
             return
         controller = self.operator.model_controller
         if controller is None:
@@ -509,7 +518,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         cursor = query.get("cursor")
         limit = _operator_query_int(query, "limit", default=50, minimum=1, maximum=100)
         if method == "HEAD":
-            self._json(200, {"runs": [], "next_cursor": None})
+            self._dynamic_json_head(200)
             return
         self._json(200, _archive_call(lambda: archive.runs(cursor=cursor, limit=limit)))
 
@@ -525,7 +534,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         cursor = query.get("cursor")
         limit = _operator_query_int(query, "limit", default=50, minimum=1, maximum=100)
         if method == "HEAD":
-            self._json(200, {"sessions": [], "next_cursor": None})
+            self._dynamic_json_head(200)
             return
         self._json(
             200,
@@ -559,7 +568,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             maximum=1_000,
         )
         if method == "HEAD":
-            self._json(200, {"events": [], "next_cursor": None})
+            self._dynamic_json_head(200)
             return
         self._json(
             200,
@@ -572,6 +581,72 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 )
             ),
         )
+
+    def _archive_continuation_eligibility(
+        self,
+        presented_session: str,
+        owner_id: str,
+        parsed: Any,
+    ) -> None:
+        if parsed.query:
+            raise OperatorError(
+                400,
+                "invalid_continuation_request",
+                "continuation eligibility request is invalid",
+            )
+        try:
+            body = self._read_json()
+            request = validate_exact_fields(
+                body,
+                required=("source",),
+                name="continuation eligibility payload",
+            )
+            run_id, session_id, snapshot = _validated_continuation_source(request["source"])
+        except (LabError, TypeError, ValueError, KeyError) as exc:
+            raise OperatorError(
+                400,
+                "invalid_continuation_request",
+                "continuation eligibility request is invalid",
+            ) from exc
+
+        archive = self._archive_client()
+
+        def fetch_eligibility() -> dict[str, Any]:
+            try:
+                continuation = _continuation_call(
+                    lambda: archive.continuation(
+                        run_id,
+                        session_id,
+                        snapshot=snapshot,
+                    )
+                )
+            except OperatorError as exc:
+                if exc.code in {
+                    "continuation_source_not_found",
+                    "continuation_source_ineligible",
+                }:
+                    return {
+                        "eligible": False,
+                        "reason_code": exc.code,
+                    }
+                raise
+            if continuation.get("source") != {
+                "run_id": run_id,
+                "session_id": session_id,
+            }:
+                raise OperatorError(
+                    502,
+                    "archive_unavailable",
+                    "archive returned an invalid continuation source",
+                )
+            return {"eligible": True, "reason_code": None}
+
+        eligibility = self._authenticated_call(
+            presented_session,
+            owner_id,
+            fetch_eligibility,
+        )
+        self._json(200, eligibility)
 
     def _archive_client(self) -> ObserverArchiveClient:
         client = self.operator.archive_client
@@ -659,16 +734,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 name="continue conversation payload",
             )
             client_request_id = require_field(request, "client_request_id", str)
-            source = require_field(request, "source", dict)
-            source = validate_exact_fields(
-                source,
-                required=("run_id", "session_id", "snapshot"),
-                name="continuation source",
-            )
-            run_id = _archive_scope(source["run_id"], name="run_id")
-            session_id = _archive_scope(source["session_id"], name="session_id")
-            snapshot = require_field(source, "snapshot", str)
-            decode_archive_snapshot_envelope(snapshot)
+            run_id, session_id, snapshot = _validated_continuation_source(request["source"])
             seed = request.get("seed")
             if seed is not None and (type(seed) is not int or not 0 <= seed < 2**31):
                 raise ValueError("invalid seed")
@@ -1055,6 +1121,16 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         self.wfile.flush()
 
+    def _dynamic_json_head(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        # The corresponding GET is intentionally not evaluated because archive
+        # and model-control HEAD must have no downstream side effects.  Its
+        # encoded length is therefore unknown and must not be guessed.
+        self._security_headers()
+        self.end_headers()
+        self.wfile.flush()
+
     def _security_headers(self) -> None:
         for name, value in security_headers():
             self.send_header(name, value)
@@ -1225,6 +1301,21 @@ def _archive_scope(value: Any, *, name: str) -> str:
     if type(value) is not str or not value or len(value) > 128 or value != value.strip():
         raise OperatorError(400, "invalid_archive_query", f"{name} is invalid")
     return value
+
+
+def _validated_continuation_source(value: Any) -> tuple[str, str, str]:
+    if type(value) is not dict:
+        raise TypeError("continuation source must be an object")
+    source = validate_exact_fields(
+        value,
+        required=("run_id", "session_id", "snapshot"),
+        name="continuation source",
+    )
+    run_id = _archive_scope(source["run_id"], name="run_id")
+    session_id = _archive_scope(source["session_id"], name="session_id")
+    snapshot = require_field(source, "snapshot", str)
+    decode_archive_snapshot_envelope(snapshot)
+    return run_id, session_id, snapshot
 
 
 def _archive_call(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:

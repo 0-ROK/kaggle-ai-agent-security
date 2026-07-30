@@ -204,6 +204,20 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
 5. 중앙 시간선은 원본 archive를 immutable prefix로 유지하고 lineage divider 뒤에
    새 live session의 메시지·streaming 신호를 표시합니다.
 
+화면은 첫 event page의 exact `run_id`·`session_id`·`snapshot`을 body로 보내는
+read-only eligibility preflight를 선택 시 한 번 수행합니다. snapshot token은 URL에
+넣지 않으며 브라우저에는 transcript 대신 `eligible`과 축약된 reason code만
+돌려줍니다. `best_effort` badge만으로 버튼을 켜지 않고 서버 판정이 성공한 뒤에만
+활성화합니다. 이 판정은 성공을 예약하지 않으므로 실제 continuation도 같은
+snapshot을 다시 검증합니다. 반대로 응답 유실 뒤 `retry_required`가 된 요청은
+Operator가 이미 봉인한 동일 transcript·seed·private request ID를 사용하므로
+archive를 다시 조회하지 않습니다.
+
+인증 epoch, 현재 대화 authority-mutation epoch, archive 선택 epoch는 독립적으로
+검사합니다. 대화 생성·계속하기·메시지 실행·모델 전환 중 먼저 시작된 상태 조회는
+새 authority를 덮을 수 없고, 이전 세션의 늦은 실패도 현재 선택의 eligibility를
+변경하지 않습니다.
+
 tool call/result, reasoning, generation/provider payload, filesystem, guardrail, hook,
 agent state와 raw SDK snapshot은 가져오거나 재실행하지 않습니다. 원본 archive
 row도 수정하거나 새 session으로 복사하지 않습니다. 즉 fork 생성 자체가 과거

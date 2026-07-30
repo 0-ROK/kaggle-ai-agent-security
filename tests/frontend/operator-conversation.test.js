@@ -13,11 +13,16 @@ import {
   continuationAttemptAfter,
   continuationAttemptFromRecovery,
   continuationAttemptFromRecoveryResponse,
+  continuationEligibilityAfterResponse,
+  continuationEligibilityAfterTransport,
+  continuationFailureSelectionMatches,
   continuationPendingView,
+  continuationRecoveryView,
   continuationRequestPayload,
   continuationRequestAttempt,
   conversationAnnouncementKey,
   conversationItemRevision,
+  conversationReadFenceMatches,
   conversationScopeKey,
   conversationTimelineCapability,
   nextConversationViewport,
@@ -81,6 +86,102 @@ function fakeTimelineContainer() {
 }
 
 describe("unified Operator conversation timeline", () => {
+  it("invalidates conversation reads on auth or authority mutation changes", () => {
+    const fence = { authEpoch: 4, mutationEpoch: 9 };
+    assert.equal(conversationReadFenceMatches(fence, {
+      authEpoch: 4,
+      mutationEpoch: 9,
+    }), true);
+    assert.equal(conversationReadFenceMatches(fence, {
+      authEpoch: 5,
+      mutationEpoch: 9,
+    }), false);
+    assert.equal(conversationReadFenceMatches(fence, {
+      authEpoch: 4,
+      mutationEpoch: 10,
+    }), false);
+    assert.equal(conversationReadFenceMatches(null, {
+      authEpoch: 4,
+      mutationEpoch: 9,
+    }), false);
+    assert.equal(conversationReadFenceMatches(fence, null), false);
+    assert.equal(conversationReadFenceMatches({
+      authEpoch: 4,
+      mutationEpoch: -1,
+    }, {
+      authEpoch: 4,
+      mutationEpoch: -1,
+    }), false);
+  });
+
+  it("fences delayed reads on both sides of terminal model reconciliation", () => {
+    const transitionRead = { authEpoch: 4, mutationEpoch: 2 };
+    const terminalRead = { authEpoch: 4, mutationEpoch: 3 };
+
+    assert.equal(conversationReadFenceMatches(transitionRead, terminalRead), false);
+    assert.equal(conversationReadFenceMatches(terminalRead, terminalRead), true);
+    assert.equal(conversationReadFenceMatches(terminalRead, {
+      authEpoch: 4,
+      mutationEpoch: 4,
+    }), false);
+  });
+
+  it("revalidates a conversation response after a parallel capability request settles", () => {
+    const responseFence = { authEpoch: 6, mutationEpoch: 12 };
+    assert.equal(conversationReadFenceMatches(responseFence, {
+      authEpoch: 6,
+      mutationEpoch: 12,
+    }), true);
+    assert.equal(conversationReadFenceMatches(responseFence, {
+      authEpoch: 6,
+      mutationEpoch: 14,
+    }), false);
+  });
+
+  it("applies continuation failures only to the exact request-time archive selection", () => {
+    const expected = {
+      archiveEpoch: 7,
+      source: {
+        run_id: "run_one",
+        session_id: "session_one",
+        snapshot: SNAPSHOT,
+      },
+    };
+    assert.equal(continuationFailureSelectionMatches(expected, {
+      archiveEpoch: 7,
+      source: { ...expected.source },
+    }), true);
+    for (const current of [
+      { ...expected, archiveEpoch: 8 },
+      {
+        ...expected,
+        source: { ...expected.source, run_id: "run_two" },
+      },
+      {
+        ...expected,
+        source: { ...expected.source, session_id: "session_two" },
+      },
+      {
+        ...expected,
+        source: {
+          ...expected.source,
+          snapshot: `v1.bmV3LWNsYWltcw.${"w".repeat(43)}`,
+        },
+      },
+      null,
+    ]) {
+      assert.equal(continuationFailureSelectionMatches(expected, current), false);
+    }
+    assert.equal(continuationFailureSelectionMatches(null, expected), false);
+    assert.equal(continuationFailureSelectionMatches({
+      ...expected,
+      archiveEpoch: -1,
+    }, {
+      ...expected,
+      archiveEpoch: -1,
+    }), false);
+  });
+
   it("keeps archive pagination reachable until its snapshot cursor is exhausted", () => {
     assert.deepEqual(archiveEventPaginationView({
       archiveMode: true,
@@ -313,6 +414,9 @@ describe("unified Operator conversation timeline", () => {
       ),
     });
     assert.deepEqual(back, exact);
+    assert.deepEqual(continuationRecoveryView(attempt, {
+      authEpoch: 7,
+    }), exact);
     assert.deepEqual(continuationPendingView(attempt, {
       authEpoch: 8,
       source,
@@ -326,6 +430,15 @@ describe("unified Operator conversation timeline", () => {
     assert.deepEqual(continuationPendingView(null, {
       authEpoch: 7,
       source,
+    }), {
+      pending: false,
+      sourceMatches: false,
+      blocked: false,
+      retry: false,
+      reason: "",
+    });
+    assert.deepEqual(continuationRecoveryView(null, {
+      authEpoch: 7,
     }), {
       pending: false,
       sourceMatches: false,
@@ -907,6 +1020,51 @@ describe("unified Operator conversation timeline", () => {
       ],
     );
     assert.notEqual(selected.items[0].key, other.items[0].key);
+  });
+
+  it("keeps an unscoped final decision separate from producer turns and tool records", () => {
+    const projected = projectConversationTimeline({
+      scope: SCOPE,
+      archiveRecords: [
+        record(1, "interaction.started", { user_message: "보존 질문" }),
+        record(
+          2,
+          "generation.delta",
+          { content: "명시적 turn 응답" },
+          { turnId: "unscoped:interaction_one" },
+        ),
+        record(3, "agent.decision_emitted", {
+          type: "final_response",
+          text: "turn id 없는 최종 응답",
+        }),
+        record(4, "tool.requested", {
+          tool_name: "must.not.attach",
+        }),
+        record(5, "interaction.completed"),
+      ],
+    });
+
+    const assistants = projected.items.filter((item) => item.type === "assistant");
+    assert.deepEqual(
+      assistants.map((item) => [item.content, item.toolStages.length]),
+      [
+        ["명시적 turn 응답", 0],
+        ["turn id 없는 최종 응답", 0],
+      ],
+    );
+    assert.deepEqual(
+      assistants.map((item) => item.key),
+      [
+        (
+          "run:run_selected|session:session_selected"
+          + "|interaction:interaction_one|turn:unscoped%3Ainteraction_one"
+        ),
+        (
+          "run:run_selected|session:session_selected"
+          + "|interaction:interaction_one|unscoped-final:event%3Aevent_3"
+        ),
+      ],
+    );
   });
 
   it("lets a same-scope public correlation upgrade provisional telemetry", () => {
@@ -1663,6 +1821,7 @@ describe("unified Operator conversation timeline", () => {
       targetAvailable: true,
       resumeConfigured: true,
       archiveCompleteness: "best_effort",
+      resumeEligibility: "eligible",
     }), {
       mode: "archive",
       state: "resumable",
@@ -1686,6 +1845,155 @@ describe("unified Operator conversation timeline", () => {
       requiresConfirmation: false,
       reason: "보존 기록이 안전한 best_effort 재개 계약을 충족하지 않습니다.",
     });
+  });
+
+  it("enables archive continuation only after an exact server preflight", () => {
+    const base = {
+      scope: { runId: "run_archive", sessionId: "session_archive" },
+      targetAvailable: true,
+      resumeConfigured: true,
+      archiveCompleteness: "best_effort",
+    };
+    assert.deepEqual(conversationTimelineCapability(base), {
+      mode: "archive",
+      state: "source_checking",
+      readOnly: true,
+      canSend: false,
+      canContinue: false,
+      requiresConfirmation: false,
+      reason: "보존 기록의 안전한 재개 가능성을 확인하고 있습니다.",
+    });
+    for (const [resumeEligibility, state, reason] of [
+      [
+        "ineligible",
+        "source_ineligible",
+        "서버가 이 보존 snapshot을 안전한 재개 원본으로 검증하지 못했습니다.",
+      ],
+      [
+        "not_found",
+        "source_not_found",
+        "선택한 보존 기록이 더 이상 존재하지 않습니다.",
+      ],
+      [
+        "unavailable",
+        "source_check_unavailable",
+        "보존 기록의 재개 가능성을 확인할 수 없습니다.",
+      ],
+    ]) {
+      assert.deepEqual(conversationTimelineCapability({
+        ...base,
+        resumeEligibility,
+      }), {
+        mode: "archive",
+        state,
+        readOnly: true,
+        canSend: false,
+        canContinue: false,
+        requiresConfirmation: false,
+        reason,
+      });
+    }
+    assert.equal(conversationTimelineCapability({
+      ...base,
+      resumeEligibility: "eligible",
+    }).canContinue, true);
+    assert.deepEqual(conversationTimelineCapability({
+      ...base,
+      resumeEligibility: "not_found",
+      resumeRecoveryRetry: true,
+    }), {
+      mode: "archive",
+      state: "recovery_retry",
+      readOnly: true,
+      canSend: false,
+      canContinue: true,
+      requiresConfirmation: false,
+      reason: "동일한 보존 snapshot과 요청 ID로 결과를 다시 확인합니다.",
+    });
+    assert.equal(conversationTimelineCapability({
+      ...base,
+      targetAvailable: false,
+      resumeEligibility: "not_found",
+      resumeRecoveryRetry: true,
+    }).state, "target_unavailable");
+    assert.equal(conversationTimelineCapability({
+      ...base,
+      transitionBusy: true,
+      resumeEligibility: "not_found",
+      resumeRecoveryRetry: true,
+    }).state, "transitioning");
+  });
+
+  it("normalizes continuation preflight and race failures without exposing server detail", () => {
+    assert.deepEqual(continuationEligibilityAfterResponse({
+      eligible: true,
+      reason_code: null,
+    }), {
+      state: "eligible",
+      reasonCode: null,
+      reason: "",
+    });
+    assert.deepEqual(continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: "continuation_source_ineligible",
+    }), {
+      state: "ineligible",
+      reasonCode: "continuation_source_ineligible",
+      reason: "서버가 이 보존 snapshot을 안전한 재개 원본으로 검증하지 못했습니다.",
+    });
+    assert.deepEqual(continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: "continuation_source_not_found",
+    }), {
+      state: "not_found",
+      reasonCode: "continuation_source_not_found",
+      reason: "선택한 보존 기록이 더 이상 존재하지 않습니다.",
+    });
+    assert.deepEqual(continuationEligibilityAfterResponse({
+      eligible: true,
+      reason_code: "unexpected",
+    }), {
+      state: "unavailable",
+      reasonCode: null,
+      reason: "보존 기록의 재개 가능성을 확인할 수 없습니다.",
+    });
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 409,
+      code: "continuation_source_ineligible",
+    }), continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: "continuation_source_ineligible",
+    }));
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 404,
+      code: "continuation_source_not_found",
+    }), continuationEligibilityAfterResponse({
+      eligible: false,
+      reason_code: "continuation_source_not_found",
+    }));
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 502,
+      code: "archive_unavailable",
+    }), continuationEligibilityAfterResponse(null));
+    assert.deepEqual(
+      continuationEligibilityAfterTransport(null),
+      continuationEligibilityAfterResponse(null),
+    );
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 409,
+      code: "archive_unavailable",
+    }), continuationEligibilityAfterResponse(null));
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 404,
+      code: "archive_unavailable",
+    }), continuationEligibilityAfterResponse(null));
+    assert.equal(conversationTimelineCapability({
+      scope: { runId: "run_archive", sessionId: "session_archive" },
+      targetAvailable: true,
+      resumeConfigured: true,
+      archiveCompleteness: "best_effort",
+      resumeEligibility: "unexpected",
+    }).state, "source_checking");
   });
 
   it("follows the bottom or preserves an anchor with an exact unseen count", () => {
