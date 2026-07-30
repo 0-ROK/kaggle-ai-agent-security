@@ -755,6 +755,23 @@ function selectedScope(scope) {
   };
 }
 
+function scopeAllowsEmptySelection(scope) {
+  const runId = scope?.runId;
+  const sessionId = scope?.sessionId;
+  const runMissing = runId === undefined || runId === null || runId === "";
+  const sessionMissing = (
+    sessionId === undefined
+    || sessionId === null
+    || sessionId === ""
+  );
+  const runValid = (
+    typeof runId === "string"
+    && Boolean(runId)
+    && runId === runId.trim()
+  );
+  return sessionMissing && (runMissing || runValid);
+}
+
 function scopeIsValid(scope) {
   return Boolean(
     scope.runId
@@ -924,6 +941,7 @@ function conversationMatchesScope(conversation, scope) {
 export function conversationTimelineCapability({
   scope: rawScope,
   conversation = null,
+  allowEmptySelection = false,
   targetAvailable = true,
   resumeConfigured = false,
   archiveCompleteness = "unknown",
@@ -934,6 +952,23 @@ export function conversationTimelineCapability({
   const scope = selectedScope(rawScope);
   const active = Boolean(activeConversationIdentity(conversation))
     || conversationMatchesScope(conversation, scope);
+  if (
+    !active
+    && allowEmptySelection
+    && conversation === null
+    && !scopeIsValid(scope)
+    && scopeAllowsEmptySelection(rawScope)
+  ) {
+    return {
+      mode: "empty",
+      state: "empty",
+      readOnly: true,
+      canSend: false,
+      canContinue: false,
+      requiresConfirmation: false,
+      reason: "",
+    };
+  }
   if (!active && !scopeIsValid(scope)) {
     return {
       mode: "invalid",
@@ -1295,6 +1330,7 @@ export function projectConversationTimeline({
   archiveRecords = [],
   liveRecords = [],
   conversation = null,
+  allowEmptySelection = false,
   lineage = null,
   targetAvailable = true,
   resumeConfigured = false,
@@ -1306,7 +1342,15 @@ export function projectConversationTimeline({
   const scope = selectedScope(rawScope);
   const targetIdentity = activeConversationIdentity(conversation);
   const validScope = scopeIsValid(scope) || Boolean(targetIdentity);
-  const scopeIdentity = targetIdentity || conversationScopeKey(scope);
+  const emptySelection = (
+    allowEmptySelection
+    && conversation === null
+    && !validScope
+    && scopeAllowsEmptySelection(rawScope)
+  );
+  const scopeIdentity = emptySelection
+    ? "scope:empty"
+    : targetIdentity || conversationScopeKey(scope);
   const segment = projectScopeSegment({
     scope,
     scopeIdentity,
@@ -1340,8 +1384,9 @@ export function projectConversationTimeline({
     validScope,
     scopeKey: scopeIdentity,
     capability: conversationTimelineCapability({
-      scope,
+      scope: rawScope,
       conversation,
+      allowEmptySelection,
       targetAvailable,
       resumeConfigured,
       archiveCompleteness,

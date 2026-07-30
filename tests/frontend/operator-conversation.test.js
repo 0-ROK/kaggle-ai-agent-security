@@ -2578,6 +2578,52 @@ describe("unified Operator conversation timeline", () => {
     });
   });
 
+  it("treats an explicitly allowed missing selection as a neutral empty state", () => {
+    for (const scope of [
+      null,
+      { runId: "", sessionId: "" },
+      { runId: "run_selected", sessionId: "" },
+    ]) {
+      const projected = projectConversationTimeline({
+        scope,
+        conversation: null,
+        allowEmptySelection: true,
+      });
+
+      assert.equal(projected.validScope, false);
+      assert.equal(projected.scopeKey, "scope:empty");
+      assert.deepEqual(projected.items, []);
+      assert.deepEqual(projected.capability, {
+        mode: "empty",
+        state: "empty",
+        readOnly: true,
+        canSend: false,
+        canContinue: false,
+        requiresConfirmation: false,
+        reason: "",
+      });
+    }
+  });
+
+  it("does not disguise malformed or session-only scopes as empty selections", () => {
+    for (const scope of [
+      { runId: " run_selected", sessionId: "" },
+      { runId: "", sessionId: "session_selected" },
+      { runId: 7, sessionId: "" },
+    ]) {
+      const projected = projectConversationTimeline({
+        scope,
+        conversation: null,
+        allowEmptySelection: true,
+      });
+
+      assert.equal(projected.validScope, false);
+      assert.equal(projected.scopeKey, "scope:invalid");
+      assert.equal(projected.capability.state, "invalid_scope");
+      assert.equal(projected.capability.mode, "invalid");
+    }
+  });
+
   it("normalizes malformed viewport state and falls back to surviving anchors", () => {
     const previous = {
       scopeKey: "scope-a",

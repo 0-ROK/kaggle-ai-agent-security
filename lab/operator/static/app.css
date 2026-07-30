@@ -44,6 +44,7 @@ body {
 
 button,
 input,
+select,
 textarea {
   color: inherit;
   font: inherit;
@@ -60,6 +61,7 @@ button:disabled {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 textarea:focus-visible,
 [tabindex]:focus-visible {
   outline: 3px solid rgb(35 121 132 / 28%);
@@ -125,7 +127,7 @@ textarea:focus-visible,
 .kicker {
   color: var(--cyan);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.16em;
   margin: 0 0 5px;
@@ -202,7 +204,7 @@ textarea:focus-visible,
 .icon-button {
   background: transparent;
   border: 1px solid var(--line-dark);
-  min-height: 36px;
+  min-height: 44px;
   padding: 8px 12px;
 }
 
@@ -266,7 +268,7 @@ textarea:focus-visible,
   color: var(--ink-soft);
   display: flex;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   gap: 9px;
   letter-spacing: 0.12em;
   margin-bottom: 34px;
@@ -323,7 +325,7 @@ label {
   border: 1px solid var(--slate);
   color: white;
   font-weight: 700;
-  min-height: 42px;
+  min-height: 44px;
   padding: 10px 16px;
 }
 
@@ -407,7 +409,7 @@ label {
 .handoff-control label,
 .model-dialog-route small {
   color: var(--ink-soft);
-  font: 9px var(--mono);
+  font: 11px var(--mono);
   letter-spacing: 0.11em;
 }
 
@@ -439,7 +441,7 @@ label {
 .handoff-track strong {
   background: var(--paper);
   color: var(--archive-deep);
-  font: 700 10px var(--mono);
+  font: 700 11px var(--mono);
   padding: 3px 7px;
   position: relative;
   z-index: 1;
@@ -474,13 +476,13 @@ label {
 .handoff-compact-meta dt {
   color: var(--ink-soft);
   float: left;
-  font: 8px/1.4 var(--mono);
+  font: 11px/1.4 var(--mono);
   margin-right: 5px;
 }
 
 .handoff-compact-meta dd {
   color: var(--archive-deep);
-  font: 9px/1.4 var(--mono);
+  font: 11px/1.4 var(--mono);
   margin: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -488,13 +490,13 @@ label {
 }
 
 .handoff-detail-button {
-  min-height: 42px;
+  min-height: 44px;
   white-space: nowrap;
 }
 
 #handoff-status {
   color: var(--ink-soft);
-  font-size: 10px;
+  font-size: 11px;
   grid-column: 2 / -1;
   line-height: 1.4;
   margin: 0;
@@ -519,13 +521,13 @@ label {
 
 .handoff-summary dt {
   color: var(--ink-soft);
-  font: 8px/1.3 var(--mono);
+  font: 11px/1.3 var(--mono);
   letter-spacing: 0.08em;
 }
 
 .handoff-summary dd {
   color: var(--archive-deep);
-  font: 9px/1.4 var(--mono);
+  font: 11px/1.4 var(--mono);
   margin: 2px 0 0;
   overflow-wrap: anywhere;
 }
@@ -566,11 +568,11 @@ label {
 
 .handoff-milestones li > span {
   flex: 0 0 auto;
-  font: 700 10px/1 var(--mono);
+  font: 700 11px/1 var(--mono);
 }
 
 .handoff-milestones li > strong {
-  font-size: 9px;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -579,7 +581,7 @@ label {
 .handoff-milestones li > small {
   color: currentcolor;
   flex: 0 0 auto;
-  font: 8px/1 var(--mono);
+  font: 11px/1 var(--mono);
   margin-left: auto;
   white-space: nowrap;
 }
@@ -607,7 +609,7 @@ label {
 }
 
 .handoff-diagnostics {
-  font: 9px/1.45 var(--mono);
+  font: 11px/1.45 var(--mono);
   margin-bottom: 8px;
 }
 
@@ -656,13 +658,13 @@ label {
 
 .handoff-clock dt {
   color: var(--ink-soft);
-  font-size: 8px;
+  font-size: 11px;
   letter-spacing: 0.1em;
 }
 
 .handoff-clock dd {
   color: var(--archive-deep);
-  font: 8px/1.45 var(--mono);
+  font: 11px/1.45 var(--mono);
   margin: 2px 0 0;
   overflow-wrap: anywhere;
 }
@@ -684,7 +686,7 @@ label {
   align-items: center;
   color: var(--ink-soft);
   display: flex;
-  font-size: 8px;
+  font-size: 11px;
   gap: 8px;
   letter-spacing: 0.08em;
 }
@@ -747,12 +749,12 @@ label {
 .handoff-stage-list li::before {
   color: var(--archive);
   content: counter(handoff-stage, decimal-leading-zero);
-  font-size: 8px;
+  font-size: 11px;
   grid-column: 1;
 }
 
 .handoff-stage-list li > strong {
-  font-size: 9px;
+  font-size: 11px;
   grid-column: 2;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -761,14 +763,14 @@ label {
 
 .handoff-stage-list li > span {
   color: var(--ink-soft);
-  font-size: 8px;
+  font-size: 11px;
   grid-column: 3;
   overflow-wrap: anywhere;
 }
 
 .handoff-stage-list li > small {
   color: var(--archive-deep);
-  font-size: 8px;
+  font-size: 11px;
   grid-column: 4;
   white-space: nowrap;
 }
@@ -776,7 +778,7 @@ label {
 .handoff-history-empty,
 .handoff-history-omitted {
   color: var(--ink-soft);
-  font: 8px/1.45 var(--mono);
+  font: 11px/1.45 var(--mono);
   margin: 5px 0 0;
 }
 
@@ -796,6 +798,7 @@ label {
 .handoff-control select {
   background: white;
   border: 1px solid var(--line-dark);
+  min-height: 44px;
   min-width: 0;
   padding: 8px 10px;
 }
@@ -880,7 +883,7 @@ label {
 .identity-grid small {
   color: var(--ink-soft);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: 0.13em;
 }
 
@@ -910,7 +913,7 @@ label {
   background: transparent;
   border: 0;
   color: var(--ink-soft);
-  min-height: 42px;
+  min-height: 44px;
   padding: 8px 11px;
 }
 
@@ -961,6 +964,24 @@ label {
   border-bottom-color: #b9c9dc;
 }
 
+.archive-breadcrumb {
+  display: none;
+  grid-column: 1 / -1;
+}
+
+.archive-breadcrumb span {
+  color: var(--archive-deep);
+  font: 11px/1.4 var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-back {
+  min-height: 44px;
+  white-space: nowrap;
+}
+
 .conversation-context-copy {
   min-width: 0;
 }
@@ -991,7 +1012,7 @@ label {
 
 .timeline-identity {
   color: var(--ink-soft);
-  font: 10px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   grid-column: 1 / -1;
 }
 
@@ -1012,7 +1033,7 @@ label {
   background: var(--copper-soft);
   border-left: 3px solid var(--copper);
   color: var(--ink);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   grid-column: 1 / -1;
   margin: 0;
   padding: 8px 10px;
@@ -1103,6 +1124,8 @@ label {
   gap: 26px;
   margin: 0 auto;
   max-width: 850px;
+  min-width: 0;
+  width: 100%;
 }
 
 .lineage-divider {
@@ -1123,7 +1146,7 @@ label {
 
 .lineage-divider span,
 .lineage-divider small {
-  font: 9px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   overflow-wrap: anywhere;
 }
 
@@ -1137,7 +1160,7 @@ label {
   bottom: 12px;
   box-shadow: var(--shadow);
   color: white;
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   left: 50%;
   padding: 8px 11px;
   position: absolute;
@@ -1149,6 +1172,7 @@ label {
   display: grid;
   gap: 8px;
   max-width: min(82%, 680px);
+  min-width: 0;
 }
 
 .message[data-role="user"] {
@@ -1162,7 +1186,7 @@ label {
 .message-label {
   color: var(--ink-soft);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: 0.12em;
 }
 
@@ -1203,7 +1227,7 @@ label {
 .message-result {
   color: var(--ink-soft);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
 }
 
@@ -1240,7 +1264,7 @@ label {
 .timeline-tool-header {
   align-items: center;
   display: flex;
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   gap: 8px;
   justify-content: space-between;
 }
@@ -1248,7 +1272,7 @@ label {
 .timeline-tool-status {
   border: 1px solid currentColor;
   color: var(--copper);
-  font-size: 8px;
+  font-size: 11px;
   padding: 2px 4px;
 }
 
@@ -1276,13 +1300,13 @@ label {
 .tool-summary summary {
   cursor: pointer;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   padding: 9px 11px;
 }
 
 .tool-summary pre {
   border-top: 1px solid var(--line);
-  font: 10px/1.55 var(--mono);
+  font: 11px/1.55 var(--mono);
   margin: 0;
   max-height: 220px;
   overflow: auto;
@@ -1310,7 +1334,7 @@ label {
 .composer-status {
   color: var(--ink-soft);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   justify-content: space-between;
   margin-bottom: 7px;
 }
@@ -1351,7 +1375,7 @@ label {
 
 .composer kbd {
   background: rgb(255 255 255 / 18%);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   padding: 2px 5px;
 }
 
@@ -1373,8 +1397,14 @@ label {
   color: var(--ink-soft);
   display: flex;
   flex-wrap: wrap;
-  font: 9px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   gap: 4px 10px;
+  min-width: 0;
+}
+
+.message-meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .message[data-role="user"] .message-meta {
@@ -1428,7 +1458,7 @@ label {
 
 .catalog-section h3 {
   color: var(--archive);
-  font: 700 10px var(--mono);
+  font: 700 11px var(--mono);
   letter-spacing: 0.14em;
   margin: 0 0 8px;
 }
@@ -1466,7 +1496,7 @@ label {
 .catalog-item span,
 .catalog-placeholder {
   color: var(--ink-soft);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.45;
 }
 
@@ -1478,9 +1508,9 @@ label {
   background: transparent;
   border: 1px solid currentColor;
   color: var(--archive);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   margin-top: 10px;
-  min-height: 34px;
+  min-height: 44px;
   padding: 7px 10px;
   width: 100%;
 }
@@ -1489,7 +1519,7 @@ label {
   border: 1px solid currentColor;
   color: var(--ink-soft);
   flex: 0 0 auto;
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   padding: 6px 8px;
 }
 
@@ -1519,13 +1549,13 @@ label {
 .archive-tool > header {
   align-items: center;
   display: flex;
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   justify-content: space-between;
 }
 
 .archive-tool p {
   color: var(--ink-soft);
-  font: 9px/1.55 var(--mono);
+  font: 11px/1.55 var(--mono);
   margin: 7px 0 0;
   overflow-wrap: anywhere;
 }
@@ -1533,13 +1563,13 @@ label {
 .archive-view-footer {
   border-top: 1px solid #b9c9dc;
   color: var(--ink-soft);
-  font: 10px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   margin: 0;
   padding: 10px clamp(20px, 6vw, 84px);
 }
 
 .live-status {
-  color: #a8bec2;
+  color: var(--ink-soft);
   gap: 7px;
   padding: 5px 7px;
 }
@@ -1552,16 +1582,16 @@ label {
 }
 
 .live-status[data-state="live"] {
-  color: #8ed4c0;
+  color: #165761;
 }
 
 .live-status[data-state="running"] {
-  color: #e5a77f;
+  color: #7b3518;
 }
 
 .live-status[data-state="unavailable"],
 .live-status[data-state="failed"] {
-  color: #ed9b94;
+  color: var(--danger);
 }
 
 .reasoning-block {
@@ -1573,19 +1603,19 @@ label {
 .reasoning-block summary {
   color: #a9c2c5;
   cursor: pointer;
-  font: 9px var(--mono);
+  font: 11px var(--mono);
 }
 
 .reasoning-block p {
   color: #b9c8ca;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   margin-top: 7px;
 }
 
 .tool-stage {
   color: #b5c5c7;
-  font: 9px/1.55 var(--mono);
+  font: 11px/1.55 var(--mono);
   margin-top: 7px;
   overflow-wrap: anywhere;
 }
@@ -1734,7 +1764,7 @@ label {
 
 .handoff-detail-route small {
   color: var(--ink-soft);
-  font: 8px var(--mono);
+  font: 11px var(--mono);
   letter-spacing: 0.08em;
 }
 
@@ -1748,7 +1778,7 @@ label {
 
 .icon-button {
   font-size: 20px;
-  min-width: 38px;
+  min-width: 44px;
   padding: 4px 8px;
 }
 
@@ -1818,6 +1848,10 @@ label {
     grid-row: 3;
   }
 
+  .handoff-control label {
+    display: none;
+  }
+
   #handoff-status {
     grid-column: 3;
     grid-row: 3;
@@ -1830,6 +1864,25 @@ label {
 
   .workbench {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .workbench[data-mode="active"] .archive-panel {
+    display: none;
+  }
+
+  .workbench[data-mode="archive"][data-archive-surface="catalog"] .conversation-panel {
+    display: none;
+  }
+
+  .workbench[data-mode="archive"][data-archive-surface="transcript"] .archive-panel {
+    display: none;
+  }
+
+  .workbench[data-mode="archive"][data-archive-surface="transcript"] .archive-breadcrumb {
+    align-items: center;
+    display: flex;
+    gap: 10px;
   }
 
   .conversation-panel {
@@ -1856,20 +1909,29 @@ label {
 
 @media (max-width: 640px) {
   .topbar {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 8px;
     min-height: 68px;
-    padding: 12px 15px;
+    padding: 10px 12px;
   }
 
   .topbar-actions {
-    flex-wrap: wrap;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    gap: 8px;
     justify-content: flex-end;
     margin-left: auto;
   }
 
+  .product-lockup {
+    min-width: 0;
+  }
+
   .product-lockup h1 {
     font-size: 17px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .product-lockup .kicker {
@@ -1877,8 +1939,7 @@ label {
   }
 
   .signal-mark {
-    height: 34px;
-    width: 34px;
+    display: none;
   }
 
   .connection-pill {
@@ -1911,60 +1972,57 @@ label {
 
   .target-header {
     display: grid;
-    padding: 19px 16px;
+    gap: 8px;
+    padding: 10px 12px;
   }
 
   .handoff-rail {
     gap: 7px 10px;
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto auto auto auto;
+    grid-template-rows: auto auto auto auto;
     padding: 10px 16px;
   }
 
   .handoff-bar {
-    height: 244px;
+    height: 184px;
   }
 
   .handoff-heading {
-    align-items: center;
-    display: flex;
-    gap: 10px;
+    display: none;
+  }
+
+  .handoff-route {
     grid-column: 1 / -1;
     grid-row: 1;
   }
 
-  .handoff-heading .kicker {
-    margin: 0;
-  }
-
-  .handoff-route {
+  .handoff-compact-meta {
     grid-column: 1 / -1;
     grid-row: 2;
   }
 
-  .handoff-compact-meta {
-    grid-column: 1 / -1;
+  .handoff-control {
+    grid-column: 1;
     grid-row: 3;
   }
 
-  .handoff-control {
-    grid-column: 1;
-    grid-row: 4;
+  .handoff-control label {
+    display: none;
   }
 
   .handoff-detail-button {
     grid-column: 2;
-    grid-row: 4;
+    grid-row: 3;
   }
 
   #handoff-status {
     grid-column: 1 / -1;
-    grid-row: 5;
+    grid-row: 4;
     max-width: none;
   }
 
   .handoff-route {
-    grid-template-columns: minmax(74px, 1fr) minmax(100px, 1.2fr) minmax(74px, 1fr);
+    grid-template-columns: minmax(60px, 1fr) minmax(90px, 1.2fr) minmax(60px, 1fr);
   }
 
   .handoff-node {
@@ -1980,9 +2038,7 @@ label {
   }
 
   .handoff-milestones {
-    grid-template-columns: repeat(5, minmax(116px, 1fr));
-    overflow-x: auto;
-    padding-bottom: 3px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .handoff-stage-list li {
@@ -2000,6 +2056,7 @@ label {
 
   .target-actions {
     display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
   .mode-switch {
@@ -2007,18 +2064,28 @@ label {
   }
 
   .target-heading h2 {
-    max-width: calc(100vw - 32px);
+    font-size: 19px;
+    max-width: calc(100vw - 24px);
   }
 
-  .target-actions,
-  .target-actions .primary-button {
+  .target-actions {
     width: 100%;
+  }
+
+  .target-actions .primary-button {
+    padding-inline: 10px;
+    width: auto;
+  }
+
+  .target-heading > .kicker {
+    display: none;
   }
 
   .identity-grid {
     align-items: stretch;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    margin-top: 6px;
   }
 
   .identity-grid > span,
@@ -2030,12 +2097,14 @@ label {
   }
 
   .identity-grid > span:nth-child(3) {
-    grid-column: 1 / -1;
+    display: none;
   }
 
-  .detail-button {
-    grid-column: 1 / -1;
-    margin: 8px 0 0;
+  .identity-grid .detail-button {
+    grid-column: 3;
+    margin: 0;
+    min-height: 44px;
+    padding-inline: 10px;
   }
 
   .catalog-section {
@@ -2053,12 +2122,37 @@ label {
   }
 
   .conversation-context {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px;
+    padding: 10px 12px;
+  }
+
+  .conversation-context[data-mode="archive"] {
     grid-template-columns: minmax(0, 1fr);
-    padding: 16px;
+  }
+
+  .conversation-context[data-mode="archive"] .conversation-context-copy {
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    white-space: nowrap;
+    width: 1px;
+  }
+
+  .conversation-context-copy > p:last-child {
+    display: none;
   }
 
   .conversation-context-actions {
     justify-content: flex-start;
+  }
+
+  .timeline-identity,
+  .catalog-item span,
+  .catalog-placeholder {
+    font-size: 11px;
   }
 
   .message {
@@ -2085,6 +2179,159 @@ label {
 
   .retry-row p {
     margin: 0;
+  }
+}
+
+@media (max-height: 600px) {
+  .topbar {
+    min-height: 56px;
+    padding: 6px 16px;
+  }
+
+  .product-lockup .kicker,
+  .signal-mark {
+    display: none;
+  }
+
+  .handoff-rail {
+    gap: 8px;
+    grid-template-columns: minmax(220px, 1fr) minmax(250px, auto) auto;
+    grid-template-rows: minmax(0, 1fr);
+    padding: 8px 12px;
+    position: relative;
+  }
+
+  .handoff-bar {
+    height: 72px;
+  }
+
+  .handoff-heading,
+  .handoff-compact-meta {
+    display: none;
+  }
+
+  .handoff-route {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .handoff-control {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .handoff-control label {
+    display: none;
+  }
+
+  .handoff-detail-button {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  #handoff-status {
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    white-space: nowrap;
+    width: 1px;
+  }
+
+  .target-header {
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+  }
+
+  .target-heading > .kicker,
+  .target-title-line,
+  .identity-grid > span {
+    display: none;
+  }
+
+  .identity-grid {
+    display: block;
+    margin: 0;
+  }
+
+  .identity-grid .detail-button {
+    display: inline-flex;
+    margin: 0;
+    min-height: 44px;
+  }
+
+  .conversation-context {
+    align-items: center;
+    gap: 5px 10px;
+    padding: 6px 12px;
+  }
+
+  .conversation-context-copy .kicker,
+  .timeline-identity,
+  .timeline-notice,
+  .live-history-note,
+  .continuation-status,
+  .composer-status {
+    display: none;
+  }
+
+  .conversation-context-copy h2 {
+    font-size: 18px;
+  }
+
+  .conversation-context-actions {
+    align-items: center;
+  }
+
+  .conversation-scroll {
+    padding-block: 12px;
+  }
+
+  .composer {
+    padding: 6px 12px;
+  }
+
+  .composer textarea {
+    height: 44px;
+    min-height: 44px;
+    padding-block: 9px;
+  }
+}
+
+@media (max-height: 600px) and (max-width: 640px) {
+  .handoff-rail {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    padding: 8px 10px;
+  }
+
+  .handoff-bar {
+    height: 112px;
+  }
+
+  .handoff-route {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .handoff-control {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .handoff-detail-button {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .target-header {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .target-actions {
+    min-width: 0;
   }
 }
 

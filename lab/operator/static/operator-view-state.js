@@ -82,3 +82,57 @@ export function handoffDrawerAutoOpen(previous, action = {}) {
   }
   return { state: current, open: false };
 }
+
+export function archiveSurfaceTransition(previous, action = {}) {
+  const surface = previous === "transcript" ? "transcript" : "catalog";
+  const transitions = {
+    "enter-archive": { surface: "catalog", focus: "runs-heading" },
+    "select-run": { surface: "catalog", focus: "sessions-heading" },
+    "select-session": { surface: "transcript", focus: "timeline-title" },
+    back: { surface: "catalog", focus: "selected-session" },
+  };
+  return transitions[action.type] || { surface, focus: null };
+}
+
+export function conversationEmptyStateView(value = {}) {
+  const archive = value.mode === "archive";
+  const itemCount = Number.isSafeInteger(value.itemCount) && value.itemCount >= 0
+    ? value.itemCount
+    : 0;
+  if (value.capabilityState === "invalid_scope") {
+    return {
+      visible: true,
+      kind: "invalid-scope",
+      action: null,
+      readOnly: true,
+    };
+  }
+  if (itemCount > 0) {
+    return {
+      visible: false,
+      kind: "hidden",
+      action: null,
+      readOnly: archive,
+    };
+  }
+  if (!archive) {
+    return {
+      visible: true,
+      kind: value.hasConversation === true ? "active-ready" : "active-start",
+      action: value.hasConversation === true ? null : "new-conversation",
+      readOnly: false,
+    };
+  }
+  let kind = "archive-select-run";
+  if (value.hasRun === true) {
+    kind = value.hasSession === true
+      ? (value.loading === true ? "archive-loading" : "archive-empty")
+      : "archive-select-session";
+  }
+  return {
+    visible: true,
+    kind,
+    action: null,
+    readOnly: true,
+  };
+}

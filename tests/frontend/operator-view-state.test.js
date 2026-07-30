@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  archiveSurfaceTransition,
+  conversationEmptyStateView,
   detailDrawerTransition,
   handoffDrawerAutoOpen,
 } from "../../lab/operator/static/operator-view-state.js";
@@ -173,6 +175,185 @@ describe("Operator view-only state", () => {
     assert.deepEqual(handoffDrawerAutoOpen(state, { type: "reset" }), {
       state: { operationId: "", dismissedOperationId: "" },
       open: false,
+    });
+  });
+
+  it("keeps narrow archive navigation separate from persisted selection", () => {
+    assert.deepEqual(archiveSurfaceTransition("transcript", {
+      type: "enter-archive",
+    }), {
+      surface: "catalog",
+      focus: "runs-heading",
+    });
+    assert.deepEqual(archiveSurfaceTransition("transcript", {
+      type: "select-run",
+    }), {
+      surface: "catalog",
+      focus: "sessions-heading",
+    });
+    assert.deepEqual(archiveSurfaceTransition("catalog", {
+      type: "select-session",
+    }), {
+      surface: "transcript",
+      focus: "timeline-title",
+    });
+    assert.deepEqual(archiveSurfaceTransition("transcript", {
+      type: "back",
+    }), {
+      surface: "catalog",
+      focus: "selected-session",
+    });
+    assert.deepEqual(archiveSurfaceTransition("transcript", {
+      type: "resize",
+    }), {
+      surface: "transcript",
+      focus: null,
+    });
+    assert.deepEqual(archiveSurfaceTransition("unsafe", { type: "noop" }), {
+      surface: "catalog",
+      focus: null,
+    });
+    assert.deepEqual(
+      Object.keys(archiveSurfaceTransition("catalog", { type: "noop" })).toSorted(),
+      ["focus", "surface"],
+    );
+  });
+
+  it("projects neutral empty states without leaking active actions into archives", () => {
+    const cases = [
+      {
+        input: {
+          mode: "active",
+          capabilityState: "invalid_scope",
+          hasConversation: true,
+          itemCount: 1,
+        },
+        expected: {
+          visible: true,
+          kind: "invalid-scope",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: {
+          mode: "archive",
+          capabilityState: "invalid_scope",
+          hasRun: true,
+          hasSession: true,
+          itemCount: 0,
+        },
+        expected: {
+          visible: true,
+          kind: "invalid-scope",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: { mode: "active", hasConversation: false, itemCount: 0 },
+        expected: {
+          visible: true,
+          kind: "active-start",
+          action: "new-conversation",
+          readOnly: false,
+        },
+      },
+      {
+        input: { mode: "active", hasConversation: true, itemCount: 0 },
+        expected: {
+          visible: true,
+          kind: "active-ready",
+          action: null,
+          readOnly: false,
+        },
+      },
+      {
+        input: { mode: "archive", hasRun: false, itemCount: 0 },
+        expected: {
+          visible: true,
+          kind: "archive-select-run",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: { mode: "archive", hasRun: true, hasSession: false, itemCount: 0 },
+        expected: {
+          visible: true,
+          kind: "archive-select-session",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: {
+          mode: "archive",
+          hasRun: true,
+          hasSession: true,
+          loading: true,
+          itemCount: 0,
+        },
+        expected: {
+          visible: true,
+          kind: "archive-loading",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: {
+          mode: "archive",
+          hasRun: true,
+          hasSession: true,
+          loading: false,
+          itemCount: -1,
+        },
+        expected: {
+          visible: true,
+          kind: "archive-empty",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: { mode: "archive", hasRun: true, hasSession: true, itemCount: 2 },
+        expected: {
+          visible: false,
+          kind: "hidden",
+          action: null,
+          readOnly: true,
+        },
+      },
+      {
+        input: { mode: "active", hasConversation: true, itemCount: "invalid" },
+        expected: {
+          visible: true,
+          kind: "active-ready",
+          action: null,
+          readOnly: false,
+        },
+      },
+    ];
+
+    for (const { input, expected } of cases) {
+      assert.deepEqual(conversationEmptyStateView(input), expected);
+    }
+    assert.deepEqual(conversationEmptyStateView({
+      mode: "active",
+      hasConversation: true,
+      itemCount: 1,
+    }), {
+      visible: false,
+      kind: "hidden",
+      action: null,
+      readOnly: false,
+    });
+    assert.deepEqual(conversationEmptyStateView(), {
+      visible: true,
+      kind: "active-start",
+      action: "new-conversation",
+      readOnly: false,
     });
   });
 });

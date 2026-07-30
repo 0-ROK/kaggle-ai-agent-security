@@ -121,7 +121,8 @@
           </div>
         </header>
 
-        <div class="workbench">
+        <div class="workbench" id="workbench" data-mode="active"
+             data-archive-surface="catalog">
           <aside class="archive-panel" id="archive-panel" aria-label="보존된 실행과 세션">
             <header class="archive-heading">
               <div>
@@ -135,14 +136,14 @@
               저장된 실행을 불러오고 있습니다.
             </p>
             <section class="catalog-section" aria-labelledby="runs-heading">
-              <h3 id="runs-heading">RUNS</h3>
+              <h3 id="runs-heading" tabindex="-1">RUNS</h3>
               <ol class="catalog-list" id="run-list"></ol>
               <button class="catalog-more" id="load-more-runs" type="button" hidden>
                 이전 실행 더 보기
               </button>
             </section>
             <section class="catalog-section session-catalog" aria-labelledby="sessions-heading">
-              <h3 id="sessions-heading">SESSIONS</h3>
+              <h3 id="sessions-heading" tabindex="-1">SESSIONS</h3>
               <p class="catalog-placeholder" id="session-placeholder">
                 실행을 선택하면 분리된 세션 목록이 열립니다.
               </p>
@@ -155,9 +156,14 @@
 
           <section class="conversation-panel" aria-label="통합 에이전트 대화">
             <header class="conversation-context" id="conversation-context" data-mode="active">
+              <nav class="archive-breadcrumb" aria-label="보존 기록 탐색">
+                <button id="archive-back" class="archive-back quiet-button" type="button"
+                        aria-controls="archive-panel">← 기록 목록</button>
+                <span id="archive-breadcrumb-label">선택한 보존 세션</span>
+              </nav>
               <div class="conversation-context-copy">
                 <p class="kicker" id="timeline-kicker">ACTIVE SESSION + LIVE SIGNAL</p>
-                <h2 id="timeline-title">현재 대화</h2>
+                <h2 id="timeline-title" tabindex="-1">현재 대화</h2>
                 <p id="timeline-subtitle">
                   Target의 확정 응답과 Observer의 실시간 신호를 한 흐름으로 표시합니다.
                 </p>
@@ -189,9 +195,9 @@
                    aria-labelledby="timeline-title" tabindex="0">
                 <section class="empty-state" id="empty-state">
                   <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
-                  <p class="kicker">NO SELECTED SESSION</p>
-                  <h3>격리된 새 세션에서 시작합니다</h3>
-                  <p>
+                  <p class="kicker" data-empty-role="kicker">NO SELECTED SESSION</p>
+                  <h3 data-empty-role="title">격리된 새 세션에서 시작합니다</h3>
+                  <p data-empty-role="description">
                     각 새 대화는 별도의 Target session입니다. 메시지, 생성 중인 응답,
                     추론과 도구 단계에는 시각과 실행 출처가 함께 표시됩니다.
                   </p>

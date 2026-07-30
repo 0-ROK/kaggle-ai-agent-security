@@ -66,6 +66,8 @@ import {
   startContinuationPrefixScan,
 } from "/conversation-timeline.js";
 import {
+  archiveSurfaceTransition,
+  conversationEmptyStateView,
   detailDrawerTransition,
   handoffDrawerAutoOpen,
 } from "/operator-view-state.js";
@@ -122,6 +124,14 @@ const emptyContinuationPrefix = () => ({
   windowState: "none",
   error: "",
 });
+const emptyConversationViewport = () => ({
+  scopeKey: "",
+  itemKeys: [],
+  itemRevisions: [],
+  unseenKeys: [],
+  followLatest: true,
+  unseenCount: 0,
+});
 
 const state = {
   authEpoch: 0,
@@ -139,18 +149,23 @@ const state = {
   sending: false,
   continuing: false,
   continuationAttempt: null,
+  archiveSurface: "catalog",
+  archiveCatalogScrollTop: 0,
   archive: emptyArchive(),
   continuationPrefix: emptyContinuationPrefix(),
   conversationRows: new Map(),
   conversationRevisions: new Map(),
   conversationAnnouncementKey: "",
-  conversationViewport: {
-    scopeKey: "",
-    itemKeys: [],
-    itemRevisions: [],
-    unseenKeys: [],
-    followLatest: true,
-    unseenCount: 0,
+  conversationViewport: emptyConversationViewport(),
+  conversationModeViewports: {
+    active: {
+      viewport: emptyConversationViewport(),
+      anchor: null,
+    },
+    archive: {
+      viewport: emptyConversationViewport(),
+      anchor: null,
+    },
   },
   conversationResizeAnchor: null,
   conversationResizeFrame: null,
@@ -222,6 +237,7 @@ const elements = {
   activeMode: $("#active-mode"),
   archiveMode: $("#archive-mode"),
   newConversation: $("#new-conversation"),
+  workbench: $("#workbench"),
   archivePanel: $("#archive-panel"),
   refreshArchive: $("#refresh-archive"),
   archiveStatus: $("#archive-status"),
@@ -233,6 +249,8 @@ const elements = {
   sessionList: $("#session-list"),
   loadMoreSessions: $("#load-more-sessions"),
   conversationContext: $("#conversation-context"),
+  archiveBack: $("#archive-back"),
+  archiveBreadcrumbLabel: $("#archive-breadcrumb-label"),
   timelineKicker: $("#timeline-kicker"),
   timelineTitle: $("#timeline-title"),
   timelineSubtitle: $("#timeline-subtitle"),
@@ -287,6 +305,10 @@ const elements = {
   toast: $("#toast"),
 };
 elements.loginSubmit = elements.loginForm.querySelector('button[type="submit"]');
+elements.emptyFields = Object.fromEntries(
+  [...elements.emptyState.querySelectorAll("[data-empty-role]")]
+    .map((field) => [field.dataset.emptyRole, field]),
+);
 elements.handoffCompactFields = Object.fromEntries(
   [...elements.modelHandoff.querySelectorAll("[data-handoff-compact]")]
     .map((field) => [field.dataset.handoffCompact, field]),
@@ -322,6 +344,7 @@ elements.handoffHistoryLabels = Object.fromEntries(
   [...elements.handoffDetailPanel.querySelectorAll("[data-handoff-history-label]")]
     .map((field) => [field.dataset.handoffHistoryLabel, field]),
 );
+elements.conversationPanel = elements.workbench.querySelector(".conversation-panel");
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -534,18 +557,27 @@ function showLogin(message = "") {
   state.conversation = null;
   state.modelControl = emptyModelControl();
   resetHandoffTimeline();
+  state.mode = "active";
   state.archive = emptyArchive();
+  state.archiveSurface = "catalog";
+  state.archiveCatalogScrollTop = 0;
+  syncWorkspaceViewState();
+  elements.activeMode.setAttribute("aria-pressed", "true");
+  elements.archiveMode.setAttribute("aria-pressed", "false");
   state.continuationPrefix = emptyContinuationPrefix();
   state.conversationRows.clear();
   state.conversationRevisions.clear();
   state.conversationAnnouncementKey = "";
-  state.conversationViewport = {
-    scopeKey: "",
-    itemKeys: [],
-    itemRevisions: [],
-    unseenKeys: [],
-    followLatest: true,
-    unseenCount: 0,
+  state.conversationViewport = emptyConversationViewport();
+  state.conversationModeViewports = {
+    active: {
+      viewport: emptyConversationViewport(),
+      anchor: null,
+    },
+    archive: {
+      viewport: emptyConversationViewport(),
+      anchor: null,
+    },
   };
   state.conversationResizeAnchor = null;
   if (state.conversationResizeFrame !== null) {
@@ -944,6 +976,9 @@ function currentTimelineProjection() {
     archiveRecords: archive ? state.archive.records : [],
     liveRecords: archive ? [] : state.live.records,
     conversation: archive ? null : state.conversation,
+    allowEmptySelection: archive
+      ? state.archive.selectedSession === null
+      : state.conversation === null,
     lineage,
     targetAvailable: state.modelControl.targetAvailable,
     resumeConfigured: state.capabilities?.archive?.continuation === true,
@@ -1252,6 +1287,10 @@ function isNearConversationBottom() {
   return remaining <= CONVERSATION_BOTTOM_THRESHOLD_PX;
 }
 
+function conversationViewportIsVisible() {
+  return elements.conversationViewport.getClientRects().length > 0;
+}
+
 function rememberConversationResizeAnchor() {
   state.conversationResizeAnchor = state.conversationViewport.followLatest
     ? null
@@ -1264,7 +1303,11 @@ function scheduleConversationResizeRestore() {
   const frame = window.requestAnimationFrame(() => {
     if (state.conversationResizeFrame !== frame) return;
     state.conversationResizeFrame = null;
-    if (!authEpochCurrent() || elements.workspace.hidden) return;
+    if (
+      !authEpochCurrent()
+      || elements.workspace.hidden
+      || elements.conversationViewport.getClientRects().length === 0
+    ) return;
     if (state.conversationViewport.followLatest) {
       elements.conversationScroll.scrollTop = elements.conversationScroll.scrollHeight;
     } else {
@@ -1352,6 +1395,9 @@ function renderTimelineContext(projection) {
   elements.timelineTitle.textContent = archive
     ? session ? `세션 · ${sessionId(session) || "id 미기록"}` : "세션을 선택하세요"
     : conversation ? `대화 · seed ${conversation.seed}` : "현재 대화";
+  elements.archiveBreadcrumbLabel.textContent = session
+    ? `${runId(run) || "run id 미기록"} / ${sessionId(session) || "session id 미기록"}`
+    : "선택한 보존 세션";
   elements.timelineSubtitle.textContent = archive
     ? run
       ? `run ${runId(run) || "id 미기록"} · 원본을 수정하지 않는 저장 snapshot`
@@ -1375,6 +1421,9 @@ function renderTimelineContext(projection) {
     : continuationAction.reason
       || projection.capability.reason
       || state.continuationPrefix.error
+      || (!conversation
+        ? "새 대화를 시작하면 격리된 Target 세션이 만들어집니다."
+        : "")
       || (state.continuationPrefix.loading
         ? "이전 보존 대화를 읽기 전용 prefix로 불러오고 있습니다."
         : "메시지와 실행 신호는 정확한 scope와 공개 상관관계로만 합쳐집니다.");
@@ -1447,18 +1496,75 @@ function renderTimelineContext(projection) {
   elements.conversationState.dataset.state = displayState;
 }
 
-function renderConversation() {
-  const projection = currentTimelineProjection();
-  renderTimelineContext(projection);
-  elements.emptyState.hidden = state.mode === "archive" || Boolean(state.conversation);
-  elements.retryRow.hidden = state.retry === null || state.mode === "archive";
-  if (state.retry) elements.retryMessage.textContent = state.retry.message;
-  const nearBottom = isNearConversationBottom();
-  const anchor = nearBottom
-    ? { key: null, offset: 0 }
-    : captureConversationAnchor(elements.conversationScroll, elements.messageList)
-      || { key: null, offset: 0 };
+function renderConversationEmptyState(projection) {
+  const view = conversationEmptyStateView({
+    mode: state.mode,
+    capabilityState: projection.capability.state,
+    hasConversation: Boolean(state.conversation),
+    hasRun: Boolean(state.archive.selectedRun),
+    hasSession: Boolean(state.archive.selectedSession),
+    loading: state.archive.eventsLoading,
+    itemCount: projection.items.length,
+  });
+  const copy = {
+    "active-start": {
+      kicker: "NO ACTIVE SESSION",
+      title: "격리된 새 세션에서 시작합니다",
+      description: "새 대화는 별도의 Target session으로 생성되며 실행 출처와 시각이 함께 기록됩니다.",
+    },
+    "active-ready": {
+      kicker: "SESSION READY",
+      title: "첫 메시지를 보내세요",
+      description: "이 세션의 확정 응답과 실시간 실행 신호가 같은 시간선에 표시됩니다.",
+    },
+    "archive-select-run": {
+      kicker: "PERSISTED ARCHIVE",
+      title: "실행 기록을 선택하세요",
+      description: "보존된 원본을 수정하지 않고 실행과 세션을 단계적으로 탐색합니다.",
+    },
+    "archive-select-session": {
+      kicker: "SELECT A SESSION",
+      title: "세션을 선택하세요",
+      description: "선택한 실행에 속한 각 세션은 서로 분리된 읽기 전용 기록입니다.",
+    },
+    "archive-loading": {
+      kicker: "LOADING SNAPSHOT",
+      title: "보존 기록을 불러오고 있습니다",
+      description: "인증된 snapshot과 이벤트 경계를 확인하는 동안 원본은 변경되지 않습니다.",
+    },
+    "archive-empty": {
+      kicker: "EMPTY SNAPSHOT",
+      title: "표시할 대화 기록이 없습니다",
+      description: "선택한 세션에 보존된 메시지나 도구 단계가 아직 없습니다.",
+    },
+    "invalid-scope": {
+      kicker: "INVALID SCOPE",
+      title: "대화 범위를 확인할 수 없습니다",
+      description: "선택한 실행과 세션 식별자가 올바르지 않아 기록을 표시하지 않습니다.",
+    },
+  }[view.kind];
+  elements.emptyState.hidden = !view.visible;
+  elements.emptyState.dataset.kind = view.kind;
+  elements.emptyState.dataset.readOnly = String(view.readOnly);
+  elements.emptyNewConversation.hidden = view.action !== "new-conversation";
+  if (!copy) return;
+  elements.emptyFields.kicker.textContent = copy.kicker;
+  elements.emptyFields.title.textContent = copy.title;
+  elements.emptyFields.description.textContent = copy.description;
+}
+
+function syncConversationViewport(projection, { restoreModeViewport = false } = {}) {
   reconcileConversationRows(projection);
+  if (!conversationViewportIsVisible()) return;
+  const nearBottom = restoreModeViewport
+    ? state.conversationViewport.followLatest
+    : isNearConversationBottom();
+  const anchor = restoreModeViewport
+    ? state.conversationResizeAnchor || { key: null, offset: 0 }
+    : nearBottom
+      ? { key: null, offset: 0 }
+      : captureConversationAnchor(elements.conversationScroll, elements.messageList)
+        || { key: null, offset: 0 };
   state.conversationViewport = nextConversationViewport(state.conversationViewport, {
     scopeKey: projection.scopeKey,
     itemKeys: projection.itemKeys,
@@ -1480,6 +1586,15 @@ function renderConversation() {
   }
   rememberConversationResizeAnchor();
   renderConversationLatest();
+}
+
+function renderConversation({ restoreModeViewport = false } = {}) {
+  const projection = currentTimelineProjection();
+  renderTimelineContext(projection);
+  renderConversationEmptyState(projection);
+  elements.retryRow.hidden = state.retry === null || state.mode === "archive";
+  if (state.retry) elements.retryMessage.textContent = state.retry.message;
+  syncConversationViewport(projection, { restoreModeViewport });
   announceConversationState(projection);
 
   const ready = projection.capability.canSend && conversationCanSend();
@@ -1648,11 +1763,12 @@ function sessionTime(session) {
   );
 }
 
-function catalogButton(primary, secondary, selected, onClick) {
+function catalogButton(primary, secondary, selected, onClick, sessionIdentity = null) {
   const item = createElement("li", "catalog-item");
   const button = createElement("button");
   button.type = "button";
   button.setAttribute("aria-current", String(selected));
+  if (sessionIdentity !== null) button.dataset.sessionId = sessionIdentity;
   button.append(createElement("strong", "", primary), createElement("span", "", secondary));
   button.addEventListener("click", onClick);
   item.append(button);
@@ -1695,9 +1811,18 @@ function renderSessionCatalog() {
       `${timestamp.text} · 기록 ${count}`,
       session === state.archive.selectedSession,
       () => selectSession(session),
+      id,
     ));
   }
   elements.loadMoreSessions.hidden = state.archive.nextSessionCursor === null;
+}
+
+function selectedSessionButton() {
+  return [...elements.sessionList.querySelectorAll("button")].find(
+    (button) => (
+      button.dataset.sessionId === sessionId(state.archive.selectedSession)
+    ),
+  ) || null;
 }
 
 function normalizeArchiveRecord(value) {
@@ -1760,6 +1885,7 @@ function selectRun(run) {
   state.archive.snapshotError = "";
   state.archive.continuationEligibility = emptyContinuationEligibility();
   setMode("archive");
+  applyArchiveSurface({ type: "select-run" });
   renderRunCatalog();
   renderSessionCatalog();
   renderConversation();
@@ -1801,6 +1927,17 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
 }
 
 function selectSession(session) {
+  state.archiveCatalogScrollTop = elements.archivePanel.scrollTop;
+  const selectedSessionUnchanged = (
+    Boolean(sessionId(session))
+    && sessionId(session) === sessionId(state.archive.selectedSession)
+  );
+  if (selectedSessionUnchanged) {
+    renderSessionCatalog();
+    applyArchiveSurface({ type: "select-session" });
+    renderConversation({ restoreModeViewport: true });
+    return;
+  }
   state.archive.epoch += 1;
   const epoch = state.archive.epoch;
   state.archive.selectedSession = session;
@@ -1813,6 +1950,7 @@ function selectSession(session) {
   state.archive.snapshotError = "";
   state.archive.continuationEligibility = emptyContinuationEligibility();
   renderSessionCatalog();
+  applyArchiveSurface({ type: "select-session" });
   elements.continueStatus.textContent = "";
   renderConversation();
   return loadEvents({ epoch });
@@ -2132,13 +2270,107 @@ function resetArchiveAndReload() {
   return loadRuns();
 }
 
+function saveConversationModeViewport() {
+  if (conversationViewportIsVisible()) rememberConversationResizeAnchor();
+  state.conversationModeViewports[state.mode] = {
+    viewport: {
+      ...state.conversationViewport,
+      itemKeys: [...state.conversationViewport.itemKeys],
+      itemRevisions: [...state.conversationViewport.itemRevisions],
+      unseenKeys: [...state.conversationViewport.unseenKeys],
+    },
+    anchor: state.conversationResizeAnchor,
+  };
+}
+
+function restoreConversationModeViewport(mode) {
+  const saved = state.conversationModeViewports[mode];
+  state.conversationViewport = {
+    ...saved.viewport,
+    itemKeys: [...saved.viewport.itemKeys],
+    itemRevisions: [...saved.viewport.itemRevisions],
+    unseenKeys: [...saved.viewport.unseenKeys],
+  };
+  state.conversationResizeAnchor = saved.anchor;
+}
+
+function syncWorkspaceViewState() {
+  elements.workbench.dataset.mode = state.mode;
+  elements.workbench.dataset.archiveSurface = state.archiveSurface;
+}
+
+function scheduleArchiveFocus(focus) {
+  if (!window.matchMedia("(max-width: 980px)").matches || focus === null) return;
+  const authEpochCurrent = captureAuthEpoch();
+  window.requestAnimationFrame(() => {
+    if (!authEpochCurrent() || state.mode !== "archive") return;
+    let target = null;
+    if (focus === "runs-heading") target = elements.runsHeading;
+    else if (focus === "sessions-heading") target = elements.sessionsHeading;
+    else if (focus === "timeline-title") target = elements.timelineTitle;
+    else if (focus === "selected-session") {
+      elements.archivePanel.scrollTop = state.archiveCatalogScrollTop;
+      target = selectedSessionButton() || elements.sessionsHeading;
+    }
+    if (target?.getClientRects().length > 0) {
+      target.focus({ preventScroll: true });
+    }
+  });
+}
+
+function applyArchiveSurface(action, { focus = true } = {}) {
+  const view = archiveSurfaceTransition(state.archiveSurface, action);
+  state.archiveSurface = view.surface;
+  syncWorkspaceViewState();
+  if (focus) scheduleArchiveFocus(view.focus);
+}
+
+function returnToArchiveCatalog() {
+  saveConversationModeViewport();
+  applyArchiveSurface({ type: "back" });
+}
+
 function setMode(mode) {
-  state.mode = mode === "archive" ? "archive" : "active";
+  const nextMode = mode === "archive" ? "archive" : "active";
+  const modeChanged = nextMode !== state.mode;
+  if (modeChanged) {
+    saveConversationModeViewport();
+    state.mode = nextMode;
+    restoreConversationModeViewport(nextMode);
+  }
   const archive = state.mode === "archive";
   elements.activeMode.setAttribute("aria-pressed", String(!archive));
   elements.archiveMode.setAttribute("aria-pressed", String(archive));
   elements.continueStatus.textContent = "";
-  renderConversation();
+  if (archive) applyArchiveSurface({ type: "enter-archive" });
+  else syncWorkspaceViewState();
+  renderConversation({ restoreModeViewport: modeChanged });
+}
+
+function handleWorkspaceBreakpoint(event) {
+  applyArchiveSurface({ type: "resize" }, { focus: false });
+  if (!event.matches) return;
+  const activeElement = document.activeElement;
+  if (state.mode === "active" && elements.archivePanel.contains(activeElement)) {
+    const authEpochCurrent = captureAuthEpoch();
+    window.requestAnimationFrame(() => {
+      if (authEpochCurrent() && state.mode === "active") {
+        elements.timelineTitle.focus({ preventScroll: true });
+      }
+    });
+  } else if (
+    state.mode === "archive"
+    && state.archiveSurface === "catalog"
+    && elements.conversationPanel.contains(activeElement)
+  ) {
+    scheduleArchiveFocus("runs-heading");
+  } else if (
+    state.mode === "archive"
+    && state.archiveSurface === "transcript"
+    && elements.archivePanel.contains(activeElement)
+  ) {
+    scheduleArchiveFocus("timeline-title");
+  }
 }
 
 function profileLabel(id) {
@@ -3121,6 +3353,7 @@ elements.logout.addEventListener("click", async () => {
 
 elements.activeMode.addEventListener("click", () => setMode("active"));
 elements.archiveMode.addEventListener("click", () => setMode("archive"));
+elements.archiveBack.addEventListener("click", returnToArchiveCatalog);
 elements.refreshArchive.addEventListener("click", () => {
   void resetArchiveAndReload();
 });
@@ -3235,6 +3468,12 @@ elements.detailDrawer.addEventListener("cancel", (event) => {
   event.preventDefault();
   closeDrawer();
 });
+elements.detailDrawer.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeDrawer();
+});
 elements.detailDrawer.addEventListener("click", (event) => {
   const bounds = elements.detailDrawer.getBoundingClientRect();
   const outsidePanel = (
@@ -3268,6 +3507,8 @@ const conversationResizeObserver = new ResizeObserver(
 );
 conversationResizeObserver.observe(elements.conversationViewport);
 conversationResizeObserver.observe(elements.composer);
+const narrowWorkspaceMedia = window.matchMedia("(max-width: 980px)");
+narrowWorkspaceMedia.addEventListener("change", handleWorkspaceBreakpoint);
 
 setMode("active");
 updateCharacterCount();

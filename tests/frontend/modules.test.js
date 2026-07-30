@@ -152,6 +152,11 @@ describe("console module census", () => {
       "function renderConversation(",
       "function scrollConversation(",
     );
+    const viewportSync = sourceBetween(
+      controller,
+      "function syncConversationViewport(",
+      "function renderConversation(",
+    );
     const toolRenderer = sourceBetween(
       controller,
       "function renderTimelineTool(",
@@ -167,9 +172,10 @@ describe("console module census", () => {
     assert.match(toolRenderer, /timelineToolPresentation\(tool\)/);
     assert.doesNotMatch(toolRenderer, /guardrail && !allowed/);
     assert.match(timeline, /currentTimelineProjection\(/);
-    assert.match(timeline, /reconcileConversationRows\(/);
+    assert.match(timeline, /syncConversationViewport\(/);
+    assert.match(viewportSync, /reconcileConversationRows\(/);
     assert.match(controller, /reconcileKeyedConversationRows\(/);
-    assert.match(timeline, /nextConversationViewport\(/);
+    assert.match(viewportSync, /nextConversationViewport\(/);
     assert.doesNotMatch(timeline, /messageList\.replaceChildren/);
     assert.doesNotMatch(timeline, /archiveMessageList/);
     assert.doesNotMatch(controller, /function renderLive\(/);
@@ -236,12 +242,12 @@ describe("console module census", () => {
     assert.match(controller, /new ResizeObserver\(/);
     assert.ok(
       conversation.indexOf("renderTimelineContext(projection)")
-        < conversation.indexOf("isNearConversationBottom()"),
+        < conversation.indexOf("syncConversationViewport(projection"),
       "layout visibility must settle before measuring the conversation scrollport",
     );
     assert.ok(
       conversation.indexOf("elements.retryRow.hidden")
-        < conversation.indexOf("isNearConversationBottom()"),
+        < conversation.indexOf("syncConversationViewport(projection"),
       "retry height must settle before measuring the conversation scrollport",
     );
 
@@ -266,6 +272,12 @@ describe("console module census", () => {
     assert.match(
       styles,
       /\.archive-panel\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*auto[^}]*overscroll-behavior:\s*contain[^}]*scrollbar-gutter:\s*stable/s,
+    );
+    assert.match(styles, /\.message-list\s*\{[^}]*min-width:\s*0[^}]*width:\s*100%/s);
+    assert.match(styles, /\.message\s*\{[^}]*min-width:\s*0/s);
+    assert.match(
+      styles,
+      /\.message-meta\s*>\s*span\s*\{[^}]*overflow-wrap:\s*anywhere/s,
     );
     assert.match(styles, /\.conversation-latest\s*\{[^}]*bottom:\s*12px/s);
     assert.doesNotMatch(styles, /calc\(100vh - 360px\)/);
@@ -343,6 +355,10 @@ describe("console module census", () => {
     assert.doesNotMatch(drawerHelpers, /handoffViewport\s*=\s*\{/);
     assert.match(
       controller,
+      /elements\.detailDrawer\.addEventListener\("keydown",[\s\S]*event\.key !== "Escape"[\s\S]*event\.preventDefault\(\)[\s\S]*closeDrawer\(\)/,
+    );
+    assert.match(
+      controller,
       /closeDrawer\(\{\s*restoreFocus:\s*false\s*\}\)/,
     );
     assert.match(controller, /createElement\("time",/);
@@ -350,6 +366,204 @@ describe("console module census", () => {
     assert.match(styles, /\.handoff-bar\s*\{[^}]*height:/s);
     assert.match(styles, /\.side-drawer\[open\]\s*\{[^}]*display:\s*grid/s);
     assert.match(styles, /\.drawer-panel\s*\{[^}]*overflow:\s*auto/s);
+  });
+
+  it("uses one narrow archive surface without mutating its persisted selection", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const narrowStyles = sourceBetween(
+      styles,
+      "@media (max-width: 980px)",
+      "@media (max-width: 640px)",
+    );
+    const mobileStyles = sourceBetween(
+      styles,
+      "@media (max-width: 640px)",
+      "@media (max-height: 600px)",
+    );
+    const shortViewportStyles = sourceBetween(
+      styles,
+      "@media (max-height: 600px)",
+      "@media (prefers-reduced-motion: reduce)",
+    );
+    const setMode = sourceBetween(
+      controller,
+      "function setMode(",
+      "function profileLabel(",
+    );
+    const selectRun = sourceBetween(
+      controller,
+      "function selectRun(",
+      "async function loadSessions(",
+    );
+    const selectSession = sourceBetween(
+      controller,
+      "function selectSession(",
+      "async function loadContinuationEligibility(",
+    );
+    const back = sourceBetween(
+      controller,
+      "function returnToArchiveCatalog(",
+      "function profileLabel(",
+    );
+    const emptyRenderer = sourceBetween(
+      controller,
+      "function renderConversationEmptyState(",
+      "function renderConversation(",
+    );
+    const viewportSync = sourceBetween(
+      controller,
+      "function syncConversationViewport(",
+      "function renderConversation(",
+    );
+
+    assert.match(
+      markup,
+      /class="workbench"[^>]*id="workbench"[^>]*data-mode="active"[^>]*data-archive-surface="catalog"/,
+    );
+    assert.match(
+      markup,
+      /id="archive-back"[^>]*class="[^"]*\barchive-back\b[^"]*"/,
+    );
+    assert.match(markup, /id="timeline-title"[^>]*tabindex="-1"/);
+    assert.match(markup, /id="runs-heading"[^>]*tabindex="-1"/);
+    assert.match(markup, /id="sessions-heading"[^>]*tabindex="-1"/);
+    assert.match(markup, /data-empty-role="title"/);
+    assert.match(markup, /data-empty-role="description"/);
+    assert.doesNotMatch(
+      markup.match(/<section class="empty-state"[\s\S]*?<\/section>/)?.[0] || "",
+      /aria-live/,
+    );
+
+    assert.match(
+      narrowStyles,
+      /\.workbench\[data-mode="active"\]\s+\.archive-panel\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      narrowStyles,
+      /\.workbench\[data-mode="archive"\]\[data-archive-surface="catalog"\]\s+\.conversation-panel\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      narrowStyles,
+      /\.workbench\[data-mode="archive"\]\[data-archive-surface="transcript"\]\s+\.archive-panel\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      narrowStyles,
+      /\.handoff-control\s+label\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(styles, /select:focus-visible/);
+    assert.match(styles, /\.handoff-milestones\s*\{[^}]*grid-template-columns:\s*repeat\(2,/s);
+    assert.match(mobileStyles, /\.topbar\s*\{[^}]*flex-wrap:\s*nowrap/s);
+    assert.match(
+      mobileStyles,
+      /\.identity-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,[^;]+auto/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.identity-grid\s+\.detail-button\s*\{[^}]*grid-column:\s*3/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.conversation-context\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.conversation-context-copy\s*>\s*p:last-child\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.conversation-context\[data-mode="archive"\]\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.conversation-context\[data-mode="archive"\]\s+\.conversation-context-copy\s*\{[^}]*clip-path:\s*inset\(50%\)/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.handoff-bar\s*\{[^}]*height:\s*72px/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.handoff-heading,[\s\S]*\.handoff-compact-meta\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /#handoff-status\s*\{[^}]*clip-path:\s*inset\(50%\)/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.target-title-line,[\s\S]*\.identity-grid\s*>\s*span\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.identity-grid\s+\.detail-button\s*\{[^}]*display:\s*inline-flex/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.timeline-identity,[\s\S]*\.timeline-notice,[\s\S]*\.composer-status\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      shortViewportStyles,
+      /\.composer\s+textarea\s*\{[^}]*min-height:\s*44px/s,
+    );
+    assert.match(styles, /\.archive-back\s*\{[^}]*white-space:\s*nowrap/s);
+    const undersizedFontDeclarations = [
+      ...styles.matchAll(/\bfont(?:-size)?\s*:\s*([^;]+);/g),
+    ].filter(([, value]) => {
+      const size = value.match(/(?:^|\s)(\d+)px(?:\/|\s|$)/)?.[1];
+      return size !== undefined && Number(size) < 11;
+    });
+    assert.deepEqual(
+      undersizedFontDeclarations.map((match) => match[0]),
+      [],
+      "supplementary Operator text must remain at least 11px",
+    );
+
+    assert.match(controller, /archiveSurfaceTransition\(/);
+    assert.match(controller, /conversationEmptyStateView\(/);
+    assert.match(setMode, /type:\s*"enter-archive"/);
+    assert.match(selectRun, /type:\s*"select-run"/);
+    assert.match(selectSession, /type:\s*"select-session"/);
+    assert.match(selectSession, /archiveCatalogScrollTop = elements\.archivePanel\.scrollTop/);
+    assert.match(selectSession, /selectedSessionUnchanged/);
+    assert.match(selectSession, /renderConversation\(\{\s*restoreModeViewport:\s*true\s*\}\)/);
+    assert.ok(
+      selectSession.indexOf("selectedSessionUnchanged")
+        < selectSession.indexOf("state.archive.epoch += 1"),
+    );
+    assert.match(back, /type:\s*"back"/);
+    assert.match(back, /saveConversationModeViewport\(\)/);
+    assert.ok(
+      back.indexOf("saveConversationModeViewport()")
+        < back.indexOf('type: "back"'),
+    );
+    assert.doesNotMatch(back, /archive\.epoch/);
+    assert.doesNotMatch(back, /selectedRun|selectedSession|snapshot/);
+    assert.doesNotMatch(back, /loadRuns|loadSessions|loadEvents|request\(/);
+    assert.match(
+      controller,
+      /button\.dataset\.sessionId === sessionId\(state\.archive\.selectedSession\)/,
+    );
+    assert.doesNotMatch(controller, /querySelector\([^)]*sessionId/);
+    assert.match(emptyRenderer, /capabilityState:\s*projection\.capability\.state/);
+    assert.match(emptyRenderer, /"invalid-scope"/);
+    assert.match(emptyRenderer, /elements\.emptyNewConversation\.hidden = view\.action !== "new-conversation"/);
+    assert.match(controller, /allowEmptySelection:/);
+    assert.match(controller, /conversationModeViewports/);
+    assert.match(viewportSync, /reconcileConversationRows\(projection\)/);
+    assert.match(viewportSync, /if\s*\(!conversationViewportIsVisible\(\)\)\s*return/);
+    assert.ok(
+      viewportSync.indexOf("if (!conversationViewportIsVisible()) return")
+        < viewportSync.indexOf("isNearConversationBottom()"),
+    );
+    assert.match(
+      controller,
+      /elements\.conversationViewport\.getClientRects\(\)\.length === 0/,
+    );
   });
 
   it("continues only an eligible exact archive scope behind the auth epoch", async () => {
