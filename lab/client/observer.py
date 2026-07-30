@@ -9,6 +9,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 
+from lab.shared.archive_snapshot import decode_archive_snapshot_envelope
 from lab.shared.continuation import validate_continuation_transcript
 from lab.shared.httpclient import (
     build_local_opener,
@@ -58,6 +59,14 @@ def _archive_event_cursor(value: int | str) -> int | str:
         return _cursor(value)
     if type(value) is not str or not value or len(value) > 1_024 or not value.isascii():
         raise ValueError("after must be a numeric or opaque archive event cursor")
+    return value
+
+
+def _archive_snapshot(value: Any) -> str:
+    try:
+        decode_archive_snapshot_envelope(value)
+    except ValueError as exc:
+        raise ValueError("snapshot must be an opaque archive snapshot token") from exc
     return value
 
 
@@ -474,17 +483,24 @@ class ObserverReaderClient:
 class ObserverArchiveClient(ObserverReaderClient):
     """Read bounded run/session catalogs with a dedicated archive credential."""
 
-    def continuation(self, run_id: str, session_id: str) -> dict[str, Any]:
+    def continuation(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot: str | None = None,
+    ) -> dict[str, Any]:
         """Fetch one sealed transcript projection for a new continuation."""
 
         run_id = _scope_identifier(run_id, name="run_id")
         session_id = _scope_identifier(session_id, name="session_id")
-        query = urllib.parse.urlencode(
-            {
-                "run_id": run_id,
-                "session_id": session_id,
-            }
-        )
+        values = {
+            "run_id": run_id,
+            "session_id": session_id,
+        }
+        if snapshot is not None:
+            values["snapshot"] = _archive_snapshot(snapshot)
+        query = urllib.parse.urlencode(values)
         response = self._request_json(f"/v1/read/archive/continuation?{query}")
         try:
             transcript = validate_continuation_transcript(response)
@@ -574,7 +590,10 @@ class ObserverArchiveClient(ObserverReaderClient):
             values["session_id"] = session_id
         query = urllib.parse.urlencode(values)
         response = self._request_json(f"/v1/read/archive/events?{query}")
-        if set(response) != {"events", "next_cursor"} or type(response["events"]) is not list:
+        if (
+            set(response) != {"events", "next_cursor", "snapshot"}
+            or type(response["events"]) is not list
+        ):
             raise _reader_error(
                 502,
                 "invalid_observer_response",
@@ -612,7 +631,19 @@ class ObserverArchiveClient(ObserverReaderClient):
                 "invalid_observer_response",
                 "observer archive returned an invalid event cursor",
             )
-        return {"events": events, "next_cursor": next_cursor}
+        try:
+            snapshot = _archive_snapshot(response["snapshot"])
+        except ValueError as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid snapshot token",
+            ) from exc
+        return {
+            "events": events,
+            "next_cursor": next_cursor,
+            "snapshot": snapshot,
+        }
 
     @staticmethod
     def _validate_run_summary(value: Any) -> dict[str, Any]:

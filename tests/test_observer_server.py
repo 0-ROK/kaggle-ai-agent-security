@@ -646,6 +646,132 @@ def test_archive_continuation_distinguishes_missing_and_ineligible_sources(obser
         assert json.load(rejected.value)["error"]["code"] == code
 
 
+def test_archive_continuation_can_be_pinned_to_an_event_page_snapshot(observer) -> None:
+    url, _server = observer
+    run_id = "run_snapshot_continuation"
+    session_id = "session_snapshot_continuation"
+    first_context = TelemetryContext(
+        session_id=session_id,
+        interaction_id="interaction_first",
+    )
+    first_events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=1,
+            kind=TARGET_MANIFEST_KIND,
+            payload={"schema_version": 3, "backend_alias": "deterministic_rules"},
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=2,
+            kind="interaction.started",
+            payload={"user_message": "first question"},
+            context=first_context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=3,
+            kind="agent.decision_emitted",
+            payload={"type": "final_response", "text": "first answer"},
+            context=first_context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=4,
+            kind="interaction.completed",
+            payload={"result": {}},
+            context=first_context,
+        ),
+    ]
+    ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
+    archive_headers = {"Authorization": f"Bearer {ARCHIVE_TOKEN}"}
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in first_events]},
+        headers=ingest_headers,
+    ):
+        pass
+
+    event_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id, "limit": 100})
+    with _request(
+        url,
+        f"/v1/read/archive/events?{event_query}",
+        headers=archive_headers,
+    ) as response:
+        snapshot = json.load(response)["snapshot"]
+
+    second_context = TelemetryContext(
+        session_id=session_id,
+        interaction_id="interaction_second",
+    )
+    second_events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=5,
+            kind="interaction.started",
+            payload={"user_message": "later question"},
+            context=second_context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=6,
+            kind="agent.decision_emitted",
+            payload={"type": "final_response", "text": "later answer"},
+            context=second_context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=7,
+            kind="interaction.completed",
+            payload={"result": {}},
+            context=second_context,
+        ),
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in second_events]},
+        headers=ingest_headers,
+    ):
+        pass
+
+    pinned_query = urllib.parse.urlencode(
+        {
+            "run_id": run_id,
+            "session_id": session_id,
+            "snapshot": snapshot,
+        }
+    )
+    with _request(
+        url,
+        f"/v1/read/archive/continuation?{pinned_query}",
+        headers=archive_headers,
+    ) as response:
+        pinned = json.load(response)
+    assert pinned["messages"] == [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+    ]
+    assert pinned["cutoff"]["snapshot_max_event_id"] == 4
+
+    legacy_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
+    with _request(
+        url,
+        f"/v1/read/archive/continuation?{legacy_query}",
+        headers=archive_headers,
+    ) as response:
+        legacy = json.load(response)
+    assert [message["content"] for message in legacy["messages"]] == [
+        "first question",
+        "first answer",
+        "later question",
+        "later answer",
+    ]
+
+
 def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> None:
     url, _server = observer
     run_id = "run_archive_snapshot"
@@ -680,6 +806,8 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         first = json.load(response)
     assert [record["event"]["sequence"] for record in first["events"]] == [1, 2]
     assert isinstance(first["next_cursor"], str)
+    assert isinstance(first["snapshot"], str)
+    assert first["snapshot"]
 
     appended = TelemetryEvent.create(
         run_id=run_id,
@@ -713,6 +841,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         second = json.load(response)
     assert [record["event"]["sequence"] for record in second["events"]] == [3]
     assert second["next_cursor"] is None
+    assert second["snapshot"] == first["snapshot"]
 
     other_scope_query = urllib.parse.urlencode(
         {
@@ -755,6 +884,30 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         assert oversized.value.code == 400
         assert json.load(oversized.value)["error"]["code"] == "invalid_archive_query"
 
+    forged_future_cursor = _encode_archive_cursor(
+        {
+            "snapshot_max_id": 2**63 - 1,
+            "last_event_id": 1,
+            "run_id": run_id,
+            "session_id": session_id,
+        }
+    )
+    forged_future_query = urllib.parse.urlencode(
+        {
+            "run_id": run_id,
+            "session_id": session_id,
+            "after": forged_future_cursor,
+        }
+    )
+    with pytest.raises(urllib.error.HTTPError) as forged_future:
+        _request(
+            url,
+            f"/v1/read/archive/events?{forged_future_query}",
+            headers=archive_headers,
+        )
+    assert forged_future.value.code == 400
+    assert json.load(forged_future.value)["error"]["code"] == "invalid_archive_query"
+
     with _request(
         url,
         f"/v1/read/archive/events?{query.replace('limit=2', 'limit=10')}",
@@ -762,6 +915,216 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     ) as response:
         refreshed = json.load(response)
     assert [record["event"]["sequence"] for record in refreshed["events"]] == [1, 2, 3, 4]
+
+
+def test_archive_snapshot_rejects_scope_confusion_tampering_and_malformed_tokens(
+    observer,
+) -> None:
+    url, server = observer
+    run_id = "run_snapshot_rejection"
+    session_id = "session_snapshot_rejection"
+    events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=sequence,
+            kind="generation.delta",
+            payload={"content": f"event-{sequence}"},
+            context=TelemetryContext(session_id=session_id),
+        )
+        for sequence in range(1, 3)
+    ]
+    with _request(
+        url,
+        "/v1/ingest/events",
+        method="POST",
+        body={"events": [event.to_dict() for event in events]},
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ):
+        pass
+    event_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id, "limit": 1})
+    with _request(
+        url,
+        f"/v1/read/archive/events?{event_query}",
+        headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+    ) as response:
+        page = json.load(response)
+    snapshot = page["snapshot"]
+    replacement = "A" if snapshot[-1] != "A" else "B"
+    tampered = f"{snapshot[:-1]}{replacement}"
+
+    signed_future = server.issue_archive_snapshot(
+        run_id,
+        session_id,
+        server.store.archive_snapshot_max_id() + 1,
+    )
+    signed_future_query = urllib.parse.urlencode(
+        {
+            "run_id": run_id,
+            "session_id": session_id,
+            "snapshot": signed_future,
+        }
+    )
+    with pytest.raises(urllib.error.HTTPError) as future_rejected:
+        _request(
+            url,
+            f"/v1/read/archive/continuation?{signed_future_query}",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        )
+    assert future_rejected.value.code == 400
+    assert json.load(future_rejected.value)["error"]["code"] == "invalid_archive_query"
+
+    def forbidden_query(*_args, **_kwargs):
+        raise AssertionError("invalid snapshot must be rejected before archive storage")
+
+    server.store.archive_snapshot_max_id = forbidden_query
+    server.store.continuation_transcript = forbidden_query
+    cases = [
+        (run_id, "session_other", snapshot),
+        (run_id, session_id, tampered),
+        (run_id, session_id, page["next_cursor"]),
+        (run_id, session_id, "v1.bad.bad"),
+        (run_id, session_id, "v1.é.bad"),
+        (run_id, session_id, "A" * 2_049),
+    ]
+    for requested_run, requested_session, candidate in cases:
+        query = urllib.parse.urlencode(
+            {
+                "run_id": requested_run,
+                "session_id": requested_session,
+                "snapshot": candidate,
+            }
+        )
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            _request(
+                url,
+                f"/v1/read/archive/continuation?{query}",
+                headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+            )
+        assert rejected.value.code == 400
+        body = json.load(rejected.value)
+        assert body == {
+            "error": {
+                "code": "invalid_archive_query",
+                "message": "archive query is invalid",
+            }
+        }
+        assert candidate not in json.dumps(body)
+
+
+def test_archive_snapshot_remains_valid_after_server_restart(tmp_path: Path) -> None:
+    database = tmp_path / "observer.sqlite3"
+    run_id = "run_snapshot_restart"
+    session_id = "session_snapshot_restart"
+    context = TelemetryContext(
+        session_id=session_id,
+        interaction_id="interaction_snapshot_restart",
+    )
+    events = [
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=1,
+            kind=TARGET_MANIFEST_KIND,
+            payload={"schema_version": 3, "backend_alias": "deterministic_rules"},
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=2,
+            kind="interaction.started",
+            payload={"user_message": "survive restart"},
+            context=context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=3,
+            kind="agent.decision_emitted",
+            payload={"type": "final_response", "text": "stable snapshot"},
+            context=context,
+        ),
+        TelemetryEvent.create(
+            run_id=run_id,
+            sequence=4,
+            kind="interaction.completed",
+            payload={"result": {}},
+            context=context,
+        ),
+    ]
+    with running_observer(database) as (url, _server):
+        with _request(
+            url,
+            "/v1/ingest/events",
+            method="POST",
+            body={"events": [event.to_dict() for event in events]},
+            headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+        ):
+            pass
+        event_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
+        with _request(
+            url,
+            f"/v1/read/archive/events?{event_query}",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        ) as response:
+            snapshot = json.load(response)["snapshot"]
+
+    with running_observer(database) as (url, _server):
+        continuation_query = urllib.parse.urlencode(
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+                "snapshot": snapshot,
+            }
+        )
+        with _request(
+            url,
+            f"/v1/read/archive/continuation?{continuation_query}",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        ) as response:
+            transcript = json.load(response)
+    assert [message["content"] for message in transcript["messages"]] == [
+        "survive restart",
+        "stable snapshot",
+    ]
+    assert transcript["cutoff"]["snapshot_max_event_id"] == 4
+
+
+def test_archive_events_head_uses_the_snapshot_page_shape_without_storage_queries(
+    observer,
+) -> None:
+    url, server = observer
+    original_snapshot_max_id = server.store.archive_snapshot_max_id
+    original_archive_event_page = server.store.archive_event_page
+
+    def forbidden_query(*_args, **_kwargs):
+        raise AssertionError("HEAD must not query archive storage")
+
+    server.store.archive_snapshot_max_id = forbidden_query
+    server.store.archive_event_page = forbidden_query
+    origin = urllib.parse.urlsplit(url)
+    path = "/v1/read/archive/events?run_id=run&session_id=session"
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=3)
+    try:
+        connection.request(
+            "HEAD",
+            path,
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        )
+        response = connection.getresponse()
+        head_length = int(response.getheader("Content-Length"))
+        body = response.read()
+    finally:
+        connection.close()
+    assert response.status == 200
+    assert body == b""
+
+    server.store.archive_snapshot_max_id = original_snapshot_max_id
+    server.store.archive_event_page = original_archive_event_page
+    with _request(
+        url,
+        path,
+        headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+    ) as get_response:
+        get_body = get_response.read()
+    assert len(get_body) == head_length
+    assert set(json.loads(get_body)) == {"events", "next_cursor", "snapshot"}
 
 
 def test_archive_head_validates_without_querying_sqlite(observer) -> None:

@@ -18,6 +18,7 @@ from lab.telemetry import TelemetryContext, TelemetryEvent
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
+ARCHIVE_SNAPSHOT = f"v1.e30.{'A' * 43}"
 
 
 @contextlib.contextmanager
@@ -254,6 +255,7 @@ def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> N
             {
                 "events": [],
                 "next_cursor": None,
+                "snapshot": ARCHIVE_SNAPSHOT,
             },
         )
     )
@@ -268,7 +270,11 @@ def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> N
     assert client.archive_events(
         "run/legacy?value",
         session_id="session/legacy",
-    ) == {"events": [], "next_cursor": None}
+    ) == {
+        "events": [],
+        "next_cursor": None,
+        "snapshot": ARCHIVE_SNAPSHOT,
+    }
     assert "run_id=run%2Flegacy%3Fvalue" in requested[1]
     assert "session_id=session%2Flegacy" in requested[2]
 
@@ -282,10 +288,12 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
             {
                 "events": [{"id": 7, "event": event.to_dict()}],
                 "next_cursor": "opaque-snapshot-next",
+                "snapshot": ARCHIVE_SNAPSHOT,
             },
             {
                 "events": [{"id": 8, "event": _event(3, "legacy").to_dict()}],
                 "next_cursor": 8,
+                "snapshot": ARCHIVE_SNAPSHOT,
             },
         )
     )
@@ -302,6 +310,7 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
         limit=1,
     )
     assert opaque_page["next_cursor"] == "opaque-snapshot-next"
+    assert opaque_page["snapshot"] == ARCHIVE_SNAPSHOT
     assert "after=opaque-snapshot-current" in requested[0]
 
     legacy_page = client.archive_events(
@@ -311,7 +320,62 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
         limit=1,
     )
     assert legacy_page["next_cursor"] == 8
+    assert legacy_page["snapshot"] == ARCHIVE_SNAPSHOT
     assert "after=7" in requested[1]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"events": [], "next_cursor": None},
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "extra": True,
+        },
+        {"events": [], "next_cursor": None, "snapshot": None},
+        {"events": [], "next_cursor": None, "snapshot": ""},
+        {"events": [], "next_cursor": None, "snapshot": "v2.e30." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "v1.e30=." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "v1.e30.short"},
+        {"events": [], "next_cursor": None, "snapshot": "v1.é." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "A" * 2_049},
+    ],
+)
+def test_archive_client_strictly_rejects_invalid_snapshot_responses(response: dict) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._request_json = lambda path: response  # type: ignore[method-assign]
+
+    with pytest.raises(ObserverReaderError) as rejected:
+        client.archive_events("run_123", session_id="session_123")
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        "",
+        "v2.e30." + ("A" * 43),
+        "v1.e30=." + ("A" * 43),
+        "v1.e30.short",
+        "v1.é." + ("A" * 43),
+        "A" * 2_049,
+    ],
+)
+def test_archive_client_rejects_invalid_continuation_snapshots_before_request(
+    snapshot: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    def forbidden_request(path: str) -> dict:
+        raise AssertionError(f"invalid snapshot reached transport: {path}")
+
+    client._request_json = forbidden_request  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="opaque archive snapshot token"):
+        client.continuation("run_123", "session_123", snapshot=snapshot)
 
 
 def test_archive_client_rejects_invalid_summary_and_cursor_shapes() -> None:
@@ -380,6 +444,7 @@ def test_archive_client_validates_and_defensively_copies_a_continuation() -> Non
     transcript = client.continuation(
         "run/legacy?value",
         "session/legacy?value",
+        snapshot=ARCHIVE_SNAPSHOT,
     )
 
     assert transcript == sealed
@@ -387,6 +452,7 @@ def test_archive_client_validates_and_defensively_copies_a_continuation() -> Non
         (
             "/v1/read/archive/continuation?"
             "run_id=run%2Flegacy%3Fvalue&session_id=session%2Flegacy%3Fvalue"
+            f"&snapshot={ARCHIVE_SNAPSHOT}"
         )
     ]
     transcript["messages"][0]["content"] = "caller mutation"

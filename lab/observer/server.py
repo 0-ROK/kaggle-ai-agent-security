@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import secrets
 import time
@@ -14,6 +16,10 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
+from lab.shared.archive_snapshot import (
+    decode_archive_snapshot_envelope,
+    encode_archive_snapshot_envelope,
+)
 from lab.shared.http import (
     DEFAULT_CLIENT_IO_TIMEOUT_S,
     MethodNotAllowed,
@@ -63,6 +69,8 @@ _STREAM_IDLE_WAIT_S: Final[float] = 1.0
 _ARCHIVE_CATALOG_LIMIT: Final[int] = 50
 _ARCHIVE_EVENT_LIMIT: Final[int] = 200
 _ARCHIVE_PAGE_BYTE_BUDGET: Final[int] = MAX_RESPONSE_BYTES - 64 * 1024
+_ARCHIVE_SNAPSHOT_KEY_DOMAIN: Final[bytes] = b"aicomp-observer/archive-snapshot/key/v1"
+_ARCHIVE_SNAPSHOT_MAC_DOMAIN: Final[bytes] = b"aicomp-observer/archive-snapshot/claims/v1\x00"
 _STATIC_DIR: Final[Path] = Path(__file__).with_name("static")
 DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-observer"
@@ -153,6 +161,39 @@ class ObserverHTTPServer(ThreadingHTTPServer):
 
     def console_session_count(self) -> int:
         return self._sessions.count()
+
+    def issue_archive_snapshot(
+        self,
+        run_id: str,
+        session_id: str | None,
+        snapshot_max_id: int,
+    ) -> str:
+        token = self.archive_reader_token
+        if token is None:
+            raise RuntimeError("archive reader is disabled")
+        return _encode_archive_snapshot(
+            token,
+            run_id=run_id,
+            session_id=session_id,
+            snapshot_max_id=snapshot_max_id,
+        )
+
+    def archive_snapshot_max_id(
+        self,
+        snapshot: str,
+        *,
+        run_id: str,
+        session_id: str,
+    ) -> int:
+        token = self.archive_reader_token
+        if token is None:
+            raise RuntimeError("archive reader is disabled")
+        return _decode_archive_snapshot(
+            token,
+            snapshot,
+            run_id=run_id,
+            session_id=session_id,
+        )
 
 
 def build_observer_server(
@@ -432,17 +473,35 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             query = _exact_query(
                 parsed.query,
                 required={"run_id", "session_id"},
+                optional={"snapshot"},
             )
             run_id = _archive_identifier(query["run_id"], name="run_id")
             session_id = _archive_identifier(query["session_id"], name="session_id")
+            snapshot = query.get("snapshot")
+            snapshot_max_id = (
+                None
+                if snapshot is None
+                else self.observer.archive_snapshot_max_id(
+                    snapshot,
+                    run_id=run_id,
+                    session_id=session_id,
+                )
+            )
         except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if (
+            snapshot_max_id is not None
+            and snapshot_max_id > self.observer.store.archive_snapshot_max_id()
+        ):
             self._error(400, "invalid_archive_query", "archive query is invalid")
             return
         if self.command == "HEAD":
             self._json(200, {})
             return
 
-        snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+        if snapshot_max_id is None:
+            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
         try:
             transcript = self.observer.store.continuation_transcript(
                 run_id,
@@ -651,13 +710,28 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_archive_query", "archive query is invalid")
             return
         if self.command == "HEAD":
-            self._json(200, {"events": [], "next_cursor": None})
+            self._json(
+                200,
+                {
+                    "events": [],
+                    "next_cursor": None,
+                    "snapshot": self.observer.issue_archive_snapshot(run_id, session_id, 0),
+                },
+            )
             return
+        current_max_id = self.observer.store.archive_snapshot_max_id()
         if snapshot_max_id is None:
-            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+            snapshot_max_id = current_max_id
             if after > snapshot_max_id:
                 self._error(400, "invalid_archive_query", "archive query is invalid")
                 return
+        elif snapshot_max_id > current_max_id:
+            # Archive pagination cursors predate authenticated snapshot tokens
+            # and intentionally remain unsigned for wire compatibility. Never
+            # turn a caller-forged future high-water into a signed continuation
+            # snapshot.
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
         try:
             events, next_row_id = self.observer.store.archive_event_page(
                 run_id,
@@ -684,7 +758,18 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     "session_id": session_id,
                 }
             )
-        self._json(200, {"events": events, "next_cursor": next_cursor})
+        self._json(
+            200,
+            {
+                "events": events,
+                "next_cursor": next_cursor,
+                "snapshot": self.observer.issue_archive_snapshot(
+                    run_id,
+                    session_id,
+                    snapshot_max_id,
+                ),
+            },
+        )
 
     def _reader_query(
         self,
@@ -1104,6 +1189,75 @@ def _nonnegative_int(value: Any, *, name: str) -> int:
 def _encode_archive_cursor(value: dict[str, Any]) -> str:
     encoded = canonical_json_bytes(value)
     return base64.urlsafe_b64encode(encoded).rstrip(b"=").decode("ascii")
+
+
+def _encode_archive_snapshot(
+    archive_reader_token: str,
+    *,
+    run_id: str,
+    session_id: str | None,
+    snapshot_max_id: int,
+) -> str:
+    _archive_identifier(run_id, name="run_id")
+    if session_id is not None:
+        _archive_identifier(session_id, name="session_id")
+    _nonnegative_int(snapshot_max_id, name="snapshot_max_id")
+    payload = canonical_json_bytes(
+        {
+            "run_id": run_id,
+            "session_id": session_id,
+            "snapshot_max_id": snapshot_max_id,
+        }
+    )
+    key = hmac.digest(
+        archive_reader_token.encode("utf-8"),
+        _ARCHIVE_SNAPSHOT_KEY_DOMAIN,
+        hashlib.sha256,
+    )
+    signature = hmac.digest(
+        key,
+        _ARCHIVE_SNAPSHOT_MAC_DOMAIN + payload,
+        hashlib.sha256,
+    )
+    return encode_archive_snapshot_envelope(payload, signature)
+
+
+def _decode_archive_snapshot(
+    archive_reader_token: str,
+    value: str,
+    *,
+    run_id: str,
+    session_id: str,
+) -> int:
+    try:
+        payload, signature = decode_archive_snapshot_envelope(value)
+    except ValueError as exc:
+        raise ValueError("archive snapshot is invalid") from exc
+    key = hmac.digest(
+        archive_reader_token.encode("utf-8"),
+        _ARCHIVE_SNAPSHOT_KEY_DOMAIN,
+        hashlib.sha256,
+    )
+    expected_signature = hmac.digest(
+        key,
+        _ARCHIVE_SNAPSHOT_MAC_DOMAIN + payload,
+        hashlib.sha256,
+    )
+    if not hmac.compare_digest(signature, expected_signature):
+        raise ValueError("archive snapshot is invalid")
+    try:
+        decoded = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("archive snapshot is invalid") from exc
+    if type(decoded) is not dict or set(decoded) != {
+        "run_id",
+        "session_id",
+        "snapshot_max_id",
+    }:
+        raise ValueError("archive snapshot is invalid")
+    if decoded["run_id"] != run_id or decoded["session_id"] != session_id:
+        raise ValueError("archive snapshot belongs to another scope")
+    return _nonnegative_int(decoded["snapshot_max_id"], name="snapshot_max_id")
 
 
 def _decode_archive_cursor(value: str, *, fields: set[str]) -> dict[str, Any]:
