@@ -59,8 +59,12 @@ describe("operator model handoff projection", () => {
           updated_at: "2026-07-30T00:00:01Z",
           completed_at: "2026-07-30T00:00:02Z",
           elapsed_ms: 1250,
+          generation: 4,
+          target_available: false,
           stages: [{ phase: "starting" }, [], null],
-          failure: { code: "boot_failed", message: "provider did not become ready" },
+          error_code: "worker_start_failed",
+          rollback_code: "previous_profile_restarted",
+          failure: { message: "provider did not become ready" },
         },
       },
     });
@@ -96,8 +100,12 @@ describe("operator model handoff projection", () => {
       updatedAt: "2026-07-30T00:00:01Z",
       completedAt: "2026-07-30T00:00:02Z",
       elapsedMs: 1250,
+      operationGeneration: 4,
+      targetAvailable: false,
       stages: [{ phase: "starting" }],
-      failureCode: "boot_failed",
+      errorCode: "worker_start_failed",
+      rollbackCode: "previous_profile_restarted",
+      failureCode: "worker_start_failed",
       failureMessage: "provider did not become ready",
       busy: true,
     });
@@ -328,6 +336,7 @@ describe("operator model handoff projection", () => {
         },
       ],
       omittedStageCount: 2,
+      retentionLimitReached: false,
     });
 
     const allStages = modelTransitionTimeline({
@@ -380,8 +389,31 @@ describe("operator model handoff projection", () => {
       switchedAt: "switched-legacy",
       stages: [],
       omittedStageCount: 0,
+      retentionLimitReached: false,
     });
     assert.deepEqual(modelTransitionTimeline(null).stages, []);
+  });
+
+  it("projects the full 64-stage server window and reports the retention boundary", () => {
+    const stages = Array.from({ length: 65 }, (_, index) => ({
+      phase: `phase_${index}`,
+      started_at: `start-${index}`,
+      duration_ms: index,
+    }));
+    const capped = modelTransitionTimeline({ transition: { stages } });
+
+    assert.equal(capped.stages.length, 64);
+    assert.equal(capped.stages[0].phase, "phase_1");
+    assert.equal(capped.stages.at(-1).phase, "phase_64");
+    assert.equal(capped.omittedStageCount, 1);
+    assert.equal(capped.retentionLimitReached, true);
+
+    const belowLimit = modelTransitionTimeline({
+      transition: { stages: stages.slice(0, 63) },
+    });
+    assert.equal(belowLimit.stages.length, 63);
+    assert.equal(belowLimit.omittedStageCount, 0);
+    assert.equal(belowLimit.retentionLimitReached, false);
   });
 
   it("labels real public correlation and honest interaction fallbacks", () => {

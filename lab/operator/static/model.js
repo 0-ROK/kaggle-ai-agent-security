@@ -189,7 +189,15 @@ export function normalizeModelControl(response) {
   const elapsed = Number.isFinite(rawTransition.elapsed_ms) && rawTransition.elapsed_ms >= 0
     ? rawTransition.elapsed_ms
     : null;
+  const operationGeneration = (
+    Number.isSafeInteger(rawTransition.generation) && rawTransition.generation >= 0
+  ) ? rawTransition.generation : null;
+  const operationTargetAvailable = typeof rawTransition.target_available === "boolean"
+    ? rawTransition.target_available
+    : value.target_available !== false;
   const failure = safeObject(rawTransition.failure || rawTransition.error);
+  const errorCode = nonEmptyString(failure.code, rawTransition.error_code);
+  const rollbackCode = nonEmptyString(rawTransition.rollback_code);
   const rawStages = rawTransition.stages || rawTransition.stage_history;
   const stages = Array.isArray(rawStages)
     ? rawStages.filter((stage) => safeObject(stage) === stage)
@@ -224,12 +232,12 @@ export function normalizeModelControl(response) {
       updatedAt,
       completedAt,
       elapsedMs: elapsed,
+      operationGeneration,
+      targetAvailable: operationTargetAvailable,
       stages,
-      failureCode: nonEmptyString(
-        failure.code,
-        rawTransition.error_code,
-        rawTransition.rollback_code,
-      ),
+      errorCode,
+      rollbackCode,
+      failureCode: errorCode || rollbackCode,
       failureMessage: nonEmptyString(failure.message, rawTransition.error_message),
       busy: (
         rawTransition.busy === true
@@ -312,7 +320,7 @@ export function modelTransitionView(control) {
   };
 }
 
-const DEFAULT_VISIBLE_STAGE_COUNT = 8;
+const SERVER_STAGE_HISTORY_LIMIT = 64;
 
 /**
  * Project the transition clock and a bounded, path-free stage history.
@@ -321,13 +329,13 @@ const DEFAULT_VISIBLE_STAGE_COUNT = 8;
  * sent by the supervisor.  Durations are admitted only when they are finite
  * and non-negative; malformed legacy fields are rendered as missing.
  */
-export function modelTransitionTimeline(control, maxStages = DEFAULT_VISIBLE_STAGE_COUNT) {
+export function modelTransitionTimeline(control, maxStages = SERVER_STAGE_HISTORY_LIMIT) {
   const value = safeObject(control);
   const transition = safeObject(value.transition);
   const rawStages = Array.isArray(transition.stages) ? transition.stages : [];
   const stageLimit = Number.isSafeInteger(maxStages) && maxStages > 0
     ? maxStages
-    : DEFAULT_VISIBLE_STAGE_COUNT;
+    : SERVER_STAGE_HISTORY_LIMIT;
   const stages = rawStages.map((stageValue) => {
     const stage = safeObject(stageValue);
     const phase = nonEmptyString(stage.phase, stage.stage);
@@ -352,6 +360,7 @@ export function modelTransitionTimeline(control, maxStages = DEFAULT_VISIBLE_STA
     switchedAt: nonEmptyString(value.switchedAt, value.switched_at),
     stages: stages.slice(omittedStageCount),
     omittedStageCount,
+    retentionLimitReached: rawStages.length >= SERVER_STAGE_HISTORY_LIMIT,
   };
 }
 
