@@ -68,6 +68,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
     ),
     "/handoff.js": ("handoff.js", "text/javascript; charset=utf-8"),
     "/model.js": ("model.js", "text/javascript; charset=utf-8"),
+    "/operator-view-state.js": (
+        "operator-view-state.js",
+        "text/javascript; charset=utf-8",
+    ),
     "/web/static/target-identity.js": (
         "../../web/static/target-identity.js",
         "text/javascript; charset=utf-8",
