@@ -206,8 +206,13 @@ def running_server(
     insecure_loopback: bool = False,
     client_io_timeout_s: float = 30.0,
     telemetry: object | None = None,
+    runtime_kwargs: dict[str, object] | None = None,
 ):
-    runtime = TargetRuntime(FakeFactory(), telemetry=telemetry)
+    runtime = TargetRuntime(
+        FakeFactory(),
+        telemetry=telemetry,
+        **(runtime_kwargs or {}),
+    )
     server = build_server(
         runtime,
         host="127.0.0.1",
@@ -305,6 +310,7 @@ def test_health_and_handshake_require_auth_and_use_safe_headers():
         assert status == 200
         assert payload["protocol"] == {"name": "aicomp-target-lab", "version": 2}
         assert payload["target"]["agent_alias"] == "fake"
+        assert payload["features"] == {"idempotent_session_create": True}
         assert "path" not in json.dumps(payload).casefold()
 
 
@@ -432,6 +438,21 @@ def test_session_creation_accepts_continuation_and_returns_only_public_lineage()
     assert "hello" not in repr(created)
     assert "world" not in repr(created)
     assert "/must/not/leak" not in repr(created)
+
+
+def test_session_creation_request_id_replays_over_http_before_session_quota() -> None:
+    private_request_id = "a" * 64
+    body = {"seed": 123, "request_id": private_request_id}
+    with running_server(runtime_kwargs={"max_sessions": 1}) as server:
+        first_status, _, first = request(server, "POST", "/v1/sessions", body=body)
+        replay_status, _, replay = request(server, "POST", "/v1/sessions", body=body)
+        health_status, _, health = request(server, "GET", "/healthz")
+
+    assert first_status == replay_status == 201
+    assert replay == first
+    assert private_request_id not in repr(first)
+    assert health_status == 200
+    assert health["active_sessions"] == 1
 
 
 def test_deep_continuation_returns_400_without_allocating_a_session() -> None:

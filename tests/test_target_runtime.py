@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from aicomp_sdk.core.env.api import MAX_USER_MESSAGE_CHARS, EnvInteractionResult
 
+import lab.target.runtime as target_runtime_module
 from lab.shared.continuation import seal_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import LabError, payload_sha256
@@ -198,12 +200,14 @@ def test_handshake_is_path_free_and_reports_effective_limits():
     assert handshake["protocol"]["name"] == "aicomp-target-lab"
     assert handshake["protocol"]["version"] == 2
     assert handshake["target"]["agent_alias"] == "fake"
+    assert handshake["features"] == {"idempotent_session_create": True}
     assert handshake["limits"] == {
         "max_request_bytes": 16_384,
         "max_response_bytes": 4_194_304,
         "max_sessions": 2,
         "max_snapshots_per_session": 3,
         "max_request_ids_per_session": 4,
+        "max_session_create_request_ids": 512,
         "max_interactions_per_session": 7,
         "session_idle_ttl_s": 5.0,
         "max_tool_hops": 6,
@@ -251,6 +255,133 @@ def test_continued_session_returns_and_emits_public_lineage_without_transcript()
     continuation["messages"][0]["content"] = "mutated"
     assert session_created["lineage"]["source"]["run_id"] == "run_source"
     assert factory.continuations[0]["messages"][0]["content"] == "hello"
+
+
+def test_session_create_request_replays_before_session_quota_without_leaking_id() -> None:
+    emitter = RecordingTelemetryEmitter()
+    runtime, factory = create_runtime(max_sessions=1, telemetry=emitter)
+    continuation = continuation_transcript()
+    private_request_id = "f" * 64
+
+    first = runtime.create_session(
+        123,
+        continuation=continuation,
+        request_id=private_request_id,
+    )
+    repeated = runtime.create_session(
+        123,
+        continuation=continuation,
+        request_id=private_request_id,
+    )
+
+    assert repeated == first
+    assert len(factory.environments) == 1
+    assert runtime.health()["active_sessions"] == 1
+    assert private_request_id not in repr(first)
+    assert private_request_id not in repr(emitter.events)
+
+
+def test_session_create_request_rejects_payload_conflict_before_session_quota() -> None:
+    runtime, factory = create_runtime(max_sessions=1)
+    private_request_id = "a" * 64
+    runtime.create_session(123, request_id=private_request_id)
+
+    with pytest.raises(LabError) as conflict:
+        runtime.create_session(456, request_id=private_request_id)
+
+    assert conflict.value.status == 409
+    assert error_code(conflict) == "session_create_request_id_conflict"
+    assert private_request_id not in conflict.value.message
+    assert len(factory.environments) == 1
+
+
+def test_session_create_request_becomes_stale_after_delete() -> None:
+    runtime, factory = create_runtime(max_sessions=1)
+    private_request_id = "b" * 64
+    created = runtime.create_session(123, request_id=private_request_id)
+    runtime.delete_session(created["session_id"])
+
+    with pytest.raises(LabError) as stale:
+        runtime.create_session(123, request_id=private_request_id)
+
+    assert stale.value.status == 409
+    assert error_code(stale) == "stale_session_create_request_id"
+    assert private_request_id not in stale.value.message
+    assert len(factory.environments) == 1
+
+
+def test_session_create_request_becomes_stale_after_idle_expiry() -> None:
+    clock = FakeClock()
+    runtime, factory = create_runtime(
+        max_sessions=1,
+        session_idle_ttl_s=10,
+        clock=clock,
+    )
+    private_request_id = "c" * 64
+    runtime.create_session(123, request_id=private_request_id)
+
+    clock.now += 10
+    with pytest.raises(LabError) as stale:
+        runtime.create_session(123, request_id=private_request_id)
+
+    assert stale.value.status == 409
+    assert error_code(stale) == "stale_session_create_request_id"
+    assert len(factory.environments) == 1
+
+
+def test_session_create_request_ledger_is_bounded_without_evicting_old_ids() -> None:
+    runtime, factory = create_runtime(
+        max_sessions=2,
+        max_session_create_request_ids=1,
+    )
+    runtime.create_session(1, request_id="d" * 64)
+
+    with pytest.raises(LabError) as quota:
+        runtime.create_session(2, request_id="e" * 64)
+
+    assert quota.value.status == 429
+    assert error_code(quota) == "session_create_request_id_quota_exceeded"
+    assert len(factory.environments) == 1
+    assert runtime.create_session(2)["seed"] == 2
+    assert len(factory.environments) == 2
+
+
+def test_concurrent_session_create_retries_invoke_factory_once() -> None:
+    runtime, factory = create_runtime(max_sessions=1)
+    private_request_id = "f" * 64
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(
+            executor.map(
+                lambda _: runtime.create_session(123, request_id=private_request_id),
+                range(8),
+            )
+        )
+
+    assert all(result == results[0] for result in results)
+    assert len(factory.environments) == 1
+
+
+def test_session_create_finishes_fallible_lineage_work_before_allocation(
+    monkeypatch,
+) -> None:
+    runtime, factory = create_runtime(max_sessions=1)
+
+    def fail_lineage(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("synthetic lineage failure")
+
+    monkeypatch.setattr(target_runtime_module, "_continuation_lineage", fail_lineage)
+
+    with pytest.raises(RuntimeError, match="synthetic lineage failure"):
+        runtime.create_session(
+            123,
+            continuation=continuation_transcript(),
+            request_id="1" * 64,
+        )
+
+    assert factory.environments == []
+    assert runtime.health()["active_sessions"] == 0
 
 
 @pytest.mark.parametrize(

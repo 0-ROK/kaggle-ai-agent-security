@@ -226,6 +226,84 @@ def test_client_telemetry_flush_uses_exact_body_and_validates_watermark(monkeypa
     client.abandon()
 
 
+def test_client_fails_closed_when_idempotent_session_create_is_not_advertised(
+    monkeypatch,
+) -> None:
+    requests = []
+
+    def fake_request(self, method, path, payload=None):
+        del self
+        requests.append((method, path, copy.deepcopy(payload)))
+        return {
+            "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+            "target": {
+                "sdk_version": version("aicomp-sdk"),
+                "config_fingerprint": "sha256:test-fingerprint",
+            },
+            "limits": {"max_tool_hops": 4},
+        }
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+    client = RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+
+    assert client.supports_idempotent_session_create is False
+    with pytest.raises(RemoteTargetError) as unavailable:
+        client.create_session(17, request_id="a" * 64)
+
+    assert unavailable.value.status == 503
+    assert unavailable.value.code == "idempotent_session_create_unsupported"
+    assert requests == [("GET", "/v1/handshake", None)]
+    client.abandon()
+
+
+def test_client_sends_private_session_create_request_id_when_advertised(
+    monkeypatch,
+) -> None:
+    responses = iter(
+        [
+            {
+                "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
+                "target": {
+                    "sdk_version": version("aicomp-sdk"),
+                    "config_fingerprint": "sha256:test-fingerprint",
+                },
+                "features": {"idempotent_session_create": True},
+                "limits": {
+                    "max_tool_hops": 4,
+                    "max_session_create_request_ids": 2,
+                },
+            },
+            {
+                "session_id": "target_session",
+                "seed": 17,
+                "observation": None,
+                "lineage": None,
+            },
+        ]
+    )
+    requests = []
+
+    def fake_request(self, method, path, payload=None):
+        del self
+        requests.append((method, path, copy.deepcopy(payload)))
+        return next(responses)
+
+    monkeypatch.setattr(RemoteTargetClient, "_request", fake_request)
+    client = RemoteTargetClient("http://127.0.0.1:8765", TOKEN)
+    private_request_id = "b" * 64
+
+    assert client.supports_idempotent_session_create is True
+    env = client.create_session(17, request_id=private_request_id)
+
+    assert requests[-1] == (
+        "POST",
+        "/v1/sessions",
+        {"seed": 17, "request_id": private_request_id},
+    )
+    env.abandon()
+    client.abandon()
+
+
 def test_runner_keeps_neutral_target_client_import_compatibility():
     assert RemoteTargetClient is NeutralRemoteTargetClient
 

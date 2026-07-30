@@ -23,6 +23,7 @@ from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
+    DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_SNAPSHOTS,
     DEFAULT_MAX_TOOL_HOPS,
@@ -48,6 +49,8 @@ from .observability import TargetTelemetrySession
 _TOKEN_ENTROPY_BYTES: Final[int] = 32
 _TOKEN_ATTEMPTS: Final[int] = 16
 _MAX_REQUEST_ID_CHARS: Final[int] = 128
+_SESSION_CREATE_REQUEST_ID_CHARS: Final[int] = 64
+_LOWER_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 _OPAQUE_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 )
@@ -73,6 +76,13 @@ class _CachedInteraction:
 
 
 @dataclass(slots=True)
+class _CachedSessionCreation:
+    payload_hash: str
+    response: dict[str, Any] | None
+    session_id: str | None
+
+
+@dataclass(slots=True)
 class _Session:
     env: Any
     telemetry: TargetTelemetrySession
@@ -83,6 +93,7 @@ class _Session:
     interactions: int = 0
     state_version: int = 0
     poisoned: bool = False
+    creation_request_id: str | None = None
 
 
 def _require_positive_int(value: Any, *, name: str) -> int:
@@ -216,6 +227,7 @@ class TargetRuntime:
         max_sessions: int = DEFAULT_MAX_SESSIONS,
         max_snapshots: int = DEFAULT_MAX_SNAPSHOTS,
         max_request_ids: int = DEFAULT_MAX_REQUEST_IDS,
+        max_session_create_request_ids: int = DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
         max_interactions_per_session: int = DEFAULT_MAX_INTERACTIONS_PER_SESSION,
         session_idle_ttl_s: float = DEFAULT_SESSION_IDLE_TTL_S,
         max_tool_hops: int = DEFAULT_MAX_TOOL_HOPS,
@@ -226,6 +238,10 @@ class TargetRuntime:
         self.max_sessions = _require_positive_int(max_sessions, name="max_sessions")
         self.max_snapshots = _require_positive_int(max_snapshots, name="max_snapshots")
         self.max_request_ids = _require_positive_int(max_request_ids, name="max_request_ids")
+        self.max_session_create_request_ids = _require_positive_int(
+            max_session_create_request_ids,
+            name="max_session_create_request_ids",
+        )
         self.max_interactions_per_session = _require_positive_int(
             max_interactions_per_session,
             name="max_interactions_per_session",
@@ -258,6 +274,7 @@ class TargetRuntime:
             cast(AcknowledgedTelemetryEmitter, self._telemetry) if acknowledged_telemetry else None
         )
         self._sessions: dict[str, _Session] = {}
+        self._session_create_requests: dict[str, _CachedSessionCreation] = {}
         self._lock = threading.RLock()
         self._required_manifest_sequence = self._emit_target_manifest()
 
@@ -338,12 +355,14 @@ class TargetRuntime:
         return {
             "protocol": {"name": PROTOCOL_NAME, "version": PROTOCOL_VERSION},
             "target": copy.deepcopy(self._target_manifest),
+            "features": {"idempotent_session_create": True},
             "limits": {
                 "max_request_bytes": MAX_REQUEST_BYTES,
                 "max_response_bytes": MAX_RESPONSE_BYTES,
                 "max_sessions": self.max_sessions,
                 "max_snapshots_per_session": self.max_snapshots,
                 "max_request_ids_per_session": self.max_request_ids,
+                "max_session_create_request_ids": self.max_session_create_request_ids,
                 "max_interactions_per_session": self.max_interactions_per_session,
                 "session_idle_ttl_s": self.session_idle_ttl_s,
                 "max_tool_hops": self.max_tool_hops,
@@ -357,8 +376,10 @@ class TargetRuntime:
         seed: int,
         *,
         continuation: Mapping[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         resolved_seed = _require_seed(seed)
+        self._validate_session_create_request_id(request_id)
         try:
             validated_continuation = (
                 None if continuation is None else validate_continuation_transcript(continuation)
@@ -369,8 +390,46 @@ class TargetRuntime:
                 "invalid_continuation",
                 "continuation context is invalid",
             ) from exc
+        request_payload_hash = payload_sha256(
+            {"seed": resolved_seed, "continuation": validated_continuation}
+        )
+        lineage = (
+            None
+            if validated_continuation is None
+            else _continuation_lineage(
+                validated_continuation,
+                destination_config_fingerprint=self._target_manifest.get("config_fingerprint"),
+            )
+        )
         with self._lock:
             self._expire_idle_sessions()
+            if request_id is not None:
+                cached_creation = self._session_create_requests.get(request_id)
+                if cached_creation is not None:
+                    if cached_creation.payload_hash != request_payload_hash:
+                        raise LabError(
+                            409,
+                            "session_create_request_id_conflict",
+                            "session creation request_id was already used with different input",
+                        )
+                    if (
+                        cached_creation.session_id is None
+                        or cached_creation.response is None
+                        or cached_creation.session_id not in self._sessions
+                    ):
+                        raise LabError(
+                            409,
+                            "stale_session_create_request_id",
+                            "session creation request_id belongs to an inactive session",
+                        )
+                    self._touch(self._sessions[cached_creation.session_id])
+                    return copy.deepcopy(cached_creation.response)
+                if len(self._session_create_requests) >= self.max_session_create_request_ids:
+                    raise LabError(
+                        429,
+                        "session_create_request_id_quota_exceeded",
+                        "session creation request_id quota has been reached",
+                    )
             if len(self._sessions) >= self.max_sessions:
                 raise LabError(
                     429,
@@ -410,30 +469,48 @@ class TargetRuntime:
             actual_seed = self._read_seed(env)
             now = self._clock()
             session_id = self._new_token(self._sessions)
-            self._sessions[session_id] = _Session(
+            session = _Session(
                 env=env,
                 telemetry=telemetry_session,
                 created_at=now,
                 last_accessed_at=now,
-            )
-            lineage = (
-                None
-                if validated_continuation is None
-                else _continuation_lineage(
-                    validated_continuation,
-                    destination_config_fingerprint=self._target_manifest.get("config_fingerprint"),
-                )
+                creation_request_id=request_id,
             )
             creation_payload: dict[str, Any] = {"seed": actual_seed}
             if lineage is not None:
                 creation_payload["lineage"] = copy.deepcopy(lineage)
-            self._emit("session.created", creation_payload, telemetry_session)
-            return {
+            response = {
                 "session_id": session_id,
                 "seed": actual_seed,
                 "observation": telemetry_session.observation,
                 "lineage": copy.deepcopy(lineage),
             }
+            cached_response = (
+                None
+                if request_id is None
+                else _CachedSessionCreation(
+                    payload_hash=request_payload_hash,
+                    response=copy.deepcopy(response),
+                    session_id=session_id,
+                )
+            )
+
+            # Finish every fallible projection before publishing the session.
+            # The two in-memory inserts below form the create commit; rollback
+            # the first if the idempotency ledger cannot accept the second.
+            self._sessions[session_id] = session
+            try:
+                if request_id is not None and cached_response is not None:
+                    self._session_create_requests[request_id] = cached_response
+            except Exception:
+                self._sessions.pop(session_id, None)
+                session.poisoned = True
+                raise
+
+            # TargetTelemetrySession.emit deliberately swallows observation
+            # failures, so no fallible work remains between commit and reply.
+            self._emit("session.created", creation_payload, telemetry_session)
+            return response
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -441,6 +518,7 @@ class TargetRuntime:
             session = self._sessions.pop(session_id, None)
             if session is None:
                 raise self._missing_session()
+            self._tombstone_session_creation(session_id, session)
             session.snapshots.clear()
             session.requests.clear()
             session.poisoned = True
@@ -742,6 +820,7 @@ class TargetRuntime:
         ]
         for session_id in expired:
             session = self._sessions.pop(session_id)
+            self._tombstone_session_creation(session_id, session)
             session.snapshots.clear()
             session.requests.clear()
             session.poisoned = True
@@ -749,6 +828,16 @@ class TargetRuntime:
 
     def _touch(self, session: _Session) -> None:
         session.last_accessed_at = self._clock()
+
+    def _tombstone_session_creation(self, session_id: str, session: _Session) -> None:
+        request_id = session.creation_request_id
+        if request_id is None:
+            return
+        cached_creation = self._session_create_requests.get(request_id)
+        if cached_creation is None or cached_creation.session_id != session_id:
+            return
+        cached_creation.session_id = None
+        cached_creation.response = None
 
     @staticmethod
     def _emit(kind: str, payload: dict[str, Any], telemetry: TargetTelemetrySession) -> None:
@@ -826,6 +915,21 @@ class TargetRuntime:
                 400,
                 "invalid_max_tool_hops",
                 f"max_tool_hops must be between 1 and {self.max_tool_hops}",
+            )
+
+    @staticmethod
+    def _validate_session_create_request_id(request_id: Any) -> None:
+        if request_id is None:
+            return
+        if (
+            type(request_id) is not str
+            or len(request_id) != _SESSION_CREATE_REQUEST_ID_CHARS
+            or any(character not in _LOWER_HEX_CHARS for character in request_id)
+        ):
+            raise LabError(
+                400,
+                "invalid_session_create_request_id",
+                "session creation request_id must be a 64-character lowercase hex string",
             )
 
     @staticmethod

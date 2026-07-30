@@ -46,6 +46,8 @@ from lab.shared.protocol import (
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
 _REQUEST_ID_BYTES: Final[int] = 32
+_SESSION_CREATE_REQUEST_ID_CHARS: Final[int] = 64
+_LOWER_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 _MAX_IDENTIFIER_CHARS: Final[int] = 512
 _SDK_DISTRIBUTION: Final[str] = "aicomp-sdk"
 _RESET_VALUE_TYPE_FIELD: Final[str] = "__aicomp_target_lab_type__"
@@ -290,6 +292,13 @@ class RemoteTargetClient:
         self._handshake = self._validate_handshake(handshake)
         self._manifest = copy.deepcopy(self._handshake["target"])
         self._limits = copy.deepcopy(self._handshake["limits"])
+        features = self._handshake.get("features")
+        self._supports_idempotent_session_create = (
+            isinstance(features, dict)
+            and features.get("idempotent_session_create") is True
+            and type(self._limits.get("max_session_create_request_ids")) is int
+            and self._limits["max_session_create_request_ids"] > 0
+        )
         self._config_fingerprint = _identifier(
             self._manifest.get("config_fingerprint"),
             context="handshake.target.config_fingerprint",
@@ -314,6 +323,12 @@ class RemoteTargetClient:
     @property
     def config_fingerprint(self) -> str:
         return self._config_fingerprint
+
+    @property
+    def supports_idempotent_session_create(self) -> bool:
+        """Whether this Target safely deduplicates session creation requests."""
+
+        return self._supports_idempotent_session_create
 
     def health(self) -> dict[str, Any]:
         """Return the authenticated health document after protocol validation."""
@@ -360,6 +375,7 @@ class RemoteTargetClient:
         *,
         default_max_tool_hops: int | None = None,
         continuation: Mapping[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> RemoteAttackEnv:
         """Create and return one isolated target episode."""
 
@@ -382,9 +398,24 @@ class RemoteTargetClient:
         validated_continuation = (
             None if continuation is None else validate_continuation_transcript(continuation)
         )
+        if request_id is not None:
+            if (
+                type(request_id) is not str
+                or len(request_id) != _SESSION_CREATE_REQUEST_ID_CHARS
+                or any(character not in _LOWER_HEX_CHARS for character in request_id)
+            ):
+                raise ValueError("request_id must be a 64-character lowercase hex string")
+            if not self._supports_idempotent_session_create:
+                raise _remote_error(
+                    503,
+                    "idempotent_session_create_unsupported",
+                    "target does not support idempotent session creation",
+                )
         payload: dict[str, Any] = {"seed": seed}
         if validated_continuation is not None:
             payload["continuation"] = validated_continuation
+        if request_id is not None:
+            payload["request_id"] = request_id
         response = self._request("POST", "/v1/sessions", payload)
         session_id = _identifier(response.get("session_id"), context="session.session_id")
         try:

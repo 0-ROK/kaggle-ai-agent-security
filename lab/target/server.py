@@ -21,6 +21,7 @@ from lab.shared.http import (
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
+    DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_SNAPSHOTS,
     DEFAULT_MAX_TOOL_HOPS,
@@ -372,14 +373,23 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
             request = validate_exact_fields(
                 body,
                 required=("seed",),
-                optional=("continuation",),
+                optional=("continuation", "request_id"),
                 name="request body",
             )
             seed = require_field(request, "seed", int)
-            if "continuation" not in request:
-                return runtime.create_session(seed), 201
-            continuation = require_field(request, "continuation", dict)
-            return runtime.create_session(seed, continuation=continuation), 201
+            continuation = (
+                None
+                if "continuation" not in request
+                else require_field(request, "continuation", dict)
+            )
+            request_id = (
+                None if "request_id" not in request else require_field(request, "request_id", str)
+            )
+            return runtime.create_session(
+                seed,
+                continuation=continuation,
+                request_id=request_id,
+            ), 201
         if endpoint == "session":
             return runtime.delete_session(arguments[0]), 200
         if endpoint == "reset":
@@ -479,6 +489,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-snapshots", type=int, default=DEFAULT_MAX_SNAPSHOTS)
     parser.add_argument("--max-request-ids", type=int, default=DEFAULT_MAX_REQUEST_IDS)
     parser.add_argument(
+        "--max-session-create-request-ids",
+        type=int,
+        default=DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
+    )
+    parser.add_argument(
         "--max-interactions-per-session",
         type=int,
         default=DEFAULT_MAX_INTERACTIONS_PER_SESSION,
@@ -528,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             max_sessions=args.max_sessions,
             max_snapshots=args.max_snapshots,
             max_request_ids=args.max_request_ids,
+            max_session_create_request_ids=args.max_session_create_request_ids,
             max_interactions_per_session=args.max_interactions_per_session,
             session_idle_ttl_s=args.session_idle_ttl_s,
             max_tool_hops=args.max_tool_hops,
