@@ -155,17 +155,29 @@ export function isNearTimelineBottom(metricsValue, thresholdPx = 12) {
   return scrollHeight - scrollTop - clientHeight <= threshold;
 }
 
+function timelineRowTop(container, row, scrollTop) {
+  if (typeof row.getBoundingClientRect !== "function") return row.offsetTop;
+  return (
+    row.getBoundingClientRect().top
+    - container.getBoundingClientRect().top
+    + scrollTop
+  );
+}
+
 export function captureTimelineAnchor(container) {
   const rows = Array.from(container.children);
   const scrollTop = Number.isFinite(container.scrollTop) ? container.scrollTop : 0;
-  const anchorIndex = rows.findIndex((row) => row.offsetTop + row.offsetHeight > scrollTop);
+  const rowTops = rows.map((row) => timelineRowTop(container, row, scrollTop));
+  const anchorIndex = rows.findIndex(
+    (row, index) => rowTops[index] + row.offsetHeight > scrollTop,
+  );
   if (anchorIndex < 0) return null;
   const anchor = rows[anchorIndex];
   const key = textValue(anchor.dataset?.stageKey);
   if (!key) return null;
   return {
     key,
-    offsetPx: scrollTop - anchor.offsetTop,
+    offsetPx: scrollTop - rowTops[anchorIndex],
     successorKeys: rows
       .slice(anchorIndex + 1)
       .map((row) => textValue(row.dataset?.stageKey))
@@ -186,7 +198,11 @@ export function restoreTimelineAnchor(container, anchorValue) {
     offsetPx = 0;
   }
   if (!row) return false;
-  container.scrollTop = Math.max(0, row.offsetTop + offsetPx);
+  const scrollTop = Number.isFinite(container.scrollTop) ? container.scrollTop : 0;
+  container.scrollTop = Math.max(
+    0,
+    timelineRowTop(container, row, scrollTop) + offsetPx,
+  );
   return true;
 }
 

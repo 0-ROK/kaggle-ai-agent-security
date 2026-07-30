@@ -325,6 +325,39 @@ describe("operator model handoff lifecycle", () => {
     assert.equal(afterDurationTick.action, "anchor");
   });
 
+  it("anchors rows in scroll-container coordinates when the list is below the page top", () => {
+    const containerTop = 400;
+    const container = {
+      scrollTop: 55,
+      children: [],
+      getBoundingClientRect: () => ({ top: containerTop }),
+    };
+    const row = (key, contentTop) => ({
+      dataset: { stageKey: key },
+      offsetTop: containerTop + contentTop,
+      offsetHeight: 40,
+      getBoundingClientRect: () => ({
+        top: containerTop + contentTop - container.scrollTop,
+      }),
+    });
+    container.children = [
+      row("stage-1", 0),
+      row("stage-2", 40),
+      row("stage-3", 80),
+    ];
+
+    const anchor = captureTimelineAnchor(container);
+    assert.deepEqual(anchor, {
+      key: "stage-2",
+      offsetPx: 15,
+      successorKeys: ["stage-3"],
+    });
+
+    container.children = [row("stage-1", 0), row("stage-3", 52)];
+    assert.equal(restoreTimelineAnchor(container, anchor), true);
+    assert.equal(container.scrollTop, 52);
+  });
+
   it("reports client poll freshness without treating model loading as a stall", () => {
     assert.deepEqual(handoffPollFreshness(null, 10_000, true), {
       state: "missing",
@@ -417,6 +450,19 @@ describe("operator model handoff lifecycle", () => {
       offsetPx: Number.NaN,
     }), true);
     assert.equal(anchorContainer.scrollTop, 0);
+    const invalidScrollContainer = {
+      scrollTop: Number.NaN,
+      children: [{
+        dataset: { stageKey: "first" },
+        offsetTop: 7,
+        offsetHeight: 20,
+      }],
+    };
+    assert.equal(restoreTimelineAnchor(invalidScrollContainer, {
+      key: "first",
+      offsetPx: 0,
+    }), true);
+    assert.equal(invalidScrollContainer.scrollTop, 7);
     assert.equal(restoreTimelineAnchor({ scrollTop: 0, children: [] }, null), false);
 
     assert.deepEqual(nextTimelineViewport(null, null), {
