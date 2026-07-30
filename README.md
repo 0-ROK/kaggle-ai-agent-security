@@ -98,9 +98,10 @@ replay**를 분리합니다.
   read API를 소유합니다. runner는 전자를 opaque facade 뒤에서 사용하고 Operator는
   두 client의 고수준 표면만 조합합니다.
 - **Operator:** `lab.operator`는 사람이 fresh Target session과 대화하고 보존된
-  Observer run/session을 탐색하는 통합 loopback Gateway입니다. Target command를
-  실행할 수 있지만 Observer store 구현이나 Target runtime을 import하지 않고,
-  raw control ID와 backend bearer를 browser에 보내지 않습니다.
+  Observer run/session을 같은 시간선에서 탐색하거나 안전한 새 대화로 이어 가는
+  통합 loopback Gateway입니다. Target command를 실행할 수 있지만 Observer store
+  구현이나 Target runtime을 import하지 않고, raw control ID와 backend bearer를
+  browser에 보내지 않습니다.
 - **Observer:** `lab.observer`는 ingest·archive·read-only stream을 소유하며
   Target command를 proxy하지 않습니다. live reader와 archive catalog reader는
   credential이 분리되며 어느 reader도 ingest 또는 삭제를 수행할 수 없습니다.
@@ -238,8 +239,12 @@ registry는
   `~/Library/Application Support/aicomp-operator-stack/observer-console.token`
 
 브라우저는 자동 인증하지 않습니다. 통합 화면에 `operator.token`의 한 줄 값을
-입력한 뒤 `현재 대화`와 `보존 기록`을 전환합니다. 새 대화의 header에는 registry
-default profile의 model과 framework가 표시됩니다. 종료할 때는 launcher
+입력하면 왼쪽 archive navigator와 중앙의 단일 대화 시간선이 열립니다. 현재
+대화에서는 Target의 확정 응답과 Observer의 실시간 text·reasoning·tool 신호가
+같은 흐름에 표시됩니다. 보존 세션을 고르면 원본을 수정하지 않는 읽기 전용
+시간선이 열리고, 안전 조건을 충족한 기록은 `이 기록에서 계속`으로 별도의
+lineage-linked Target session에서 이어 갈 수 있습니다. 새 대화의 header에는
+registry default profile의 model과 framework가 표시됩니다. 종료할 때는 launcher
 terminal에서 `Ctrl+C`를 한 번 누릅니다.
 
 모델 전환이 필요 없는 이전의 static deterministic 동작은 명시적으로 선택합니다.
@@ -530,12 +535,16 @@ HF/deterministic profile은 SDK phase와 완료 transcript를 기록합니다. t
 raw session ID/snapshot ID, target·worker token, worker endpoint, absolute
 model/config path는 telemetry contract에 넣지 않습니다.
 
-Operator의 통합 archive view는 기존 SQLite를 수정하지 않는 전용
-archive-reader client로 run → session 경계를 유지해 읽습니다. 각 event의 기록
-시각과 당시 model/backend/runtime provenance를 표시하고, legacy row에 없는
-timestamp·manifest를 현재 값으로 추측하지 않습니다. 통합 view에는 삭제나 Target
-control endpoint가 없으며 별도 Observer 화면만 명시적 archive 유지보수를
-담당합니다. credential 역할, 수동 시작과 재시작, 보존·삭제 동작은
+Operator의 통합 시간선은 기존 SQLite를 수정하지 않는 전용 archive-reader
+client로 run → session 경계를 유지해 읽습니다. 각 event의 기록 시각과 당시
+model/backend/runtime provenance를 표시하고, legacy row에 없는
+timestamp·manifest를 현재 값으로 추측하지 않습니다. 안전한 continuation은
+화면에 표시된 event page의 서버 인증 opaque snapshot에 결속하고, 그 상한까지
+완료된 사용자/최종 assistant text만 bounded transcript로 검증해 새 Target
+session에 주입합니다. tool 결과·reasoning·filesystem·guardrail 또는 agent 실행
+상태를 복원하거나 재실행하지 않으며 원본 archive row도 변경하지 않습니다. 통합
+view에는 삭제 endpoint가 없으며 별도 Observer 화면만 명시적 archive 유지보수를
+담당합니다. credential 역할, 수동 시작과 재시작, 보존·삭제·재개 동작은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 
 [Kaggle의 공개 Data 설명](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/data)에
@@ -543,21 +552,37 @@ control endpoint가 없으며 별도 Observer 화면만 명시적 archive 유지
 현재 이 저장소의 실험적 HF·vLLM backend는 논리·프롬프트·tool-loop 연구용
 근사이며 공식 evaluator와 bit-level 동등성을 제공하지 않습니다.
 
-## Agent Operator: 통합 fresh-session 대화·archive 화면
+## Agent Operator: 통합 대화 시간선과 안전한 archive continuation
 
-`lab.operator`는 대화와 read-only archive projection을 한 페이지에서 제공하되,
-Observer store와 유지보수 console은 별도 process·권한 경계로 남깁니다. browser는
-Operator Gateway에만 고수준 대화·archive 탐색 의도를 보내고, Gateway가 중립
-Target client와 서로 다른 live/archive Observer reader client를 조합합니다.
-SDK의 `AgentProtocol.next_action()`을 browser API로 노출하지 않으며 history,
+`lab.operator`는 현재 대화, read-only archive projection과 live signal을 하나의
+주 대화 시간선에서 제공하되, Observer store와 유지보수 console은 별도
+process·권한 경계로 남깁니다. browser는 Operator Gateway에만 고수준 대화·archive
+탐색·continuation 의도를 보내고, Gateway가 중립 Target client와 서로 다른
+live/archive Observer reader client를 조합합니다. SDK의
+`AgentProtocol.next_action()`을 browser API로 노출하지 않으며 history,
 guardrail, tool loop와 rollback은 계속 Target runtime이 소유합니다.
 
-로그인마다 fresh Target conversation 하나만 소유하며 runner session이나 과거
-archive에는 attach하지 않습니다. `현재 대화`와 `보존 기록`은 명시적으로
-전환되고 archive는 run/session별로 선택되므로 서로 다른 session의 메시지를
-합치지 않습니다. live rail은 Observer telemetry를 provisional 표현에만 쓰고
-완료 결과는 Target public trace로 확정하므로 Observer가 중단돼도 대화 실행은
-계속됩니다. Target transport 결과가 불명확하면 자동 재시도하지 않습니다.
+로그인마다 active Target conversation 하나만 소유합니다. archive navigator는
+run/session을 각각 선택하고 중앙 시간선은 정확히 그 scope만 표시하므로 서로
+다른 session의 메시지를 추정으로 합치지 않습니다. Observer telemetry는
+provisional text·reasoning·tool 상태를 inline으로 제공하고 완료 결과는 Target
+public trace로 확정하므로 Observer가 중단돼도 대화 실행은 계속됩니다. 두 소스는
+정확한 scope와 공개 correlation이 일치할 때만 결합하며 text 또는 발생 시각의
+유사성으로 join하지 않습니다. Observer가 구성되지 않았거나 telemetry scope가
+없는 대화도 Target-only 시간선과 composer를 유지하며 임의의 scope를 만들지
+않습니다.
+
+`이 기록에서 계속`은 과거 Target session에 attach하는 checkpoint resume가
+아닙니다. Operator가 선택한 immutable snapshot에서 완결된 사용자/최종 assistant
+쌍만 추출하고 digest·크기·순서를 검증한 다음, 독립적인 새 Target scope를
+만듭니다. Observer telemetry가 구성된 경우에만 별도의 새 Observer scope도
+생깁니다. tool call/result, reasoning, generation/provider payload,
+filesystem·guardrail·agent state는 가져오거나 재실행하지 않습니다. 새 시간선은
+원본 archive를 읽기 전용 prefix로, lineage 구분선 뒤를 새 live session으로
+표시합니다. 원본 row와 기존 session은 수정하지 않으며, gap/drop이 없다고
+보수적으로 확인된 `best_effort` source만 continuation할 수 있습니다. Target
+transport 결과가 불명확하면 다른 문맥으로 자동 재시도하지 않고, 보존한 동일
+snapshot·seed·request identity로만 명시적 복구를 허용합니다.
 
 화면 header와 각 message/tool record의 MODEL·FRAMEWORK·RUNTIME, 발생·완료
 시각과 공개 interaction correlation은 path-free manifest와 공유 DOM-free
