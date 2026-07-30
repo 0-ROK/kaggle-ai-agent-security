@@ -1554,7 +1554,6 @@ function renderConversationEmptyState(projection) {
 }
 
 function syncConversationViewport(projection, { restoreModeViewport = false } = {}) {
-  reconcileConversationRows(projection);
   if (!conversationViewportIsVisible()) return;
   const nearBottom = restoreModeViewport
     ? state.conversationViewport.followLatest
@@ -1565,6 +1564,7 @@ function syncConversationViewport(projection, { restoreModeViewport = false } = 
       ? { key: null, offset: 0 }
       : captureConversationAnchor(elements.conversationScroll, elements.messageList)
         || { key: null, offset: 0 };
+  reconcileConversationRows(projection);
   state.conversationViewport = nextConversationViewport(state.conversationViewport, {
     scopeKey: projection.scopeKey,
     itemKeys: projection.itemKeys,
@@ -2307,7 +2307,7 @@ function scheduleArchiveFocus(focus) {
     let target = null;
     if (focus === "runs-heading") target = elements.runsHeading;
     else if (focus === "sessions-heading") target = elements.sessionsHeading;
-    else if (focus === "timeline-title") target = elements.timelineTitle;
+    else if (focus === "archive-back") target = elements.archiveBack;
     else if (focus === "selected-session") {
       elements.archivePanel.scrollTop = state.archiveCatalogScrollTop;
       target = selectedSessionButton() || elements.sessionsHeading;
@@ -2349,7 +2349,10 @@ function setMode(mode) {
 
 function handleWorkspaceBreakpoint(event) {
   applyArchiveSurface({ type: "resize" }, { focus: false });
-  if (!event.matches) return;
+  if (!event.matches) {
+    renderConversation({ restoreModeViewport: true });
+    return;
+  }
   const activeElement = document.activeElement;
   if (state.mode === "active" && elements.archivePanel.contains(activeElement)) {
     const authEpochCurrent = captureAuthEpoch();
@@ -2369,7 +2372,7 @@ function handleWorkspaceBreakpoint(event) {
     && state.archiveSurface === "transcript"
     && elements.archivePanel.contains(activeElement)
   ) {
-    scheduleArchiveFocus("timeline-title");
+    scheduleArchiveFocus("archive-back");
   }
 }
 

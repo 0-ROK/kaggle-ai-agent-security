@@ -88,7 +88,7 @@ export function archiveSurfaceTransition(previous, action = {}) {
   const transitions = {
     "enter-archive": { surface: "catalog", focus: "runs-heading" },
     "select-run": { surface: "catalog", focus: "sessions-heading" },
-    "select-session": { surface: "transcript", focus: "timeline-title" },
+    "select-session": { surface: "transcript", focus: "archive-back" },
     back: { surface: "catalog", focus: "selected-session" },
   };
   return transitions[action.type] || { surface, focus: null };

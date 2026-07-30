@@ -395,6 +395,11 @@ describe("console module census", () => {
       "function setMode(",
       "function profileLabel(",
     );
+    const breakpoint = sourceBetween(
+      controller,
+      "function handleWorkspaceBreakpoint(",
+      "function profileLabel(",
+    );
     const selectRun = sourceBetween(
       controller,
       "function selectRun(",
@@ -558,8 +563,29 @@ describe("console module census", () => {
     assert.match(viewportSync, /if\s*\(!conversationViewportIsVisible\(\)\)\s*return/);
     assert.ok(
       viewportSync.indexOf("if (!conversationViewportIsVisible()) return")
-        < viewportSync.indexOf("isNearConversationBottom()"),
+        < viewportSync.indexOf("reconcileConversationRows(projection)"),
+      "hidden transcript rows must not be reconciled",
     );
+    assert.ok(
+      viewportSync.indexOf("isNearConversationBottom()")
+        < viewportSync.indexOf("reconcileConversationRows(projection)"),
+      "near-bottom state must be sampled before row heights change",
+    );
+    assert.ok(
+      viewportSync.indexOf("captureConversationAnchor(")
+        < viewportSync.indexOf("reconcileConversationRows(projection)"),
+      "the visible anchor must be sampled before keyed row reconciliation",
+    );
+    assert.match(
+      controller,
+      /focus === "archive-back"\)\s*target = elements\.archiveBack/,
+    );
+    assert.match(
+      breakpoint,
+      /if\s*\(!event\.matches\)\s*\{[\s\S]*renderConversation\(\{\s*restoreModeViewport:\s*true\s*\}\)[\s\S]*return/,
+    );
+    assert.match(breakpoint, /scheduleArchiveFocus\("archive-back"\)/);
+    assert.doesNotMatch(controller, /scheduleArchiveFocus\("timeline-title"\)/);
     assert.match(
       controller,
       /elements\.conversationViewport\.getClientRects\(\)\.length === 0/,

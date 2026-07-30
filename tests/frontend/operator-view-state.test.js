@@ -195,7 +195,7 @@ describe("Operator view-only state", () => {
       type: "select-session",
     }), {
       surface: "transcript",
-      focus: "timeline-title",
+      focus: "archive-back",
     });
     assert.deepEqual(archiveSurfaceTransition("transcript", {
       type: "back",
