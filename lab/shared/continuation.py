@@ -13,7 +13,7 @@ import hmac
 import json
 import re
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 CONTINUATION_SCHEMA_VERSION: Final[int] = 1
 MAX_CONTINUATION_MESSAGES: Final[int] = 24
@@ -49,9 +49,10 @@ _CUTOFF_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset({"role", "content"})
+_T = TypeVar("_T")
 
 
-def _defensive_copy(value: Any) -> Any:
+def _defensive_copy(value: _T) -> _T:
     try:
         return copy.deepcopy(value)
     except RecursionError as exc:
