@@ -1,10 +1,12 @@
 # vLLM-Metal worker 운영
 
 이 문서는 macOS arm64에서 vLLM-Metal worker를 준비하고
-`gpt_oss_vllm`·`gemma_4_vllm` Target에 연결하는 절차를 설명합니다. 고정
-호환 모드에서는 worker를 별도 실행하고 `--allow-experimental`로 opt-in합니다.
-`--model-profiles` 관리형 모드에서는 launcher가 preflight된 worker를 직접
-시작·종료하며, browser는 allowlist된 profile ID만 선택합니다.
+`gpt_oss_vllm`·`gemma_4_vllm` Target에 연결하는 절차를 설명합니다. 기본
+관리형 mode는
+`~/Library/Application Support/aicomp-model-profiles/model-profiles.toml`을
+읽고 launcher가 preflight된 worker를 직접 시작·종료하며, browser는 allowlist된
+profile ID만 선택합니다. 명시적 fixed-model 호환 mode에서는 worker를 별도
+실행하고 `--allow-experimental`로 opt-in합니다.
 
 현재 지원되는 backend 이름은 다음처럼 구분합니다.
 
@@ -26,9 +28,9 @@ vLLM-Metal worker가 loopback OpenAI-compatible `/v1/chat/completions` API를
 이 경계를 지나도 Target runtime이 계속 소유합니다.
 
 vLLM은 이 저장소의 project dependency가 아닙니다. worker runtime은 project
-Python 3.11 밖에서 별도로 provision합니다. 고정 모드의 Target과
+Python 3.11 밖에서 별도로 provision합니다. fixed-model mode의 Target과
 `lab.operator_stack`은 이미 실행 중인 worker를 시작·종료·재시작하지 않습니다.
-관리형 모드에서는 stack supervisor만 worker·Target lifecycle을 소유하며 외부
+기본 관리형 mode에서는 stack supervisor만 worker·Target lifecycle을 소유하며 외부
 worker를 adopt하지 않습니다. 두 모드 모두 Target은 시작 시 `/v1/models`에 인증
 요청을 보내 선택한 `served_model_name`을 확인하고, 실패하면 HF·llama.cpp로
 전환하지 않고 시작을 거절합니다.
@@ -212,6 +214,7 @@ worker가 healthy 상태가 된 뒤 고정 통합 stack을 시작합니다.
 
 ```bash
 .venv/bin/python -m lab.operator_stack \
+  --fixed-model \
   --agent gpt_oss_vllm \
   --env sandbox \
   --allow-experimental \
@@ -223,14 +226,18 @@ Gemma는 `--agent gemma_4_vllm`과 해당 provider config를 사용합니다. la
 외부 worker를 소유하지 않으므로 stack 종료 시에도 worker는 자동으로 종료되지
 않습니다.
 
-## 관리형 모드: browser에서 profile 전환
+## 기본 관리형 mode: browser에서 profile 전환
 
 관리형 mode는 worker를 미리 띄우지 않습니다. 대신 owner-private model registry가
-startup allowlist와 모든 private launch material을 연결합니다. 복사 가능한
+startup allowlist와 모든 private launch material을 연결합니다. 기본 경로는
+`~/Library/Application Support/aicomp-model-profiles/model-profiles.toml`입니다.
+복사 가능한
 [예시 registry](operator-model-profiles.example.toml)는 deterministic,
 GPT-OSS vLLM, Gemma vLLM의 exact field 구성을 보여주지만 실제 path나 secret을
 포함하지 않아 그대로는 실행되지 않습니다. 실제 path를 채운 private 복사본은
-Git에 추가하지 않습니다.
+Git에 추가하지 않습니다. 안전한 최초 복사·permission·편집 명령은
+[Local Operator stack 운영 가이드](local-operator-stack.md#권장-실행-통합-실행기)를
+따릅니다.
 
 ```toml
 schema_version = 1
@@ -272,7 +279,15 @@ registry·provider config·chat template은 current-user `0600` regular file이�
 preflight되므로 registry에 한 profile이라도 잘못된 path, runtime attestation,
 model/parser 조합이 있으면 public Operator socket을 열기 전에 전체 startup이
 실패합니다. 모든 profile의 worker token은 서로 다르고 stack의 Target·Observer·
-Operator token과도 달라야 합니다.
+Operator token과도 달라야 합니다. 이 경우 fixed deterministic mode로 조용히
+fallback하지 않습니다. 실제 model switching에는 유효한 profile이 최소 2개
+필요합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack --open-browser
+```
+
+다른 registry를 사용할 때는 기본 경로를 override합니다.
 
 ```bash
 .venv/bin/python -m lab.operator_stack \
@@ -280,10 +295,11 @@ Operator token과도 달라야 합니다.
   --open-browser
 ```
 
-관리형 명령에는 고정 `--agent`, `--env`, `--provider-config`,
-`--allow-experimental` option을 함께 주지 않습니다. `--target-port`,
+explicit `--model-profiles`에는 fixed `--agent`, `--env`, `--provider-config`,
+`--allow-experimental` selector를 함께 주지 않습니다. `--target-port`,
 `--observer-port`, `--operator-port`, timeout과 state directory option은 그대로
-사용할 수 있습니다.
+사용할 수 있습니다. model switching 없이 외부 worker를 직접 관리하려면 앞 절의
+`--fixed-model` command를 사용합니다.
 
 launcher는 `default_profile`의 worker와 Target을 시작하고 readiness, Target
 handshake와 manifest를 확인한 뒤 통합 Operator 페이지 하나만 엽니다. browser가

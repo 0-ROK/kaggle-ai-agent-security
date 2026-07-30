@@ -105,8 +105,9 @@ replay**를 분리합니다.
   Target command를 proxy하지 않습니다. live reader와 archive catalog reader는
   credential이 분리되며 어느 reader도 ingest 또는 삭제를 수행할 수 없습니다.
 - **Stack supervisor:** 고정 mode는 기존 Target/external-worker 구성을 유지하고,
-  명시적 managed registry mode만 worker·Target lifecycle의 single writer가
-  됩니다. browser는 startup에 검증된 opaque profile ID만 선택합니다.
+  기본 managed mode와 명시적 registry override는 worker·Target lifecycle의
+  single writer가 됩니다. browser는 startup에 검증된 opaque profile ID만
+  선택합니다.
 - **공유 경계:** `lab.shared`는 runner와 target이 같은 의미로 해석해야 하는
   HTTP JSON schema, 인증, quota 기본값과 검증만 소유합니다. 공격 후보나 탐색
   정책은 이 패키지에 두지 않습니다.
@@ -192,15 +193,40 @@ release-age 또는 `exclude-newer` 때문에 실패하면 전역 설정을 우�
 
 아래 실행 예시는 `uv sync --locked` 후 생성된 `.venv`를 사용합니다.
 
-## 빠른 시작: deterministic Operator 전체 stack
+## 빠른 시작: Operator 전체 stack
 
-모델 다운로드 없이 Observer → Target → Operator를 한 포그라운드 launcher에서
-실행합니다. 기본 profile은 `sandbox + deterministic`입니다.
+Observer → Target → Operator와 선택한 profile에 필요한 model worker를 한
+포그라운드 launcher에서 실행합니다. 아무 fixed-model option도 주지 않으면
+launcher는 다음 owner-private registry를 사용하는 관리형 model switching mode로
+시작합니다.
+
+```text
+~/Library/Application Support/aicomp-model-profiles/model-profiles.toml
+```
+
+최초 한 번은 안전한 예시를 private directory로 복사하고, 사용할 모든 profile의
+placeholder를 실제 absolute path로 바꿉니다. 이미 만든 private registry를
+`cp -i`로 덮어쓰지 마십시오.
 
 ```bash
 uv sync --locked
+mkdir -p "$HOME/Library/Application Support/aicomp-model-profiles"
+chmod 700 "$HOME/Library/Application Support/aicomp-model-profiles"
+cp -i docs/operator-model-profiles.example.toml \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+chmod 600 \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+"${EDITOR:-vi}" \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
 .venv/bin/python -m lab.operator_stack --open-browser
 ```
+
+registry의 모든 profile은 public socket을 열기 전에 검증됩니다. 따라서
+placeholder, 누락된 runtime/provider config 또는 잘못된 permission이 하나라도
+있으면 시작이 명시적으로 실패하며 fixed deterministic mode로 조용히 fallback하지
+않습니다. 실제 model 전환에는 유효한 profile이 최소 2개 필요합니다. 다른 위치의
+registry는
+`--model-profiles "/absolute/private/model-profiles.toml"`로 지정합니다.
 
 - 통합 대화·실행 archive:
   [http://localhost:8767](http://localhost:8767)
@@ -212,10 +238,19 @@ uv sync --locked
   `~/Library/Application Support/aicomp-operator-stack/observer-console.token`
 
 브라우저는 자동 인증하지 않습니다. 통합 화면에 `operator.token`의 한 줄 값을
-입력한 뒤 `현재 대화`와 `보존 기록`을 전환합니다. 새 대화를 만들면 header에
-`모델 없음 → Deterministic rules`가 표시됩니다. 종료할 때는 launcher
-terminal에서 `Ctrl+C`를 한 번 누릅니다. state와 token을 재사용하는 방법,
-수동 3-process 실행, 관리형 model switching, 장애·보안·화면 점검은
+입력한 뒤 `현재 대화`와 `보존 기록`을 전환합니다. 새 대화의 header에는 registry
+default profile의 model과 framework가 표시됩니다. 종료할 때는 launcher
+terminal에서 `Ctrl+C`를 한 번 누릅니다.
+
+모델 전환이 필요 없는 이전의 static deterministic 동작은 명시적으로 선택합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack --fixed-model --open-browser
+```
+
+이 option은 기존 state directory, token, `observer.sqlite3`를 이동하거나
+초기화하지 않습니다. state와 token을 재사용하는 방법, registry 구성, 수동
+3-process 실행, 장애·보안·화면 점검은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 고정·관리형 vLLM worker profile은
 [vLLM-Metal worker 운영](docs/vllm-metal.md)에 별도로 설명합니다.
@@ -443,9 +478,10 @@ reasoning만 반환하고 final content를 비우면 `reasoning_without_final_co
 보정은 하지 않습니다.
 
 vLLM은 이 저장소의 dependency가 아닙니다. worker runtime 설치는 project Python
-3.11 밖에서 관리합니다. 고정 stack mode에서는 worker도 별도로 시작하지만,
-owner-private `--model-profiles` mode에서는 stack supervisor가 검증된 worker와
-Target lifecycle을 함께 소유합니다. target은 시작 시 worker의 `/v1/models`에
+3.11 밖에서 관리합니다. 명시적 fixed-model stack mode에서는 worker도 별도로
+시작하지만, 기본 owner-private managed mode 또는 explicit `--model-profiles`
+override에서는 stack supervisor가 검증된 worker와 Target lifecycle을 함께
+소유합니다. target은 시작 시 worker의 `/v1/models`에
 인증 요청을 보내 선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나
 호출이 실패하면 명시적으로 실패하며 HF/llama.cpp로 전환하지 않습니다.
 
@@ -526,8 +562,9 @@ archive에는 attach하지 않습니다. `현재 대화`와 `보존 기록`은 �
 화면 header와 각 message/tool record의 MODEL·FRAMEWORK·RUNTIME, 발생·완료
 시각과 공개 interaction correlation은 path-free manifest와 공유 DOM-free
 telemetry projection을 사용합니다. archive tool도 해당 interaction turn 안에
-유지됩니다. `--model-profiles` mode에서는 같은 페이지의 handoff rail이 정확한
-전환 시각, phase·bounded 단계 이력과 실패/복구 상태를 표시하며, 기존
+유지됩니다. 기본 managed mode와 explicit `--model-profiles` override에서는 같은
+페이지의 handoff rail이 정확한 전환 시각, phase·bounded 단계 이력과 실패/복구
+상태를 표시하며, 기존
 conversation을 종료하고 새 Target이 검증된 뒤에만 atomic binding을 활성화합니다.
 로그인 만료, Observer 장애, 반응형 화면, token·cookie 경계와 수동 실행은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.

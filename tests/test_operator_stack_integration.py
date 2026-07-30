@@ -273,6 +273,7 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
             str(operator_port),
             "--startup-timeout-s",
             "15",
+            "--fixed-model",
         ],
         cwd=ROOT,
         stdin=subprocess.DEVNULL,

@@ -1,9 +1,16 @@
-# Safe, non-secret template for lab.operator_stack --model-profiles.
+# Safe, non-secret template for the default lab.operator_stack managed mode.
 #
-# This file is intentionally not runnable as committed. Copy it into an
-# owner-private 0700 directory, replace every /ABSOLUTE/PRIVATE/... path, and
-# chmod the copied file to 0600. Provider configs contain their own private
-# worker token_file paths; never put token values in this registry.
+# The bare launcher reads:
+#   ~/Library/Application Support/aicomp-model-profiles/model-profiles.toml
+#
+# This file is intentionally not runnable as committed. Copy it to that path
+# (or pass an absolute override with --model-profiles), keep its directory at
+# 0700, replace every /ABSOLUTE/PRIVATE/... path, and chmod the copied file to
+# 0600. Remove profiles that are not fully provisioned: every listed profile
+# is preflighted before any public socket opens, with no fixed-model fallback.
+# At least two valid profiles are needed for an actual model switch. Provider
+# configs contain their own private worker token_file paths; never put token
+# values in this registry.
 
 schema_version = 1
 default_profile = "deterministic"

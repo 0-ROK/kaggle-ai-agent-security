@@ -1,29 +1,65 @@
 # Local Operator stack 운영 가이드
 
 이 문서는 한 Operator 페이지에서 Target과 직접 대화하고 Observer의 영구
-archive를 탐색하는 로컬 stack의 운영 절차를 설명합니다. 기본 deterministic
-구성은 Observer·Target·Operator 세 process이며, 관리형 vLLM profile은 현재
-worker 한 개를 추가합니다. 일반적인 확인에는 통합 실행기를 사용하고, 각 경계를
+archive를 탐색하는 로컬 stack의 운영 절차를 설명합니다. 기본 실행은
+owner-private registry를 사용하는 관리형 model switching mode입니다. 이 mode는
+Observer·Target·Operator 세 process와, 선택한 profile에 필요한 경우 model worker
+한 개를 함께 관리합니다. 일반적인 확인에는 통합 실행기를 사용하고, 각 경계를
 따로 진단할 때만 수동 실행 절차를 사용합니다. 통합 launcher는 `flock`과 POSIX
 signal을 사용하는 macOS/POSIX 로컬 운영 도구입니다.
 
 ## 권장 실행: 통합 실행기
 
-저장소 의존성을 먼저 설치한 뒤 다음 한 명령을 실행합니다.
+저장소 의존성을 먼저 설치합니다.
 
 ```bash
 uv sync --locked
+```
+
+아무 fixed-model option도 주지 않는 기본 실행은 다음 private registry를
+사용합니다.
+
+```text
+~/Library/Application Support/aicomp-model-profiles/model-profiles.toml
+```
+
+최초 한 번만 안전한 예시를 private directory로 복사합니다. `cp -i`가 기존
+registry의 덮어쓰기를 물으면 취소하십시오. 복사한 파일에서 사용할 모든
+`/ABSOLUTE/PRIVATE/...` placeholder를 실제 absolute path로 바꾸고, 준비되지 않은
+profile은 제거합니다.
+
+```bash
+mkdir -p "$HOME/Library/Application Support/aicomp-model-profiles"
+chmod 700 "$HOME/Library/Application Support/aicomp-model-profiles"
+cp -i docs/operator-model-profiles.example.toml \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+chmod 600 \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+"${EDITOR:-vi}" \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+```
+
+실제 model 전환에는 유효한 profile이 최소 2개 필요합니다. launcher는 registry의
+모든 profile과 private provider config, runtime attestation 및 worker command를
+public socket을 열기 전에 preflight합니다. default registry가 없거나 하나라도
+유효하지 않으면 시작이 실패하며 static deterministic mode로 조용히 fallback하지
+않습니다.
+
+준비가 끝나면 다음 한 명령을 실행합니다.
+
+```bash
 .venv/bin/python -m lab.operator_stack --open-browser
 ```
 
-기본 구성은 `sandbox + deterministic`이며 다음 순서로 자식 process를 시작하고
-각 경계에 맞는 readiness check를 통과할 때까지 기다립니다. Observer는 ingest와
+registry의 `default_profile`을 선택해 다음 순서로 자식 process를 시작하고 각
+경계에 맞는 readiness check를 통과할 때까지 기다립니다. Observer는 ingest와
 reader role bearer로 두 health endpoint를, Target은 bearer로 health와 handshake를
 확인합니다. Operator는 credential 없이 exact `Host`의 정적 root만 확인합니다.
 
 1. Observer: `127.0.0.1:8766`
-2. Target: `127.0.0.1:8765`
-3. Operator: `localhost:8767`
+2. 선택한 profile의 worker: 해당 profile이 필요로 할 때만 시작
+3. Target: `127.0.0.1:8765`
+4. Operator: `localhost:8767`
 
 `--open-browser`는 대화와 archive가 합쳐진 Operator 화면
 [http://localhost:8767](http://localhost:8767) 하나만 엽니다. 첫 화면에서
@@ -76,17 +112,18 @@ SQLite 본체·sidecar는 시작 전에 거부합니다. `0700` directory를 다
 
 포그라운드 log는 child별 `[observer]`, `[target]`, `[operator]`, 관리형
 `[worker-<profile>]`와 supervisor의 `[stack]` prefix로 합쳐집니다. 종료할 때는
-launcher terminal에서 `Ctrl+C`를 한 번 누릅니다. 고정 모드는
-Operator → Target → Observer 순으로 정리하고, 관리형 모드는 Operator와 현재
-Target·worker를 포함해 역순으로 정리합니다. 정상 종료 시 status 0을 반환합니다.
+launcher terminal에서 `Ctrl+C`를 한 번 누릅니다. 기본 관리형 mode는 Operator와
+현재 Target·worker를 포함해 역순으로 정리하고, fixed-model mode는
+Operator → Target → Observer 순으로 정리합니다. 정상 종료 시 status 0을
+반환합니다.
 
-자주 사용하는 option은 다음과 같습니다.
+다른 private registry를 사용할 때는 명시적으로 override합니다. state directory,
+port와 timeout option은 두 lifecycle mode에서 동일합니다.
 
 ```bash
 .venv/bin/python -m lab.operator_stack \
+  --model-profiles "/absolute/private/model-profiles.toml" \
   --state-dir "/absolute/private/state-directory" \
-  --agent deterministic \
-  --env sandbox \
   --target-port 8765 \
   --observer-port 8766 \
   --operator-port 8767 \
@@ -95,15 +132,23 @@ Target·worker를 포함해 역순으로 정리합니다. 정상 종료 시 stat
   --open-browser
 ```
 
+- option 없는 기본 managed mode는
+  `~/Library/Application Support/aicomp-model-profiles/model-profiles.toml`을
+  사용합니다.
+- `--model-profiles /absolute/private/model-profiles.toml`은 기본 registry 경로만
+  override하며 model switching은 계속 켜져 있습니다.
+- `--fixed-model`은 model switching을 끄고 `sandbox + deterministic` static
+  Target을 사용하는 명시적 호환 mode입니다.
+- 이전 명령과의 하위 호환을 위해 explicit `--agent`, `--env`,
+  `--provider-config` 또는 `--allow-experimental` selector도 fixed mode를
+  선택합니다.
 - `--agent`는 `deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`만 받습니다.
 - `--target-timeout-s`는 Operator가 한 Target 상호작용을 기다리는 최대
   시간이며 기본값은 600초입니다.
 - 고정 vLLM alias에는 `--allow-experimental`과 `--provider-config`가 모두
   필요합니다. 이 호환 모드에서는 worker를 launcher가 관리하지 않으므로 먼저
   별도 terminal에서 healthy 상태로 실행해야 합니다.
-- `--model-profiles /absolute/private/model-profiles.toml`은 browser model
-  switching을 켭니다. 이 관리형 모드에서는 고정 `--agent`, `--env`,
-  `--provider-config`, `--allow-experimental` option을 함께 지정하지 않습니다.
+- explicit `--model-profiles`와 fixed selector는 함께 지정하지 않습니다.
 - HF alias와 임의 child option 전달은 통합 실행기에서 지원하지 않습니다.
 - 같은 state directory는 `stack.lock`으로 한 process만 사용할 수 있습니다.
   세 IPv4 port 중 하나 또는 Operator의 `::1` port가 이미 사용 중이면 기존
@@ -147,24 +192,13 @@ archive의 완결성 표시는 보수적입니다. producer sequence gap 또는
 `완결성 미확인`, 관측 범위에서 gap/drop을 찾지 못한 run은 `최선 확인`입니다.
 `최선 확인`은 절대적인 전체 기록 보증을 뜻하지 않습니다.
 
-## 고정 모드와 관리형 model profile
+## 기본 관리형 mode와 fixed-model opt-out
 
-기본 명령과 `--agent ...` 명령은 **고정 모드**입니다. 모델 선택기는 비활성화되며
-launcher는 이미 healthy인 외부 vLLM worker를 adopt·종료하지 않습니다.
-
-브라우저에서 바꾸려면 profile registry를 owner-private directory로 복사하고 모든
-placeholder를 실제 absolute path로 바꿉니다. 저장소의
+option 없는 기본 명령은 앞 절에서 준비한 owner-private registry를 사용해 browser
+model switching을 켭니다. 저장소의
 [안전한 예시 registry](operator-model-profiles.example.toml)는 token 값이나 실제
 경로를 포함하지 않으며, 그대로는 의도적으로 실행되지 않습니다. 실제 경로를
 채운 복사본은 Git에 추가하지 않습니다.
-
-```bash
-mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-model-profiles"
-cp docs/operator-model-profiles.example.toml \
-  "/Users/<your-user>/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
-chmod 600 \
-  "/Users/<your-user>/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
-```
 
 registry의 exact top-level schema는 `schema_version`, `default_profile`,
 `profiles`이고 profile ID는 browser가 보낼 수 있는 유일한 선택 값입니다.
@@ -182,10 +216,17 @@ worker endpoint는 explicit `http://127.0.0.1:<port>`이고 세 stack service po
 달라야 합니다. 한 번에 profile 하나만 실행하므로 서로 다른 profile이 같은 worker
 port를 재사용할 수 있습니다.
 
+기본 registry로 시작합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack --open-browser
+```
+
+다른 위치의 owner-private registry를 사용할 때만 경로를 override합니다.
+
 ```bash
 .venv/bin/python -m lab.operator_stack \
-  --model-profiles \
-  "/Users/<your-user>/Library/Application Support/aicomp-model-profiles/model-profiles.toml" \
+  --model-profiles "/absolute/private/model-profiles.toml" \
   --open-browser
 ```
 
@@ -229,6 +270,27 @@ state에도 남습니다. `succeeded`가 되기 전에는 새 대화를 시작�
 전에 현재 run의 manifest 저장을 확인합니다. 새 Target은 새 run과 manifest를
 기록하므로 서로 다른 model의 session이 같은 archive session으로 합쳐지지 않습니다.
 
+model switching이 필요 없으면 static deterministic Target을 명시적으로
+선택합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack --fixed-model --open-browser
+```
+
+기존에 사용하던 explicit fixed selector도 계속 fixed mode를 선택합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack \
+  --agent deterministic \
+  --env sandbox \
+  --open-browser
+```
+
+관리형 mode로 전환하거나 fixed-model mode로 되돌려도 기본 state directory의
+token이나 `observer.sqlite3`는 이동·초기화되지 않습니다. 실행 중인 launcher를
+먼저 `Ctrl+C`로 종료하고 새 mode로 다시 시작합니다. 같은 state directory의
+`stack.lock`은 두 launcher의 동시 소유를 거부합니다.
+
 ## 수동 실행: 첫 실행
 
 수동 구성도 반드시 **Observer → Target → Operator** 순서로 시작합니다. 아래
@@ -236,7 +298,7 @@ state에도 남습니다. `succeeded`가 되기 전에는 새 대화를 시작�
 둡니다. 이 절의 수동 Operator는 고정 mode이므로 model selector가 비활성화됩니다.
 `--model-control-fd`는 launcher가 상속하는 private capability이며 사용자가 임의
 descriptor를 지정하는 option이 아닙니다. browser model switching에는 앞 절의
-`--model-profiles` 통합 launcher를 사용합니다.
+기본 managed launcher 또는 explicit `--model-profiles` override를 사용합니다.
 
 먼저 private state directory를 만듭니다.
 

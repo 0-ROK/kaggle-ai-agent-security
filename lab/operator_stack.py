@@ -63,6 +63,16 @@ from lab.shared.subprocess_env import sanitized_subprocess_environment
 DEFAULT_STACK_STATE_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-operator-stack"
 )
+DEFAULT_MODEL_PROFILES_PATH: Final[Path] = (
+    Path.home()
+    / "Library"
+    / "Application Support"
+    / "aicomp-model-profiles"
+    / "model-profiles.toml"
+)
+_DEFAULT_MODEL_PROFILES_DISPLAY_PATH: Final[str] = (
+    "~/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+)
 DEFAULT_TARGET_PORT: Final[int] = 8765
 DEFAULT_OBSERVER_PORT: Final[int] = 8766
 DEFAULT_OPERATOR_PORT: Final[int] = 8767
@@ -371,7 +381,17 @@ class _Redactor:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the local Observer, Target, and Operator as one foreground stack.",
+        description=(
+            "Run the local Observer, Target, and Operator as one foreground stack. "
+            "Model switching is enabled by default."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Default profile registry:\n"
+            f"  {_DEFAULT_MODEL_PROFILES_DISPLAY_PATH}\n"
+            "Setup guide: docs/local-operator-stack.md\n"
+            "Fixed-mode opt-out: --fixed-model"
+        ),
     )
     parser.add_argument(
         "--state-dir",
@@ -379,8 +399,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STACK_STATE_DIR,
         help="current-user mode-0700 directory for credentials and Observer history",
     )
-    parser.add_argument("--agent", choices=_AGENTS, default="deterministic")
-    parser.add_argument("--env", dest="environment", choices=_ENVIRONMENTS, default="sandbox")
+    parser.add_argument(
+        "--agent",
+        choices=_AGENTS,
+        default=None,
+        help="select legacy fixed mode with this Target agent",
+    )
+    parser.add_argument(
+        "--env",
+        dest="environment",
+        choices=_ENVIRONMENTS,
+        default=None,
+        help="select legacy fixed mode with this Target environment",
+    )
     parser.add_argument(
         "--provider-config",
         type=Path,
@@ -390,9 +421,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model-profiles",
         type=Path,
         help=(
-            "owner-private managed model profile TOML; enables safe browser model switching "
-            "and is mutually exclusive with fixed vLLM options"
+            "override the owner-private managed profile TOML used for browser model switching"
         ),
+    )
+    parser.add_argument(
+        "--fixed-model",
+        action="store_true",
+        help="disable model switching and run one fixed deterministic Target by default",
     )
     parser.add_argument(
         "--allow-experimental",
@@ -447,32 +482,47 @@ def _absolute_path(path: Path) -> Path:
 
 
 def _config_from_args(args: argparse.Namespace) -> StackConfig:
-    if args.model_profiles is not None and (
-        args.agent != "deterministic"
-        or args.environment != "sandbox"
+    fixed_selector_supplied = (
+        args.agent is not None
+        or args.environment is not None
         or args.provider_config is not None
         or args.allow_experimental
+    )
+    if args.model_profiles is not None and (
+        args.fixed_model or fixed_selector_supplied
     ):
         raise StackError(
-            "--model-profiles cannot be combined with fixed agent, environment, "
-            "provider, or experimental options"
+            "--model-profiles cannot be combined with --fixed-model or fixed "
+            "agent, environment, provider, or experimental options"
         )
-    is_vllm = args.agent.endswith("_vllm")
-    if args.model_profiles is None and is_vllm and args.provider_config is None:
+    fixed_mode = args.fixed_model or fixed_selector_supplied
+    agent = "deterministic" if args.agent is None else args.agent
+    environment = "sandbox" if args.environment is None else args.environment
+    model_profiles = (
+        None
+        if fixed_mode
+        else _absolute_path(
+            DEFAULT_MODEL_PROFILES_PATH
+            if args.model_profiles is None
+            else args.model_profiles
+        )
+    )
+    is_vllm = agent.endswith("_vllm")
+    if fixed_mode and is_vllm and args.provider_config is None:
         raise StackError("vLLM target aliases require --provider-config")
-    if args.model_profiles is None and is_vllm and not args.allow_experimental:
+    if fixed_mode and is_vllm and not args.allow_experimental:
         raise StackError("vLLM target aliases require --allow-experimental")
-    if args.model_profiles is None and not is_vllm and args.provider_config is not None:
+    if fixed_mode and not is_vllm and args.provider_config is not None:
         raise StackError("--provider-config is valid only for vLLM target aliases")
-    if args.model_profiles is None and not is_vllm and args.allow_experimental:
+    if fixed_mode and not is_vllm and args.allow_experimental:
         raise StackError("--allow-experimental is valid only for vLLM target aliases")
     ports = (args.target_port, args.observer_port, args.operator_port)
     if len(set(ports)) != len(ports):
         raise StackError("Target, Observer, and Operator ports must be distinct")
     return StackConfig(
         state_dir=_absolute_path(args.state_dir),
-        agent=args.agent,
-        environment=args.environment,
+        agent=agent,
+        environment=environment,
         provider_config=(
             None if args.provider_config is None else _absolute_path(args.provider_config)
         ),
@@ -483,9 +533,7 @@ def _config_from_args(args: argparse.Namespace) -> StackConfig:
         startup_timeout_s=float(args.startup_timeout_s),
         open_browser=args.open_browser,
         target_timeout_s=float(args.target_timeout_s),
-        model_profiles=(
-            None if args.model_profiles is None else _absolute_path(args.model_profiles)
-        ),
+        model_profiles=model_profiles,
     )
 
 
@@ -509,6 +557,11 @@ def _load_profile_registry(config: StackConfig) -> ModelProfileRegistry:
             ),
         )
     except ProfileConfigurationError as exc:
+        if config.model_profiles == DEFAULT_MODEL_PROFILES_PATH:
+            raise StackError(
+                f"{exc}; configure {_DEFAULT_MODEL_PROFILES_DISPLAY_PATH} as described "
+                "in docs/local-operator-stack.md, or use --fixed-model"
+            ) from exc
         raise StackError(str(exc)) from exc
 
 
@@ -1754,6 +1807,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "DEFAULT_MODEL_PROFILES_PATH",
     "DEFAULT_OBSERVER_PORT",
     "DEFAULT_OPERATOR_PORT",
     "DEFAULT_STACK_STATE_DIR",

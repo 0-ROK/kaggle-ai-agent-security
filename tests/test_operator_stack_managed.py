@@ -14,7 +14,11 @@ import pytest
 import lab.operator_stack as stack
 import lab.operator_stack_managed as managed
 from lab.operator_stack_control import LifecycleCommand, TransitionStatus
-from lab.operator_stack_profiles import ModelProfile, ModelProfileRegistry
+from lab.operator_stack_profiles import (
+    ModelProfile,
+    ModelProfileRegistry,
+    ProfileConfigurationError,
+)
 
 _INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 _CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
@@ -128,6 +132,54 @@ class _Guard:
 class _WorkerCommand:
     argv: tuple[str, ...]
     environment: dict[str, str]
+
+
+def test_missing_default_registry_fails_before_ports_state_or_children(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = stack.StackConfig(
+        state_dir=tmp_path / "state",
+        agent="deterministic",
+        environment="sandbox",
+        provider_config=None,
+        allow_experimental=False,
+        target_port=28765,
+        observer_port=28766,
+        operator_port=28767,
+        startup_timeout_s=1.0,
+        open_browser=True,
+        model_profiles=stack.DEFAULT_MODEL_PROFILES_PATH,
+    )
+    side_effects: list[str] = []
+    output = io.StringIO()
+
+    def fail_registry(*_args: Any, **_kwargs: Any) -> ModelProfileRegistry:
+        raise ProfileConfigurationError("model profile registry is unavailable or unsafe")
+
+    monkeypatch.setattr(stack, "load_model_profile_registry", fail_registry)
+    monkeypatch.setattr(
+        stack,
+        "_prepare_state",
+        lambda *_args, **_kwargs: side_effects.append("state"),
+    )
+
+    result = managed.run_managed_supervisor(
+        config,
+        deps=stack.RuntimeDeps(
+            operator_ipv6_guard_factory=lambda _port: side_effects.append("port"),
+            browser_open=lambda _url: side_effects.append("browser") or True,
+            output=output,
+        ),
+    )
+
+    assert result == 2
+    assert side_effects == []
+    rendered = output.getvalue()
+    assert "model profile registry is unavailable or unsafe" in rendered
+    assert "aicomp-model-profiles/model-profiles.toml" in rendered
+    assert "docs/local-operator-stack.md" in rendered
+    assert "--fixed-model" in rendered
 
 
 @pytest.mark.parametrize(

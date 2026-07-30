@@ -182,7 +182,12 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert defaults.startup_timeout_s == 300
     assert defaults.target_timeout_s == 600
     assert defaults.open_browser is False
-    assert defaults.model_profiles is None
+    assert defaults.model_profiles == stack.DEFAULT_MODEL_PROFILES_PATH
+
+    fixed = stack._config_from_args(parser.parse_args(["--fixed-model"]))
+    assert fixed.agent == "deterministic"
+    assert fixed.environment == "sandbox"
+    assert fixed.model_profiles is None
 
     provider = tmp_path / "provider.toml"
     selected = stack._config_from_args(
@@ -216,14 +221,34 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "arguments",
     [
+        ["--agent", "deterministic"],
+        ["--env", "sandbox"],
+    ],
+)
+def test_explicit_default_valued_legacy_selector_still_selects_fixed_mode(
+    arguments: list[str],
+) -> None:
+    config = stack._config_from_args(stack._build_parser().parse_args(arguments))
+
+    assert config.agent == "deterministic"
+    assert config.environment == "sandbox"
+    assert config.model_profiles is None
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
         ["--agent", "gpt_oss_vllm", "--allow-experimental"],
         ["--agent", "gpt_oss_vllm", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--allow-experimental"],
+        ["--model-profiles", "profiles.toml", "--agent", "deterministic"],
         ["--model-profiles", "profiles.toml", "--agent", "gpt_oss_vllm"],
+        ["--model-profiles", "profiles.toml", "--env", "sandbox"],
         ["--model-profiles", "profiles.toml", "--env", "gym"],
         ["--model-profiles", "profiles.toml", "--provider-config", "provider.toml"],
         ["--model-profiles", "profiles.toml", "--allow-experimental"],
+        ["--model-profiles", "profiles.toml", "--fixed-model"],
         ["--target-port", "9000", "--observer-port", "9000"],
     ],
 )
@@ -231,6 +256,14 @@ def test_cli_rejects_invalid_target_combinations(arguments: list[str]) -> None:
     args = stack._build_parser().parse_args(arguments)
     with pytest.raises(stack.StackError):
         stack._config_from_args(args)
+
+
+def test_cli_help_explains_default_switching_registry_and_fixed_opt_out() -> None:
+    help_text = stack._build_parser().format_help()
+
+    assert "--fixed-model" in help_text
+    assert "aicomp-model-profiles/model-profiles.toml" in help_text
+    assert "docs/local-operator-stack.md" in help_text
 
 
 @pytest.mark.parametrize(

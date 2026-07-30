@@ -96,17 +96,18 @@ def test_readme_quickstart_is_immediately_actionable() -> None:
     readme = _read(README)
     headings = re.findall(r"^## (.+)$", readme, flags=re.MULTILINE)
     requirements_index = headings.index("요구 사항과 설치")
-    assert headings[requirements_index + 1] == "빠른 시작: deterministic Operator 전체 stack"
+    assert headings[requirements_index + 1] == "빠른 시작: Operator 전체 stack"
 
-    section = _section(readme, "빠른 시작: deterministic Operator 전체 stack")
+    section = _section(readme, "빠른 시작: Operator 전체 stack")
     for required in (
         "uv sync --locked",
+        "aicomp-model-profiles/model-profiles.toml",
         ".venv/bin/python -m lab.operator_stack --open-browser",
+        "--fixed-model",
         "http://localhost:8767",
         "http://127.0.0.1:8766",
         "aicomp-operator-stack/operator.token",
         "aicomp-operator-stack/observer-console.token",
-        "모델 없음 → Deterministic rules",
         "Ctrl+C",
     ):
         assert required in section
@@ -133,6 +134,8 @@ def test_operator_stack_help_matches_documented_public_surface() -> None:
         "--agent",
         "--env",
         "--provider-config",
+        "--model-profiles",
+        "--fixed-model",
         "--allow-experimental",
         "--target-port",
         "--observer-port",
