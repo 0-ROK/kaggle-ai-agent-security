@@ -252,28 +252,30 @@
               <output class="continuation-status" id="continue-status"></output>
             </header>
 
-            <div class="conversation-scroll" id="conversation-scroll" role="region"
-                 aria-labelledby="timeline-title" tabindex="0">
-              <section class="empty-state" id="empty-state">
-                <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
-                <p class="kicker">NO SELECTED SESSION</p>
-                <h3>격리된 새 세션에서 시작합니다</h3>
-                <p>
-                  각 새 대화는 별도의 Target session입니다. 메시지, 생성 중인 응답,
-                  추론과 도구 단계에는 시각과 실행 출처가 함께 표시됩니다.
-                </p>
-                <button class="primary-button" id="empty-new-conversation" type="button">
-                  새 대화 만들기
-                </button>
-              </section>
-              <ol class="message-list" id="message-list"
-                  aria-label="선택한 세션의 메시지와 실행 단계"></ol>
-            </div>
+            <div class="conversation-viewport" id="conversation-viewport">
+              <div class="conversation-scroll" id="conversation-scroll" role="region"
+                   aria-labelledby="timeline-title" tabindex="0">
+                <section class="empty-state" id="empty-state">
+                  <div class="empty-orbit" aria-hidden="true"><i></i><i></i><i></i></div>
+                  <p class="kicker">NO SELECTED SESSION</p>
+                  <h3>격리된 새 세션에서 시작합니다</h3>
+                  <p>
+                    각 새 대화는 별도의 Target session입니다. 메시지, 생성 중인 응답,
+                    추론과 도구 단계에는 시각과 실행 출처가 함께 표시됩니다.
+                  </p>
+                  <button class="primary-button" id="empty-new-conversation" type="button">
+                    새 대화 만들기
+                  </button>
+                </section>
+                <ol class="message-list" id="message-list"
+                    aria-label="선택한 세션의 메시지와 실행 단계"></ol>
+              </div>
 
-            <button class="conversation-latest" id="conversation-latest" type="button"
-                    aria-controls="message-list" hidden>
-              최신 메시지 ↓
-            </button>
+              <button class="conversation-latest" id="conversation-latest" type="button"
+                      aria-controls="message-list" hidden>
+                최신 메시지 ↓
+              </button>
+            </div>
             <footer class="archive-view-footer" id="archive-footer" hidden>
               <p id="archive-window-note">화면에는 선택한 세션의 기록만 표시됩니다.</p>
               <button class="catalog-more" id="load-more-events" type="button" hidden>

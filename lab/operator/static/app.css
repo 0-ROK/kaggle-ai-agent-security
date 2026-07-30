@@ -28,8 +28,9 @@
 
 html,
 body {
-  min-height: 100%;
+  height: 100%;
   margin: 0;
+  overflow: hidden;
 }
 
 body {
@@ -70,7 +71,11 @@ textarea:focus-visible,
 }
 
 .app-shell {
-  min-height: 100vh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
 }
 
 .topbar {
@@ -216,7 +221,8 @@ textarea:focus-visible,
 .login-stage {
   align-items: center;
   display: grid;
-  min-height: calc(100vh - 76px);
+  min-height: 0;
+  overflow: auto;
   padding: 48px 24px;
   place-items: center;
 }
@@ -336,7 +342,10 @@ label {
 }
 
 .workspace {
-  min-height: calc(100vh - 76px);
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
 }
 
 .handoff-rail {
@@ -876,16 +885,17 @@ label {
 .workbench {
   display: grid;
   grid-template-columns: minmax(230px, 18vw) minmax(0, 1fr);
-  min-height: calc(100vh - 360px);
+  min-height: 0;
+  overflow: hidden;
 }
 
 .conversation-panel {
   background: var(--paper);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto auto auto;
-  max-height: calc(100vh - 360px);
-  min-height: 520px;
+  min-height: 0;
   min-width: 0;
+  overflow: hidden;
   position: relative;
 }
 
@@ -974,10 +984,18 @@ label {
   width: 1px;
 }
 
+.conversation-viewport {
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
 .conversation-scroll {
-  min-height: 420px;
+  height: 100%;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 30px clamp(20px, 6vw, 84px);
+  scrollbar-gutter: stable;
 }
 
 .empty-state {
@@ -1068,7 +1086,7 @@ label {
 .conversation-latest {
   background: var(--slate);
   border: 1px solid white;
-  bottom: 105px;
+  bottom: 12px;
   box-shadow: var(--shadow);
   color: white;
   font: 10px var(--mono);
@@ -1324,10 +1342,11 @@ label {
 .archive-panel {
   background: #edf2f8;
   border-right: 1px solid #b9c9dc;
-  max-height: calc(100vh - 360px);
-  min-height: 420px;
+  min-height: 0;
   min-width: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .archive-heading {
@@ -1683,13 +1702,12 @@ label {
   }
 
   .conversation-panel {
-    max-height: none;
+    min-height: 0;
   }
 
   .archive-panel {
     border-bottom: 1px solid #b9c9dc;
     border-right: 0;
-    max-height: none;
     min-height: 0;
   }
 
@@ -1744,7 +1762,6 @@ label {
   }
 
   .login-stage {
-    min-height: calc(100vh - 68px);
     padding: 24px 14px;
   }
 
@@ -1852,10 +1869,6 @@ label {
     margin: 8px 0 0;
   }
 
-  .workbench {
-    min-height: calc(100vh - 270px);
-  }
-
   .catalog-section {
     display: block;
     width: auto;
@@ -1867,7 +1880,6 @@ label {
   }
 
   .conversation-scroll {
-    min-height: 380px;
     padding: 24px 15px;
   }
 
@@ -1886,10 +1898,6 @@ label {
 
   .composer {
     padding: 12px;
-  }
-
-  .conversation-latest {
-    bottom: 96px;
   }
 
   .composer-entry {

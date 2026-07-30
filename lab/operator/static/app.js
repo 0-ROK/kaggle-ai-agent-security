@@ -148,6 +148,8 @@ const state = {
     followLatest: true,
     unseenCount: 0,
   },
+  conversationResizeAnchor: null,
+  conversationResizeFrame: null,
   modelControl: emptyModelControl(),
   modelReconciledOperationId: "",
   modelReconciliationPendingOperationId: "",
@@ -227,6 +229,7 @@ const elements = {
   liveHistoryNote: $("#live-history-note"),
   continueConversation: $("#continue-conversation"),
   continueStatus: $("#continue-status"),
+  conversationViewport: $("#conversation-viewport"),
   conversationScroll: $("#conversation-scroll"),
   emptyState: $("#empty-state"),
   emptyNewConversation: $("#empty-new-conversation"),
@@ -514,6 +517,11 @@ function showLogin(message = "") {
     followLatest: true,
     unseenCount: 0,
   };
+  state.conversationResizeAnchor = null;
+  if (state.conversationResizeFrame !== null) {
+    window.cancelAnimationFrame(state.conversationResizeFrame);
+    state.conversationResizeFrame = null;
+  }
   elements.messageList.textContent = "";
   resetLiveRecords();
   state.retry = null;
@@ -1214,6 +1222,34 @@ function isNearConversationBottom() {
   return remaining <= CONVERSATION_BOTTOM_THRESHOLD_PX;
 }
 
+function rememberConversationResizeAnchor() {
+  state.conversationResizeAnchor = state.conversationViewport.followLatest
+    ? null
+    : captureConversationAnchor(elements.conversationScroll, elements.messageList);
+}
+
+function scheduleConversationResizeRestore() {
+  if (state.conversationResizeFrame !== null) return;
+  const authEpochCurrent = captureAuthEpoch();
+  const frame = window.requestAnimationFrame(() => {
+    if (state.conversationResizeFrame !== frame) return;
+    state.conversationResizeFrame = null;
+    if (!authEpochCurrent() || elements.workspace.hidden) return;
+    if (state.conversationViewport.followLatest) {
+      elements.conversationScroll.scrollTop = elements.conversationScroll.scrollHeight;
+    } else {
+      restoreConversationAnchor(
+        elements.conversationScroll,
+        state.conversationRows,
+        state.conversationResizeAnchor,
+      );
+    }
+    rememberConversationResizeAnchor();
+    renderConversationLatest();
+  });
+  state.conversationResizeFrame = frame;
+}
+
 function renderConversationLatest() {
   const viewport = state.conversationViewport;
   elements.conversationLatest.hidden = viewport.followLatest || viewport.unseenCount === 0;
@@ -1383,12 +1419,15 @@ function renderTimelineContext(projection) {
 
 function renderConversation() {
   const projection = currentTimelineProjection();
+  renderTimelineContext(projection);
+  elements.emptyState.hidden = state.mode === "archive" || Boolean(state.conversation);
+  elements.retryRow.hidden = state.retry === null || state.mode === "archive";
+  if (state.retry) elements.retryMessage.textContent = state.retry.message;
   const nearBottom = isNearConversationBottom();
   const anchor = nearBottom
     ? { key: null, offset: 0 }
     : captureConversationAnchor(elements.conversationScroll, elements.messageList)
       || { key: null, offset: 0 };
-  renderTimelineContext(projection);
   reconcileConversationRows(projection);
   state.conversationViewport = nextConversationViewport(state.conversationViewport, {
     scopeKey: projection.scopeKey,
@@ -1409,9 +1448,9 @@ function renderConversation() {
       offset: state.conversationViewport.anchorOffset,
     });
   }
+  rememberConversationResizeAnchor();
   renderConversationLatest();
   announceConversationState(projection);
-  elements.emptyState.hidden = state.mode === "archive" || Boolean(state.conversation);
 
   const ready = projection.capability.canSend && conversationCanSend();
   elements.messageInput.disabled = !ready;
@@ -1424,8 +1463,6 @@ function renderConversation() {
     || !state.modelControl.targetAvailable
   );
   elements.emptyNewConversation.disabled = elements.newConversation.disabled;
-  elements.retryRow.hidden = state.retry === null || state.mode === "archive";
-  if (state.retry) elements.retryMessage.textContent = state.retry.message;
   updateComposerHint();
 }
 
@@ -1465,6 +1502,7 @@ function scrollConversation() {
   window.requestAnimationFrame(() => {
     if (!authEpochCurrent()) return;
     elements.conversationScroll.scrollTop = elements.conversationScroll.scrollHeight;
+    state.conversationResizeAnchor = null;
     renderConversationLatest();
   });
 }
@@ -2970,6 +3008,7 @@ elements.conversationScroll.addEventListener("scroll", () => {
     unseenCount: followLatest ? 0 : state.conversationViewport.unseenCount,
     unseenKeys: followLatest ? [] : state.conversationViewport.unseenKeys,
   };
+  rememberConversationResizeAnchor();
   renderConversationLatest();
 });
 elements.conversationLatest.addEventListener("click", () => {
@@ -2981,6 +3020,7 @@ elements.conversationLatest.addEventListener("click", () => {
   };
   elements.conversationScroll.focus({ preventScroll: true });
   elements.conversationScroll.scrollTop = elements.conversationScroll.scrollHeight;
+  state.conversationResizeAnchor = null;
   renderConversationLatest();
 });
 
@@ -3081,6 +3121,12 @@ window.addEventListener("focus", probeAuthentication);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") probeAuthentication();
 });
+
+const conversationResizeObserver = new ResizeObserver(
+  scheduleConversationResizeRestore,
+);
+conversationResizeObserver.observe(elements.conversationViewport);
+conversationResizeObserver.observe(elements.composer);
 
 setMode("active");
 updateCharacterCount();

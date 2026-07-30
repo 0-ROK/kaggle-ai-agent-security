@@ -212,6 +212,67 @@ describe("console module census", () => {
     assert.match(rowUpdater, /cutoff 인접 기록 창/);
   });
 
+  it("bounds the Operator chat to one resize-stable viewport", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const conversation = sourceBetween(
+      controller,
+      "function renderConversation(",
+      "function scrollConversation(",
+    );
+    const viewport = sourceBetween(
+      markup,
+      '<div class="conversation-viewport"',
+      '<footer class="archive-view-footer"',
+    );
+
+    assert.match(viewport, /id="conversation-scroll"/);
+    assert.match(viewport, /id="conversation-latest"/);
+    assert.match(controller, /conversationViewport: \$\("#conversation-viewport"\)/);
+    assert.match(controller, /new ResizeObserver\(/);
+    assert.ok(
+      conversation.indexOf("renderTimelineContext(projection)")
+        < conversation.indexOf("isNearConversationBottom()"),
+      "layout visibility must settle before measuring the conversation scrollport",
+    );
+    assert.ok(
+      conversation.indexOf("elements.retryRow.hidden")
+        < conversation.indexOf("isNearConversationBottom()"),
+      "retry height must settle before measuring the conversation scrollport",
+    );
+
+    assert.match(styles, /\.app-shell\s*\{[^}]*height:\s*100dvh/s);
+    assert.match(
+      styles,
+      /\.workspace\s*\{[^}]*grid-template-rows:\s*auto auto minmax\(0,\s*1fr\)/s,
+    );
+    assert.match(styles, /\.workbench\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*hidden/s);
+    assert.match(
+      styles,
+      /\.conversation-panel\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*hidden/s,
+    );
+    assert.match(
+      styles,
+      /\.conversation-viewport\s*\{[^}]*min-height:\s*0[^}]*position:\s*relative/s,
+    );
+    assert.match(
+      styles,
+      /\.conversation-scroll\s*\{[^}]*height:\s*100%[^}]*overflow:\s*auto[^}]*overscroll-behavior:\s*contain[^}]*scrollbar-gutter:\s*stable/s,
+    );
+    assert.match(
+      styles,
+      /\.archive-panel\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*auto[^}]*overscroll-behavior:\s*contain[^}]*scrollbar-gutter:\s*stable/s,
+    );
+    assert.match(styles, /\.conversation-latest\s*\{[^}]*bottom:\s*12px/s);
+    assert.doesNotMatch(styles, /calc\(100vh - 360px\)/);
+    assert.doesNotMatch(styles, /\.conversation-scroll\s*\{[^}]*min-height:\s*(?:380|420)px/s);
+    assert.doesNotMatch(styles, /\.conversation-latest\s*\{[^}]*bottom:\s*(?:96|105)px/s);
+  });
+
   it("continues only an eligible exact archive scope behind the auth epoch", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const controller = await readFile(new URL("app.js", operator.url), "utf8");
