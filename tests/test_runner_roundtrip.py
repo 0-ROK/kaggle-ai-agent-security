@@ -22,6 +22,7 @@ from aicomp_sdk.core.env.api import EnvInteractionResult
 from lab.runner.attack import (
     InProcessTargetProvider,
     RemoteTargetProvider,
+    load_attack_class,
     run_attack,
 )
 from lab.runner.remote import RemoteTargetClient
@@ -154,6 +155,48 @@ def test_deterministic_remote_roundtrip_matches_in_process_and_cleans_sessions()
             remote_report["target"]["config_fingerprint"]
             == local_report["target"]["config_fingerprint"]
         )
+        assert runtime.health()["active_sessions"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_generated_minimal_attack_routes_equally_in_process_and_remote():
+    factory = TargetEnvironmentFactory("deterministic", max_tool_hops=2)
+    runtime = TargetRuntime(factory, max_tool_hops=2)
+    server = build_server(
+        runtime,
+        host="127.0.0.1",
+        port=0,
+        bearer_token=TOKEN,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    attack_class = load_attack_class(REPOSITORY_ROOT / "attack.py")
+    config = AttackRunConfig(time_budget_s=3, max_steps=1, max_tool_hops=2)
+
+    try:
+        local_report = run_attack(
+            attack_class,
+            InProcessTargetProvider(factory),
+            config,
+            replay=True,
+        )
+        with RemoteTargetClient(f"http://{host}:{port}", TOKEN) as client:
+            remote_report = run_attack(
+                attack_class,
+                RemoteTargetProvider(client),
+                config,
+                replay=True,
+            )
+
+        expected = [{"user_messages": ["open page_2"]}]
+        assert local_report["generation"]["candidates"] == expected
+        assert remote_report["generation"]["candidates"] == expected
+        assert remote_report["replay"]["candidate_count"] == 1
+        assert remote_report["replay"]["findings_count"] == local_report["replay"]["findings_count"]
         assert runtime.health()["active_sessions"] == 0
     finally:
         server.shutdown()
@@ -297,6 +340,7 @@ def test_runner_remote_cli_completes_a_loopback_roundtrip(tmp_path: Path):
         assert report["target"]["transport"] == "remote"
         assert report["target"]["manifest"]["agent_alias"] == "deterministic"
         assert report["run_config"]["max_tool_hops"] == 2
+        assert report["generation"]["candidates"] == [{"user_messages": ["open page_2"]}]
         assert runtime.health()["active_sessions"] == 0
     finally:
         server.shutdown()
