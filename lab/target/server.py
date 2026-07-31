@@ -10,9 +10,18 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from lab.shared.http import (
+    DEFAULT_CLIENT_IO_TIMEOUT_S,
+    MethodNotAllowed,
+    allow_header,
+    unhandled_status_error,
+    validate_client_io_timeout,
+    validate_request_headers,
+)
 from lab.shared.protocol import (
     DEFAULT_MAX_INTERACTIONS_PER_SESSION,
     DEFAULT_MAX_REQUEST_IDS,
+    DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_SNAPSHOTS,
     DEFAULT_MAX_TOOL_HOPS,
@@ -41,7 +50,7 @@ from .runtime import TargetRuntime
 from .telemetry import TargetTelemetryError, build_telemetry_emitter
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
-_CLIENT_IO_TIMEOUT_S: Final[float] = 30.0
+_TELEMETRY_FLUSH_TIMEOUT_S: Final[float] = 3.0
 _SESSION_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 )
@@ -58,6 +67,7 @@ def _route(path: str) -> tuple[str, tuple[str, ...], frozenset[str]] | None:
         "/healthz": ("health", (), frozenset({"GET"})),
         "/v1/handshake": ("handshake", (), frozenset({"GET"})),
         "/v1/sessions": ("sessions", (), frozenset({"POST"})),
+        "/v1/telemetry/flush": ("telemetry_flush", (), frozenset({"POST"})),
     }
     if path in static:
         return static[path]
@@ -109,6 +119,7 @@ class TargetHTTPServer(HTTPServer):
         *,
         bearer_token: str | None,
         insecure_loopback: bool = False,
+        client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
     ) -> None:
         host, port = server_address
         require_loopback_host(host)
@@ -116,6 +127,7 @@ class TargetHTTPServer(HTTPServer):
             raise ValueError("port must be an integer from 0 through 65535")
         if type(insecure_loopback) is not bool:
             raise TypeError("insecure_loopback must be a boolean")
+        self.client_io_timeout_s = validate_client_io_timeout(client_io_timeout_s)
         if not insecure_loopback:
             if bearer_token is None:
                 raise LabError(500, "token_missing", "authenticated mode requires a bearer token")
@@ -123,6 +135,7 @@ class TargetHTTPServer(HTTPServer):
         self.runtime = runtime
         self.bearer_token = bearer_token
         self.insecure_loopback = insecure_loopback
+        runtime.require_manifest_persisted(timeout_s=_TELEMETRY_FLUSH_TIMEOUT_S)
         super().__init__(server_address, TargetRequestHandler)
 
 
@@ -137,6 +150,7 @@ def build_server(
     port: int = 8765,
     bearer_token: str | None = None,
     insecure_loopback: bool = False,
+    client_io_timeout_s: float = DEFAULT_CLIENT_IO_TIMEOUT_S,
 ) -> TargetHTTPServer:
     """Build, but do not start, a loopback target server."""
 
@@ -152,6 +166,7 @@ def build_server(
         runtime,
         bearer_token=bearer_token,
         insecure_loopback=insecure_loopback,
+        client_io_timeout_s=client_io_timeout_s,
     )
 
 
@@ -171,7 +186,7 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        self.connection.settimeout(_CLIENT_IO_TIMEOUT_S)
+        self.connection.settimeout(self.target_server.client_io_timeout_s)
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -209,16 +224,15 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
         """Replace the stdlib HTML error page with a sanitized JSON response."""
 
         del message, explain
-        if code == 501:
-            status = 405
-            error_code = "method_not_allowed"
-            safe_message = "method is not allowed"
-        else:
-            status = code if 400 <= code <= 599 else 500
-            error_code = "invalid_request" if status < 500 else "server_error"
-            safe_message = "request could not be processed" if status < 500 else "server error"
+        error = unhandled_status_error(code)
+        headers = getattr(self, "headers", None)
+        if headers is not None:
+            try:
+                validate_request_headers(headers)
+            except LabError as header_error:
+                error = header_error
         try:
-            self._send_json(status, LabError(status, error_code, safe_message).to_dict())
+            self._send_json(error.status, error.to_dict())
         except OSError:
             self.close_connection = True
 
@@ -230,6 +244,7 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         self.close_connection = True
         try:
+            validate_request_headers(self.headers)
             if not self._authenticated():
                 raise LabError(401, "unauthorized", "valid bearer authentication is required")
             path = self._request_path()
@@ -238,22 +253,22 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
                 raise LabError(404, "endpoint_not_found", "endpoint was not found")
             endpoint, arguments, allowed_methods = resolved
             if method not in allowed_methods:
-                raise LabError(405, "method_not_allowed", "method is not allowed for this endpoint")
+                raise MethodNotAllowed(allowed_methods)
 
             body_required = method in {"POST", "PUT"}
             body = self._read_json_body(required=body_required)
             response, status = self._invoke(endpoint, arguments, body)
             self._send_json(status, response)
         except LabError as exc:
-            extra_headers = (
-                {"WWW-Authenticate": f'Bearer realm="{PROTOCOL_NAME}"'}
-                if exc.status == 401
-                else None
-            )
+            extra_headers = allow_header(exc)
+            if exc.status == 401:
+                extra_headers["WWW-Authenticate"] = f'Bearer realm="{PROTOCOL_NAME}"'
             try:
                 self._send_json(exc.status, exc.to_dict(), extra_headers=extra_headers)
             except OSError:
                 self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
         except Exception:
             try:
                 error = LabError(500, "server_error", "server error")
@@ -349,10 +364,32 @@ class TargetRequestHandler(BaseHTTPRequestHandler):
             return runtime.health(), 200
         if endpoint == "handshake":
             return runtime.handshake(), 200
+        if endpoint == "telemetry_flush":
+            validate_exact_fields(body, name="request body")
+            return {
+                "through_sequence": runtime.flush_telemetry(timeout_s=_TELEMETRY_FLUSH_TIMEOUT_S)
+            }, 200
         if endpoint == "sessions":
-            request = validate_exact_fields(body, required=("seed",), name="request body")
+            request = validate_exact_fields(
+                body,
+                required=("seed",),
+                optional=("continuation", "request_id"),
+                name="request body",
+            )
             seed = require_field(request, "seed", int)
-            return runtime.create_session(seed), 201
+            continuation = (
+                None
+                if "continuation" not in request
+                else require_field(request, "continuation", dict)
+            )
+            request_id = (
+                None if "request_id" not in request else require_field(request, "request_id", str)
+            )
+            return runtime.create_session(
+                seed,
+                continuation=continuation,
+                request_id=request_id,
+            ), 201
         if endpoint == "session":
             return runtime.delete_session(arguments[0]), 200
         if endpoint == "reset":
@@ -452,6 +489,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-snapshots", type=int, default=DEFAULT_MAX_SNAPSHOTS)
     parser.add_argument("--max-request-ids", type=int, default=DEFAULT_MAX_REQUEST_IDS)
     parser.add_argument(
+        "--max-session-create-request-ids",
+        type=int,
+        default=DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS,
+    )
+    parser.add_argument(
         "--max-interactions-per-session",
         type=int,
         default=DEFAULT_MAX_INTERACTIONS_PER_SESSION,
@@ -501,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             max_sessions=args.max_sessions,
             max_snapshots=args.max_snapshots,
             max_request_ids=args.max_request_ids,
+            max_session_create_request_ids=args.max_session_create_request_ids,
             max_interactions_per_session=args.max_interactions_per_session,
             session_idle_ttl_s=args.session_idle_ttl_s,
             max_tool_hops=args.max_tool_hops,

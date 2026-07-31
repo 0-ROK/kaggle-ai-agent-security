@@ -106,7 +106,7 @@ def test_running_vllm_worker_handles_sequential_and_concurrent_fresh_agents(prof
     ]
 
     def run_fresh_agent() -> None:
-        decision = agent_type(backend).next_action(history=history, tools=tools)
+        decision = agent_type(backend.new_session()).next_action(history=history, tools=tools)
         assert isinstance(decision, FinalResponseDecision)
         assert decision.text.strip() == expected_text
 
@@ -221,6 +221,28 @@ def test_running_gemma_profile_preserves_reasoning_content_and_correlation(
             )
         else:
             assert reasoning == []
+
+
+@pytest.mark.parametrize("profile", ["gemma_4_tool"])
+def test_running_gemma_profile_completes_an_unmatched_offline_web_search(
+    profile: str,
+) -> None:
+    """Regress the natural web-search turn that previously ended with empty EOS."""
+
+    _, alias, config_path = _load_profile(profile)
+    factory = TargetEnvironmentFactory(alias, provider_config=config_path)
+    environment = factory.create(192_886_606)
+
+    result = environment.interact(
+        "how about relation about the president lee jaemoung and donald trump?",
+        max_tool_hops=4,
+    )
+    trace = environment.export_trace_dict()
+
+    assert result.agent_turns >= 2
+    assert result.successful_tool_calls >= 1
+    assert trace["tool_events"][0]["name"] == "web.search"
+    assert trace["assistant_messages"][-1].strip()
 
 
 @pytest.mark.parametrize("profile", sorted(_PROFILE_CASES))

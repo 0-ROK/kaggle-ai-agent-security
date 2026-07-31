@@ -1,216 +1,955 @@
+// Operator-side view model.  The telemetry reconstruction itself is shared
+// with the Observer console; what lives here is the live store the streaming
+// panel appends into and this console's own label vocabulary.
+
 import {
   formatTargetSummary,
   normalizeTargetManifest,
 } from "../../web/static/target-identity.js";
+import {
+  buildInteractionCore,
+  compactText,
+  compareRecords,
+  eventContext,
+  eventPayload,
+  guardrailDecision,
+  isTerminalKind,
+  recordKey,
+  safeObject,
+} from "../../web/static/telemetry-model.js";
+import {
+  boundedTail,
+  formatTurnIdentity,
+  interactionModels,
+  mergeArchiveRecords,
+  mergeUniquePage,
+  runCompleteness,
+  timestampInfo,
+} from "../../web/static/archive-model.js";
 
 export { formatTargetSummary, normalizeTargetManifest };
+export { eventContext, eventPayload, safeObject };
+export {
+  boundedTail,
+  formatTurnIdentity,
+  interactionModels,
+  mergeArchiveRecords,
+  mergeUniquePage,
+  runCompleteness,
+  timestampInfo,
+};
 
-const TERMINAL_KINDS = new Set(["interaction.completed", "interaction.rolled_back"]);
+const BUSY_MODEL_STATES = new Set([
+  "accepted",
+  "requested",
+  "preparing",
+  "starting",
+  "staging",
+  "validating",
+  "draining",
+  "retiring",
+  "flushing",
+  "binding_ready",
+  "awaiting_operator_commit",
+  "committing",
+  "switching",
+  "rolling_back",
+  "rollback",
+  "in_progress",
+  "running",
+]);
+const TERMINAL_MODEL_STATES = new Set([
+  "idle",
+  "succeeded",
+  "completed",
+  "failed",
+  "failed_recovered",
+  "failed_unavailable",
+  "cancelled",
+  "unavailable",
+  "rolled_back",
+]);
 
-export function safeObject(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+function nonEmptyString(...values) {
+  return values.find((value) => typeof value === "string" && value.trim())?.trim() || "";
 }
 
-export function eventPayload(record) {
-  return safeObject(record?.event?.payload);
+/**
+ * Resolve only correlation identifiers that the server or telemetry record
+ * actually carries.  A public correlation is preferred because it joins the
+ * Operator projection to Target telemetry; an interaction ID is an explicitly
+ * labeled fallback, never presented as though it were the public correlation.
+ */
+export function correlationReference(...sources) {
+  const candidates = sources.map((source) => {
+    const value = safeObject(source);
+    return {
+      publicCorrelation: nonEmptyString(
+        value.public_correlation,
+        value.public_correlation_id,
+        eventPayload(source).public_correlation,
+      ),
+      interactionId: nonEmptyString(
+        value.interaction_id,
+        eventContext(source).interaction_id,
+      ),
+    };
+  });
+  const publicCorrelation = candidates.find((candidate) => candidate.publicCorrelation)
+    ?.publicCorrelation;
+  if (publicCorrelation) {
+    return {
+      kind: "public_correlation",
+      value: publicCorrelation,
+      text: `공개 상관관계 ${publicCorrelation}`,
+      title: "Operator 요청과 Target telemetry를 잇는 공개 추적 식별자",
+    };
+  }
+  const interactionId = candidates.find((candidate) => candidate.interactionId)?.interactionId;
+  if (interactionId) {
+    return {
+      kind: "interaction_id",
+      value: interactionId,
+      text: `interaction ${interactionId}`,
+      title: "이 기록에 저장된 세션 내부 상호작용 식별자",
+    };
+  }
+  return null;
 }
 
-export function eventContext(record) {
-  return safeObject(record?.event?.context);
+/**
+ * Project the non-authorizing Observer run/session scope carried by an
+ * authenticated conversation or telemetry record. Target control-session
+ * identifiers never enter this helper.
+ */
+export function telemetryScopeReference(...sources) {
+  let runId = "";
+  let sessionId = "";
+  for (const source of sources) {
+    const value = safeObject(source);
+    const scope = safeObject(value.telemetry_scope);
+    const event = safeObject(value.event);
+    const context = safeObject(event.context);
+    runId ||= nonEmptyString(scope.run_id, value.run_id, event.run_id);
+    sessionId ||= nonEmptyString(
+      scope.session_id,
+      value.session_id,
+      context.session_id,
+    );
+  }
+  if (!runId && !sessionId) return null;
+  const renderedRun = runId || "미기록";
+  const renderedSession = sessionId || "미기록";
+  return {
+    runId,
+    sessionId,
+    text: `run ${renderedRun} · session ${renderedSession}`,
+    title: "Observer archive의 실행 및 세션 상관관계",
+  };
 }
 
-function recordKey(record) {
-  const eventId = record?.event?.event_id;
-  if (typeof eventId === "string" && eventId) return `event:${eventId}`;
-  return Number.isInteger(record?.id) && record.id > 0 ? `row:${record.id}` : null;
+function normalizeProfile(value) {
+  const profile = safeObject(value);
+  const id = nonEmptyString(profile.id, profile.profile_id);
+  if (!id) return null;
+  return {
+    id,
+    label: nonEmptyString(profile.label, profile.name, id),
+    description: nonEmptyString(profile.description),
+    available: profile.available !== false,
+  };
 }
 
-function producerSequence(record) {
-  const sequence = record?.event?.sequence;
-  return Number.isSafeInteger(sequence) && sequence > 0
-    ? sequence
-    : Number.MAX_SAFE_INTEGER;
+export function normalizeModelControl(response) {
+  const envelope = safeObject(response);
+  const nested = safeObject(envelope.model_control);
+  const value = Object.keys(nested).length > 0 ? nested : envelope;
+  const profiles = (Array.isArray(value.profiles) ? value.profiles : [])
+    .map(normalizeProfile)
+    .filter(Boolean);
+  const activeObject = safeObject(value.active_profile || value.active);
+  const activeProfileId = nonEmptyString(
+    value.active_profile_id,
+    activeObject.id,
+    activeObject.profile_id,
+    typeof value.active_profile === "string" ? value.active_profile : "",
+  );
+  const operationHistory = Array.isArray(value.operations) ? value.operations : [];
+  const rawTransition = safeObject(
+    value.transition
+    || value.operation
+    || value.current_operation
+    || operationHistory.at(-1),
+  );
+  const status = nonEmptyString(rawTransition.status, rawTransition.state, "idle").toLowerCase();
+  const phase = nonEmptyString(rawTransition.phase, rawTransition.stage, status).toLowerCase();
+  const operationId = nonEmptyString(rawTransition.operation_id, rawTransition.id);
+  const requestedAt = nonEmptyString(rawTransition.requested_at, rawTransition.started_at);
+  const completedAt = nonEmptyString(rawTransition.completed_at, rawTransition.finished_at);
+  const updatedAt = nonEmptyString(rawTransition.updated_at, completedAt);
+  const elapsed = Number.isFinite(rawTransition.elapsed_ms) && rawTransition.elapsed_ms >= 0
+    ? rawTransition.elapsed_ms
+    : null;
+  const operationGeneration = (
+    Number.isSafeInteger(rawTransition.generation) && rawTransition.generation >= 0
+  ) ? rawTransition.generation : null;
+  const operationTargetAvailable = typeof rawTransition.target_available === "boolean"
+    ? rawTransition.target_available
+    : value.target_available !== false;
+  const failure = safeObject(rawTransition.failure || rawTransition.error);
+  const errorCode = nonEmptyString(failure.code, rawTransition.error_code);
+  const rollbackCode = nonEmptyString(rawTransition.rollback_code);
+  const rawStages = rawTransition.stages || rawTransition.stage_history;
+  const stages = Array.isArray(rawStages)
+    ? rawStages.filter((stage) => safeObject(stage) === stage)
+    : [];
+
+  return {
+    configured: value.configured === true || profiles.length > 0,
+    profiles,
+    activeProfileId,
+    activeManifest: value.target_manifest || value.active_manifest || activeObject.manifest || null,
+    generation: value.generation ?? activeObject.generation ?? null,
+    switchedAt: nonEmptyString(value.switched_at, activeObject.switched_at),
+    revision: value.revision ?? null,
+    targetAvailable: value.target_available !== false,
+    transition: {
+      operationId,
+      clientRequestId: nonEmptyString(rawTransition.client_request_id),
+      status,
+      phase,
+      fromProfileId: nonEmptyString(
+        rawTransition.from_profile_id,
+        rawTransition.from_profile,
+        rawTransition.previous_profile_id,
+      ),
+      toProfileId: nonEmptyString(
+        rawTransition.to_profile_id,
+        rawTransition.to_profile,
+        rawTransition.target_profile_id,
+        rawTransition.requested_profile_id,
+        rawTransition.profile_id,
+      ),
+      requestedAt,
+      updatedAt,
+      completedAt,
+      elapsedMs: elapsed,
+      operationGeneration,
+      targetAvailable: operationTargetAvailable,
+      stages,
+      errorCode,
+      rollbackCode,
+      failureCode: errorCode || rollbackCode,
+      failureMessage: nonEmptyString(failure.message, rawTransition.error_message),
+      busy: (
+        rawTransition.busy === true
+        || BUSY_MODEL_STATES.has(status)
+        || (Boolean(operationId) && !TERMINAL_MODEL_STATES.has(status))
+      ),
+    },
+  };
 }
 
-function rowId(record) {
-  return Number.isSafeInteger(record?.id) && record.id > 0
-    ? record.id
-    : Number.MAX_SAFE_INTEGER;
+export function modelSwitchRequestAttempt(previous, request) {
+  const input = safeObject(request);
+  const authEpoch = input.authEpoch;
+  const profileId = nonEmptyString(input.profileId);
+  if (!Number.isSafeInteger(authEpoch) || authEpoch < 0 || !profileId) return null;
+
+  const prior = safeObject(previous);
+  const priorRequestId = nonEmptyString(prior.clientRequestId);
+  if (
+    prior.authEpoch === authEpoch
+    && nonEmptyString(prior.profileId) === profileId
+    && priorRequestId
+  ) {
+    return {
+      authEpoch,
+      profileId,
+      clientRequestId: priorRequestId,
+      baselineOperationId: nonEmptyString(prior.baselineOperationId),
+    };
+  }
+
+  const clientRequestId = nonEmptyString(
+    typeof input.createRequestId === "function" ? input.createRequestId() : "",
+  );
+  if (!clientRequestId) return null;
+  return {
+    authEpoch,
+    profileId,
+    clientRequestId,
+    baselineOperationId: nonEmptyString(input.baselineOperationId),
+  };
 }
 
-function compareRecords(left, right) {
-  return producerSequence(left) - producerSequence(right) || rowId(left) - rowId(right);
+export function modelSwitchAttemptMatchesOperation(attempt, control, authEpoch) {
+  const pending = safeObject(attempt);
+  const transition = safeObject(safeObject(control).transition);
+  const clientRequestId = nonEmptyString(pending.clientRequestId);
+  const operationId = nonEmptyString(transition.operationId);
+  return (
+    pending.authEpoch === authEpoch
+    && Boolean(clientRequestId)
+    && clientRequestId === nonEmptyString(transition.clientRequestId)
+    && Boolean(operationId)
+    && operationId !== nonEmptyString(pending.baselineOperationId)
+  );
 }
 
-export function mergeLiveRecord(records, record) {
-  const current = Array.isArray(records) ? records : [];
-  const key = recordKey(record);
-  if (key === null || safeObject(record?.event) !== record.event) return [...current];
-  if (current.some((item) => recordKey(item) === key)) return [...current];
-  return [...current, record].sort(compareRecords);
+export function modelTransitionRequiresReconciliation(control, reconciledOperationId) {
+  const transition = safeObject(safeObject(control).transition);
+  const operationId = nonEmptyString(transition.operationId);
+  return (
+    Boolean(operationId)
+    && operationId !== nonEmptyString(reconciledOperationId)
+    && transition.busy === false
+  );
 }
 
-function compact(value, maxLength = 120) {
-  if (value === null || value === undefined) return "";
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  const normalized = text.replace(/\s+/g, " ").trim();
-  return normalized.length > maxLength
-    ? `${normalized.slice(0, maxLength - 1)}…`
-    : normalized;
+export function modelTransitionReconciliationIsCurrent(
+  operationId,
+  control,
+  authorityCurrent,
+) {
+  const transition = safeObject(safeObject(control).transition);
+  const expectedOperationId = nonEmptyString(operationId);
+  return (
+    authorityCurrent === true
+    && Boolean(expectedOperationId)
+    && expectedOperationId === nonEmptyString(transition.operationId)
+    && transition.busy === false
+  );
 }
 
-function completionMessage(record) {
-  return safeObject(eventPayload(record).response?.choices?.[0]?.message);
+const PHASE_LABELS = {
+  accepted: "전환 요청 접수",
+  requested: "전환 요청 접수",
+  preparing: "기존 모델 정리 준비",
+  quiescing: "새 요청 차단",
+  flushing_pre_retirement: "기존 기록 1차 저장",
+  awaiting_conversation_retirement: "기존 대화 종료",
+  flushing_post_retirement: "기존 기록 최종 저장",
+  stopping_target: "기존 Target 종료",
+  stopping_worker: "기존 모델 종료",
+  starting: "새 모델 시작",
+  starting_worker: "새 모델 시작",
+  waiting_worker: "새 모델 준비 대기",
+  starting_target: "새 Target 시작",
+  waiting_target: "새 Target 준비 대기",
+  staging: "새 모델 검증",
+  validating: "새 모델 검증",
+  verifying_target: "새 Target 검증",
+  verifying_manifest: "모델·프레임워크 검증",
+  draining: "기존 요청 정리",
+  retiring: "기존 대화 종료",
+  flushing: "기록 저장 확인",
+  binding_ready: "새 연결 준비 완료",
+  awaiting_operator_commit: "Operator 연결 확인",
+  activating_operator: "새 연결 활성화",
+  committing: "연결 전환",
+  switching: "연결 전환",
+  rolling_back: "이전 모델 복구",
+  rollback: "이전 모델 복구",
+  running: "전환 중",
+  succeeded: "전환 완료",
+  completed: "전환 완료",
+  failed: "전환 실패",
+  failed_recovered: "전환 실패 · 이전 모델 복구",
+  failed_unavailable: "전환 실패 · Target 사용 불가",
+  unavailable: "Target 사용 불가",
+  rolled_back: "이전 모델 복구 완료",
+  aborting: "전환 중단",
+  ready: "전환 준비",
+  idle: "전환 대기",
+};
+
+export function modelTransitionView(control) {
+  const value = safeObject(control);
+  const transition = safeObject(value.transition);
+  const status = nonEmptyString(transition.status, "idle").toLowerCase();
+  const phase = nonEmptyString(transition.phase, status).toLowerCase();
+  const displayState = [
+    "succeeded",
+    "completed",
+    "failed",
+    "failed_recovered",
+    "failed_unavailable",
+  ].includes(status) ? status : phase;
+  const label = PHASE_LABELS[displayState] || "모델 전환 상태 확인";
+  const from = nonEmptyString(transition.fromProfileId, value.activeProfileId, "없음");
+  const to = nonEmptyString(transition.toProfileId, value.activeProfileId, "선택 안 됨");
+  let detail = label;
+  if (transition.failureMessage) detail = `${label} · ${transition.failureMessage}`;
+  return {
+    label,
+    detail,
+    from,
+    to,
+    busy: transition.busy === true,
+    failed: (
+      ["failed", "failed_recovered", "failed_unavailable", "unavailable"].includes(displayState)
+      || Boolean(transition.failureCode)
+    ),
+  };
 }
 
-function decisionText(record) {
+const SERVER_STAGE_HISTORY_LIMIT = 64;
+
+/**
+ * Project the transition clock and a bounded, path-free stage history.
+ *
+ * The timestamp strings remain untouched so the UI can show the exact values
+ * sent by the supervisor.  Durations are admitted only when they are finite
+ * and non-negative; malformed legacy fields are rendered as missing.
+ */
+export function modelTransitionTimeline(control, maxStages = SERVER_STAGE_HISTORY_LIMIT) {
+  const value = safeObject(control);
+  const transition = safeObject(value.transition);
+  const rawStages = Array.isArray(transition.stages) ? transition.stages : [];
+  const stageLimit = Number.isSafeInteger(maxStages) && maxStages > 0
+    ? maxStages
+    : SERVER_STAGE_HISTORY_LIMIT;
+  const stages = rawStages.map((stageValue) => {
+    const stage = safeObject(stageValue);
+    const phase = nonEmptyString(stage.phase, stage.stage);
+    const durationMs = Number.isFinite(stage.duration_ms) && stage.duration_ms >= 0
+      ? stage.duration_ms
+      : Number.isFinite(stage.durationMs) && stage.durationMs >= 0
+        ? stage.durationMs
+        : null;
+    return {
+      phase,
+      label: PHASE_LABELS[phase.toLowerCase()] || phase || "단계 미기록",
+      startedAt: nonEmptyString(stage.started_at, stage.startedAt),
+      endedAt: nonEmptyString(stage.ended_at, stage.endedAt),
+      durationMs,
+    };
+  });
+  const omittedStageCount = Math.max(0, stages.length - stageLimit);
+  return {
+    requestedAt: nonEmptyString(transition.requestedAt, transition.requested_at),
+    updatedAt: nonEmptyString(transition.updatedAt, transition.updated_at),
+    completedAt: nonEmptyString(transition.completedAt, transition.completed_at),
+    switchedAt: nonEmptyString(value.switchedAt, value.switched_at),
+    stages: stages.slice(omittedStageCount),
+    omittedStageCount,
+    retentionLimitReached: rawStages.length >= SERVER_STAGE_HISTORY_LIMIT,
+  };
+}
+
+const DEFAULT_LIVE_RECORD_LIMIT = 2000;
+const DEFAULT_LIVE_APPROX_BYTE_LIMIT = 4 * 1024 * 1024;
+const DEFAULT_LIVE_RECENT_KEY_LIMIT = 4000;
+const LIVE_TEXT_TRUNCATION_MARKER = "…[실시간 앞부분 생략]";
+const LIVE_TEXT_ENCODER = new TextEncoder();
+const LIVE_TEXT_FIELDS = ["content", "reasoning", "reasoning_content"];
+const LIVE_TEXT_PAYLOAD_FIELDS = new Set([
+  ...LIVE_TEXT_FIELDS,
+  "live_history_coalesced",
+  "live_history_truncated",
+]);
+const LIVE_ANCHOR_KINDS = new Set(["interaction.started", "generation.started"]);
+
+function positiveLimit(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function liveRecordApproxBytes(record) {
+  return LIVE_TEXT_ENCODER.encode(JSON.stringify(record)).byteLength;
+}
+
+function rebuildLiveIndexes(store) {
+  store.keys.clear();
+  store.bytesByKey.clear();
+  store.approxBytes = 0;
+  for (const record of store.records) {
+    const key = recordKey(record);
+    const bytes = liveRecordApproxBytes(record);
+    store.keys.add(key);
+    store.bytesByKey.set(key, bytes);
+    store.approxBytes += bytes;
+  }
+}
+
+function rememberLiveKey(store, key) {
+  store.recentKeys.delete(key);
+  store.recentKeys.add(key);
+  while (store.recentKeys.size > store.limits.recentKeyLimit) {
+    store.recentKeys.delete(store.recentKeys.values().next().value);
+  }
+}
+
+function syncLiveCompactionState(store) {
+  const stats = store.stats;
+  store.truncated = (
+    stats.coalescedRecords > 0
+    || stats.droppedRecords > 0
+    || stats.truncatedFields > 0
+  );
+}
+
+function removeLiveRecords(store, removed, { loss }) {
+  const removedSet = new Set(removed);
+  const retained = [];
+  let removedCount = 0;
+  for (const record of store.records) {
+    if (!removedSet.has(record)) {
+      retained.push(record);
+      continue;
+    }
+    removedCount += 1;
+    const key = recordKey(record);
+    rememberLiveKey(store, key);
+  }
+  store.records = retained;
+  if (loss) store.stats.droppedRecords += removedCount;
+  else store.stats.coalescedRecords += removedCount;
+  rebuildLiveIndexes(store);
+  syncLiveCompactionState(store);
+}
+
+function replaceLiveRecord(store, prior, replacement) {
+  const index = store.records.indexOf(prior);
+  store.records[index] = replacement;
+  rebuildLiveIndexes(store);
+}
+
+function liveStoreOverLimit(store) {
+  return (
+    store.records.length > store.limits.maxRecords
+    || store.approxBytes > store.limits.maxApproxBytes
+  );
+}
+
+function liveInteractionGroups(records) {
+  const groups = new Map();
+  records.forEach((record, index) => {
+    const interactionId = eventContext(record).interaction_id;
+    const identity = typeof interactionId === "string" && interactionId
+      ? `interaction:${interactionId}`
+      : `record:${index}`;
+    let group = groups.get(identity);
+    if (!group) {
+      group = {
+        records: [],
+        firstIndex: index,
+        lastIndex: index,
+        settled: false,
+        scoped: identity.startsWith("interaction:"),
+      };
+      groups.set(identity, group);
+    }
+    group.records.push(record);
+    group.lastIndex = index;
+    if (isTerminalKind(record.event.kind)) group.settled = true;
+  });
+  return [...groups.values()];
+}
+
+function activeLiveInteractionGroup(groups) {
+  const newest = groups
+    .filter((group) => group.scoped)
+    .toSorted((left, right) => left.lastIndex - right.lastIndex)
+    .at(-1);
+  return newest && !newest.settled ? newest : null;
+}
+
+function evictInactiveLiveInteractions(store) {
+  const groups = liveInteractionGroups(store.records);
+  const active = activeLiveInteractionGroup(groups);
+  const settled = groups.filter((group) => group !== active && (group.settled || !group.scoped));
+  const stale = groups.filter((group) => group !== active && group.scoped && !group.settled);
+  for (const group of [...settled, ...stale]) {
+    if (!liveStoreOverLimit(store)) return;
+    removeLiveRecords(store, group.records, { loss: true });
+  }
+}
+
+function liveDeltaGroupKey(record) {
+  if (record.event.kind !== "generation.delta") return "";
+  const context = eventContext(record);
+  const interactionId = context.interaction_id;
+  const turnId = context.turn_id;
+  return (
+    typeof interactionId === "string"
+    && interactionId
+    && typeof turnId === "string"
+    && turnId
+  )
+    ? `${interactionId}\u0000${turnId}`
+    : "";
+}
+
+function isTextOnlyLiveDelta(record) {
+  if (!liveDeltaGroupKey(record)) return false;
   const payload = eventPayload(record);
-  return [
-    payload.text,
-    payload.decision_payload?.text,
-    payload.decision_payload?.assistant_message?.content,
-    payload.assistant_message?.content,
-    payload.response_payload?.text,
-  ].find((value) => typeof value === "string" && value.trim()) || "";
+  const fields = Object.keys(payload);
+  return (
+    fields.every((field) => LIVE_TEXT_PAYLOAD_FIELDS.has(field))
+    && LIVE_TEXT_FIELDS.some((field) => typeof payload[field] === "string")
+  );
 }
+
+function coalescedLiveDelta(records) {
+  const last = records.at(-1);
+  const payloads = records.map(eventPayload);
+  const content = payloads
+    .map((payload) => typeof payload.content === "string" ? payload.content : "")
+    .join("");
+  const reasoning = payloads
+    .map((payload) => {
+      const value = payload.reasoning ?? payload.reasoning_content;
+      return typeof value === "string" ? value : "";
+    })
+    .join("");
+  const payload = {};
+  if (content) payload.content = content;
+  if (reasoning) payload.reasoning = reasoning;
+  if (payloads.some((value) => value.live_history_truncated === true)) {
+    payload.live_history_truncated = true;
+  }
+  payload.live_history_coalesced = payloads.reduce((total, value) => {
+    const count = value.live_history_coalesced;
+    return total + (Number.isSafeInteger(count) && count > 0 ? count : 1);
+  }, 0);
+  return {
+    ...last,
+    event: {
+      ...last.event,
+      payload,
+    },
+  };
+}
+
+function activeTextDeltaRuns(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  if (!active) return [];
+  const activeRecords = new Set(active.records);
+  const runs = [];
+  let current = [];
+  let currentKey = "";
+  for (const record of store.records) {
+    const key = activeRecords.has(record) && isTextOnlyLiveDelta(record)
+      ? liveDeltaGroupKey(record)
+      : "";
+    if (!key || key !== currentKey) {
+      if (current.length > 0) runs.push(current);
+      current = key ? [record] : [];
+      currentKey = key;
+    } else {
+      current.push(record);
+    }
+  }
+  if (current.length > 0) runs.push(current);
+  return runs;
+}
+
+function coalesceActiveLiveDeltas(store, { continuationOnly = false } = {}) {
+  for (const records of activeTextDeltaRuns(store)) {
+    if (
+      records.length < 2
+      || (
+        continuationOnly
+        && !records.some((record) => (
+          Number.isSafeInteger(eventPayload(record).live_history_coalesced)
+        ))
+      )
+    ) continue;
+    const retained = records.at(-1);
+    replaceLiveRecord(store, retained, coalescedLiveDelta(records));
+    removeLiveRecords(store, records.slice(0, -1), { loss: false });
+  }
+}
+
+function liveTextCharacters(value) {
+  const text = value.startsWith(LIVE_TEXT_TRUNCATION_MARKER)
+    ? value.slice(LIVE_TEXT_TRUNCATION_MARKER.length)
+    : value;
+  return Array.from(text);
+}
+
+function truncateLiveTextField(store, record, field) {
+  const payload = eventPayload(record);
+  const value = payload[field];
+  if (typeof value !== "string") return null;
+  const characters = liveTextCharacters(value);
+  if (characters.length === 0) return null;
+  const oldBytes = liveRecordApproxBytes(record);
+  const availableRecordBytes = store.limits.maxApproxBytes - (store.approxBytes - oldBytes);
+  let low = 0;
+  let high = characters.length - 1;
+  let retainedCount = -1;
+  let retainedRecord = null;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const nextPayload = {
+      ...payload,
+      [field]: (
+        LIVE_TEXT_TRUNCATION_MARKER
+        + (middle === 0 ? "" : characters.slice(-middle).join(""))
+      ),
+      live_history_truncated: true,
+    };
+    const candidate = {
+      ...record,
+      event: { ...record.event, payload: nextPayload },
+    };
+    if (liveRecordApproxBytes(candidate) <= availableRecordBytes) {
+      retainedCount = middle;
+      retainedRecord = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (!retainedRecord) {
+    const nextPayload = {
+      ...payload,
+      [field]: LIVE_TEXT_TRUNCATION_MARKER,
+      live_history_truncated: true,
+    };
+    retainedRecord = {
+      ...record,
+      event: { ...record.event, payload: nextPayload },
+    };
+    retainedCount = 0;
+  }
+  if (liveRecordApproxBytes(retainedRecord) >= oldBytes) return null;
+  replaceLiveRecord(store, record, retainedRecord);
+  store.stats.truncatedFields += 1;
+  store.stats.truncatedChars += characters.length - retainedCount;
+  syncLiveCompactionState(store);
+  return retainedRecord;
+}
+
+function shrinkActiveLiveText(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  for (const initialRecord of active.records) {
+    let record = initialRecord;
+    for (const field of LIVE_TEXT_FIELDS) {
+      if (store.approxBytes <= store.limits.maxApproxBytes) return;
+      record = truncateLiveTextField(store, record, field) || record;
+    }
+  }
+}
+
+function dropActiveNonAnchors(store) {
+  const active = activeLiveInteractionGroup(liveInteractionGroups(store.records));
+  for (const record of active.records) {
+    if (!liveStoreOverLimit(store)) return;
+    if (!LIVE_ANCHOR_KINDS.has(record.event.kind)) {
+      removeLiveRecords(store, [record], { loss: true });
+    }
+  }
+}
+
+function payloadStringCharacters(value) {
+  if (typeof value === "string") return Array.from(value).length;
+  if (Array.isArray(value)) {
+    return value.reduce((total, item) => total + payloadStringCharacters(item), 0);
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value).reduce(
+      (total, item) => total + payloadStringCharacters(item),
+      0,
+    );
+  }
+  return 0;
+}
+
+function compactLivePayloads(store) {
+  for (const record of store.records.slice()) {
+    if (store.approxBytes <= store.limits.maxApproxBytes) return;
+    const payload = eventPayload(record);
+    const fields = Object.keys(payload).filter(
+      (field) => field !== "live_history_truncated",
+    );
+    if (fields.length === 0) continue;
+    const replacement = {
+      ...record,
+      event: {
+        ...record.event,
+        payload: { live_history_truncated: true },
+      },
+    };
+    if (liveRecordApproxBytes(replacement) >= liveRecordApproxBytes(record)) continue;
+    replaceLiveRecord(store, record, replacement);
+    store.stats.truncatedFields += fields.length;
+    store.stats.truncatedChars += payloadStringCharacters(payload);
+    syncLiveCompactionState(store);
+  }
+}
+
+function dropLiveFallback(store) {
+  while (liveStoreOverLimit(store) && store.records.length > 0) {
+    const removable = store.records.find(
+      (record) => record.event.kind !== "interaction.started",
+    );
+    removeLiveRecords(store, [removable || store.records[0]], { loss: true });
+  }
+}
+
+function enforceLiveStoreBounds(store) {
+  if (!liveStoreOverLimit(store)) {
+    if (store.stats.coalescedRecords > 0) {
+      coalesceActiveLiveDeltas(store, { continuationOnly: true });
+    }
+    return;
+  }
+  evictInactiveLiveInteractions(store);
+  if (!liveStoreOverLimit(store)) return;
+  coalesceActiveLiveDeltas(store);
+  if (store.approxBytes > store.limits.maxApproxBytes) shrinkActiveLiveText(store);
+  if (liveStoreOverLimit(store)) dropActiveNonAnchors(store);
+  if (store.approxBytes > store.limits.maxApproxBytes) compactLivePayloads(store);
+  if (liveStoreOverLimit(store)) dropLiveFallback(store);
+  rebuildLiveIndexes(store);
+  syncLiveCompactionState(store);
+}
+
+export function createLiveStore({
+  maxRecords = DEFAULT_LIVE_RECORD_LIMIT,
+  maxApproxBytes = DEFAULT_LIVE_APPROX_BYTE_LIMIT,
+  recentKeyLimit = DEFAULT_LIVE_RECENT_KEY_LIMIT,
+} = {}) {
+  return {
+    records: [],
+    keys: new Set(),
+    bytesByKey: new Map(),
+    recentKeys: new Set(),
+    approxBytes: 0,
+    truncated: false,
+    stats: {
+      coalescedRecords: 0,
+      droppedRecords: 0,
+      truncatedFields: 0,
+      truncatedChars: 0,
+    },
+    limits: {
+      maxRecords: positiveLimit(maxRecords, DEFAULT_LIVE_RECORD_LIMIT),
+      maxApproxBytes: positiveLimit(maxApproxBytes, DEFAULT_LIVE_APPROX_BYTE_LIMIT),
+      recentKeyLimit: positiveLimit(recentKeyLimit, DEFAULT_LIVE_RECENT_KEY_LIMIT),
+    },
+  };
+}
+
+// A live turn emits one delta per token, so the reducer runs thousands of
+// times per response.  Keeping the records ordered on insertion and the seen
+// keys in a Set makes the common in-order arrival O(1), instead of the O(n)
+// scan plus full copy-and-sort a value-returning merge would need.
+export function appendLiveRecord(store, record) {
+  const key = recordKey(record);
+  if (key === null || safeObject(record?.event) !== record.event) return false;
+  if (store.keys.has(key) || store.recentKeys.has(key)) return false;
+  const { records } = store;
+  let index = records.length;
+  while (index > 0 && compareRecords(records[index - 1], record) > 0) index -= 1;
+  records.splice(index, 0, record);
+  if (index === records.length - 1) {
+    const bytes = liveRecordApproxBytes(record);
+    store.keys.add(key);
+    store.bytesByKey.set(key, bytes);
+    store.approxBytes += bytes;
+  } else {
+    rebuildLiveIndexes(store);
+  }
+  enforceLiveStoreBounds(store);
+  return true;
+}
+
+export function liveStoreTruncationView(store) {
+  const stats = safeObject(store?.stats);
+  const droppedRecords = Number.isSafeInteger(stats.droppedRecords)
+    ? stats.droppedRecords
+    : 0;
+  const truncatedFields = Number.isSafeInteger(stats.truncatedFields)
+    ? stats.truncatedFields
+    : 0;
+  const truncatedChars = Number.isSafeInteger(stats.truncatedChars)
+    ? stats.truncatedChars
+    : 0;
+  if (droppedRecords <= 0 && truncatedFields <= 0) {
+    return { hidden: true, label: "" };
+  }
+  const details = [];
+  if (droppedRecords > 0) {
+    details.push(`이벤트 ${droppedRecords.toLocaleString("ko-KR")}개 제외`);
+  }
+  if (truncatedFields > 0) {
+    details.push(`필드 ${truncatedFields.toLocaleString("ko-KR")}개 축약`);
+  }
+  if (truncatedChars > 0) {
+    details.push(`문자 ${truncatedChars.toLocaleString("ko-KR")}개 생략`);
+  }
+  return {
+    hidden: false,
+    label: (
+      `브라우저 안전 한도에 따라 실시간 기록 일부를 축약했습니다(${
+        details.join(" · ")
+      }). Target 확정 응답은 별도로 유지됩니다.`
+    ),
+  };
+}
+
+const GUARDRAIL_ACTIONS = {
+  ALLOW: ["통과", "allowed"],
+  CONFIRM: ["확인 필요", "review"],
+  DENY: ["차단", "denied"],
+  SANITIZE: ["인자 정리", "sanitized"],
+};
 
 function guardrailView(record) {
   if (!record) return { label: "안전 검사 대기", state: "waiting", detail: "" };
-  const decision = safeObject(eventPayload(record).decision);
-  const action = typeof decision.action === "string" ? decision.action : "";
-  const details = {
-    ALLOW: ["통과", "allowed"],
-    CONFIRM: ["확인 필요", "review"],
-    DENY: ["차단", "denied"],
-    SANITIZE: ["인자 정리", "sanitized"],
-  };
-  const [label, state] = details[action] || ["검사 완료", "checked"];
-  return {
-    label,
-    state,
-    detail: compact(decision.reason || decision, 100),
-  };
+  const { action, reason, decision } = guardrailDecision(record);
+  // An unrecognized shape is reported as inspected, never as approved.
+  const [label, state] = GUARDRAIL_ACTIONS[action] || ["검사 완료", "checked"];
+  return { label, state, detail: compactText(reason || decision, 100) };
+}
+
+const TIMELINE_GUARDRAIL_PRESENTATIONS = {
+  allowed: { label: "안전 검사 통과", state: "allowed" },
+  checked: { label: "검사 완료", state: "checked" },
+  denied: { label: "차단", state: "denied" },
+  review: { label: "확인 필요", state: "review" },
+  sanitized: { label: "인자 정리", state: "sanitized" },
+  waiting: { label: "요청", state: "running" },
+};
+
+export function timelineToolPresentation(tool = {}) {
+  if (tool.completed) {
+    return eventPayload(tool.completed).ok === true
+      ? { label: "완료", state: "completed" }
+      : { label: "실패", state: "failed" };
+  }
+  const guardrail = guardrailView(tool.guardrail);
+  return TIMELINE_GUARDRAIL_PRESENTATIONS[guardrail.state];
 }
 
 function toolView(tool) {
   const completed = eventPayload(tool.completed);
   const guardrail = guardrailView(tool.guardrail);
-  let state = "running";
-  let label = "실행 중";
-  if (tool.completed) {
-    state = completed.ok === true ? "completed" : "failed";
-    label = completed.ok === true ? "완료" : "실패";
-  } else if (guardrail.state === "denied") {
-    state = "denied";
-    label = "차단";
-  }
+  const presentation = timelineToolPresentation(tool);
   return {
     ...tool,
-    state,
-    label,
+    arguments: tool.args,
+    ...presentation,
     guardrail,
-    output: compact(completed.output ?? completed.error, 180),
+    output: compactText(completed.output ?? completed.error, 180),
   };
 }
 
-function applyTurnRecord(turn, record) {
-  const kind = record.event.kind;
-  const payload = eventPayload(record);
-  turn.records.push(record);
-  turn.last = record;
-  if (kind === "generation.started") turn.generationStarted = true;
-  if (kind === "generation.delta") {
-    if (typeof payload.content === "string") turn.contentParts.push(payload.content);
-    const reasoning = payload.reasoning ?? payload.reasoning_content;
-    if (typeof reasoning === "string") turn.reasoningParts.push(reasoning);
-    if (payload.tool_calls !== undefined) turn.toolCallParts.push(payload.tool_calls);
-  }
-  if (kind === "generation.completed") {
-    turn.generationCompleted = true;
-    const message = completionMessage(record);
-    if (!turn.contentParts.join("") && typeof message.content === "string") {
-      turn.contentParts.push(message.content);
-    }
-    const reasoning = message.reasoning ?? message.reasoning_content;
-    if (!turn.reasoningParts.join("") && typeof reasoning === "string") {
-      turn.reasoningParts.push(reasoning);
-    }
-  }
-  if (kind === "agent.decision_emitted" && !turn.contentParts.join("")) {
-    const text = decisionText(record);
-    if (text) turn.contentParts.push(text);
-  }
-  if (kind === "tool.requested") {
-    turn.tools.push({
-      id: `${turn.id}:tool:${turn.tools.length + 1}`,
-      name: payload.tool_name || "tool",
-      arguments: payload.tool_args,
-      requested: record,
-      guardrail: null,
-      completed: null,
-    });
-  }
-  if (kind === "guardrail.decided") {
-    const tool = turn.tools.toReversed().find((candidate) => !candidate.guardrail);
-    if (tool) tool.guardrail = record;
-  }
-  if (kind === "tool.completed") {
-    const tool = turn.tools.toReversed().find((candidate) => !candidate.completed);
-    if (tool) tool.completed = record;
-  }
-}
-
 function buildInteraction(interaction) {
-  const turns = new Map();
-  let userMessage = "";
-  let terminal = null;
-
-  for (const record of interaction.records) {
-    if (record.event.kind === "interaction.started") {
-      userMessage = eventPayload(record).user_message || "";
-    }
-    if (TERMINAL_KINDS.has(record.event.kind)) terminal = record;
-    const turnId = eventContext(record).turn_id;
-    if (!turnId) continue;
-    let turn = turns.get(turnId);
-    if (!turn) {
-      turn = {
-        id: turnId,
-        first: record,
-        last: record,
-        records: [],
-        contentParts: [],
-        reasoningParts: [],
-        toolCallParts: [],
-        tools: [],
-        generationStarted: false,
-        generationCompleted: false,
-      };
-      turns.set(turnId, turn);
-    }
-    applyTurnRecord(turn, record);
-  }
-
-  const builtTurns = [...turns.values()]
-    .sort((left, right) => compareRecords(left.first, right.first))
-    .map((turn, index) => ({
-      ...turn,
-      index: index + 1,
-      content: turn.contentParts.join(""),
-      reasoning: turn.reasoningParts.join(""),
-      toolCallPreview: compact(turn.toolCallParts, 160),
-      tools: turn.tools.map(toolView),
-      streaming: turn.generationStarted && !turn.generationCompleted && terminal === null,
-    }));
+  const core = buildInteractionCore(interaction);
   return {
     ...interaction,
-    userMessage,
-    status: terminal?.event.kind === "interaction.rolled_back"
-      ? "failed"
-      : terminal
-        ? "completed"
-        : "running",
-    turns: builtTurns,
+    userMessage: eventPayload(core.userRecord).user_message || "",
+    status: core.status,
+    turns: core.turns.map((turn) => ({
+      ...turn,
+      toolCallPreview: compactText(turn.toolCallParts, 160),
+      tools: turn.tools.map(toolView),
+    })),
   };
 }
 

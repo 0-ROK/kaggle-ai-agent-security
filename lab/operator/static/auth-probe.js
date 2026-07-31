@@ -1,5 +1,31 @@
 export const AUTH_PROBE_THROTTLE_MS = 30_000;
 
+export function createEpochCapture(getEpoch) {
+  return function captureEpoch() {
+    const epoch = getEpoch();
+    return () => getEpoch() === epoch;
+  };
+}
+
+export function createSingleFlight() {
+  let active = null;
+  return {
+    begin() {
+      if (active !== null) return null;
+      active = {};
+      return active;
+    },
+    end(token) {
+      if (active !== token) return false;
+      active = null;
+      return true;
+    },
+    isActive() {
+      return active !== null;
+    },
+  };
+}
+
 function unauthorized(error) {
   return typeof error === "object" && error !== null && error.status === 401;
 }

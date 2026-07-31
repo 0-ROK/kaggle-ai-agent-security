@@ -51,6 +51,12 @@ def _provider(
     template_fingerprint: str = TEMPLATE_FINGERPRINT,
     paged_attention: bool = False,
     enable_thinking: bool | None = None,
+    max_model_len: int = 8192,
+    max_num_batched_tokens: int | None = None,
+    enable_chunked_prefill: bool | None = None,
+    enable_prefix_caching: bool | None = None,
+    max_new_tokens: int | None = None,
+    timeout_s: float | None = None,
 ) -> VllmProviderConfig:
     model_path = tmp_path / "artifact"
     model_path.mkdir()
@@ -67,14 +73,30 @@ def _provider(
         token_file=token_file,
         runtime_version=vllm_metal_worker.PINNED_RUNTIME.runtime_version,
         chat_template_fingerprint=template_fingerprint,
-        max_model_len=8192,
+        max_model_len=max_model_len,
         max_num_seqs=1,
+        max_num_batched_tokens=(
+            (2048 if paged_attention else 8192)
+            if max_num_batched_tokens is None
+            else max_num_batched_tokens
+        ),
         gpu_memory_utilization=0.8,
         tool_parser=tool_parser,
-        timeout_s=300,
+        timeout_s=(
+            {32768: 600, 65536: 900, 131072: 1800}.get(max_model_len, 300)
+            if timeout_s is None
+            else timeout_s
+        ),
         reasoning_parser=reasoning_parser,
         paged_attention=paged_attention,
         enable_thinking=enable_thinking,
+        enable_chunked_prefill=(
+            paged_attention if enable_chunked_prefill is None else enable_chunked_prefill
+        ),
+        enable_prefix_caching=(True if enable_prefix_caching is None else enable_prefix_caching),
+        max_new_tokens=(
+            (1024 if max_model_len >= 32768 else 256) if max_new_tokens is None else max_new_tokens
+        ),
     )
 
 
@@ -131,8 +153,13 @@ def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_
         "8192",
         "--max-num-seqs",
         "1",
+        "--max-num-batched-tokens",
+        "8192",
         "--gpu-memory-utilization",
         "0.8",
+        "--no-enable-chunked-prefill",
+        "--enable-prefix-caching",
+        "--enable-prompt-tokens-details",
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "openai",
@@ -149,6 +176,111 @@ def test_gpt_serve_command_is_loopback_offline_single_sequence_and_redacted(tmp_
     assert TOKEN not in rendered
     assert str(provider.model_path) not in rendered
     assert "<model-artifact>" in rendered
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("max_new_tokens", 1024, "8K fidelity"),
+        ("max_num_batched_tokens", 4096, "max_num_batched_tokens 8192"),
+        ("enable_prefix_caching", False, "8K fidelity"),
+    ],
+)
+def test_gpt_8k_worker_rejects_tampered_fidelity_settings(
+    tmp_path: Path,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    provider = _provider(tmp_path)
+    object.__setattr__(provider, field, value)
+
+    with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match=message):
+        vllm_metal_worker.build_serve_command(
+            provider,
+            runtime_root=tmp_path / "runtime",
+        )
+
+
+@pytest.mark.parametrize("max_model_len", [32768, 65536, 131072])
+def test_gpt_long_context_profiles_use_paged_chunked_prefix_cached_serving(
+    tmp_path: Path,
+    max_model_len: int,
+) -> None:
+    provider = _provider(
+        tmp_path,
+        paged_attention=True,
+        max_model_len=max_model_len,
+    )
+
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+    )
+
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "1"
+    assert command.argv[command.argv.index("--max-model-len") + 1] == str(max_model_len)
+    assert command.argv[command.argv.index("--max-num-batched-tokens") + 1] == "2048"
+    assert "--enable-chunked-prefill" in command.argv
+    assert "--enable-prefix-caching" in command.argv
+    assert "--enable-prompt-tokens-details" in command.argv
+    assert "--no-enable-chunked-prefill" not in command.argv
+    assert "--no-enable-prefix-caching" not in command.argv
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("max_model_len", 16384, "context 8192, 32768, 65536, or 131072"),
+        ("paged_attention", False, "require paged attention"),
+        ("max_new_tokens", 256, "max_new_tokens 1024"),
+        ("timeout_s", 601, "pinned timeout"),
+        ("max_num_batched_tokens", 4096, "max_num_batched_tokens 2048"),
+        ("enable_chunked_prefill", False, "chunked prefill"),
+        ("enable_prefix_caching", False, "prefix caching"),
+    ],
+)
+def test_long_context_worker_fails_closed_if_validated_provider_is_tampered(
+    tmp_path: Path,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    provider = _provider(
+        tmp_path,
+        paged_attention=True,
+        max_model_len=32768,
+    )
+    object.__setattr__(provider, field, value)
+
+    with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match=message):
+        vllm_metal_worker.build_serve_command(
+            provider,
+            runtime_root=tmp_path / "runtime",
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("paged_attention", True, "legacy GPT 8K"),
+        ("enable_chunked_prefill", True, "legacy GPT 8K"),
+    ],
+)
+def test_gpt_8k_worker_preserves_the_nonpaged_unchunked_contract(
+    tmp_path: Path,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    provider = _provider(tmp_path)
+    object.__setattr__(provider, field, value)
+
+    with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match=message):
+        vllm_metal_worker.build_serve_command(
+            provider,
+            runtime_root=tmp_path / "runtime",
+        )
 
 
 def test_gemma_serve_requires_a_matching_private_template_and_redacts_its_path(
@@ -221,6 +353,74 @@ def test_gemma_worker_matches_paged_attention_and_thinking_defaults(
     index = command.argv.index("--default-chat-template-kwargs")
     assert command.argv[index + 1] == rendered
     assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("max_num_batched_tokens", 4096, "max_num_batched_tokens 2048"),
+        ("enable_chunked_prefill", False, "chunked prefill"),
+        ("enable_prefix_caching", False, "prefix caching"),
+    ],
+)
+def test_gemma_8k_worker_rejects_tampered_scheduler_or_cache_settings(
+    tmp_path: Path,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}",
+        paged_attention=True,
+        enable_thinking=False,
+    )
+    object.__setattr__(provider, field, value)
+
+    with pytest.raises(vllm_metal_worker.WorkerConfigurationError, match=message):
+        vllm_metal_worker.build_serve_command(
+            provider,
+            runtime_root=tmp_path / "runtime",
+            chat_template=template,
+        )
+
+
+@pytest.mark.parametrize("max_model_len", [8192, 32768, 65536, 131072])
+def test_gemma_worker_accepts_each_public_context_length_with_paged_attention(
+    tmp_path: Path,
+    max_model_len: int,
+) -> None:
+    template = tmp_path / "gemma4.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    provider = _provider(
+        tmp_path,
+        model_id="mlx-community/gemma-4-E2B-it",
+        served_model_name="gemma-e2b-m4",
+        tool_parser="gemma4",
+        reasoning_parser="gemma4",
+        template_fingerprint=f"sha256:{hashlib.sha256(template.read_bytes()).hexdigest()}",
+        paged_attention=True,
+        enable_thinking=False,
+        max_model_len=max_model_len,
+    )
+
+    command = vllm_metal_worker.build_serve_command(
+        provider,
+        runtime_root=tmp_path / "runtime",
+        chat_template=template,
+    )
+
+    assert command.argv[command.argv.index("--max-model-len") + 1] == str(max_model_len)
+    assert command.environment["VLLM_METAL_USE_PAGED_ATTENTION"] == "1"
+    assert "--enable-chunked-prefill" in command.argv
+    assert "--enable-prefix-caching" in command.argv
+    assert "--enable-prompt-tokens-details" in command.argv
 
 
 def test_provision_plan_builds_pinned_sources_without_a_pypi_vllm_core_wheel(
@@ -368,6 +568,28 @@ def test_runtime_manifest_rejects_stale_or_malformed_provenance(
     manifest_path.chmod(0o600)
 
     with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="pinned runtime"):
+        vllm_metal_worker.load_runtime_manifest(runtime_root)
+
+
+def test_runtime_manifest_rejects_data_beyond_the_bounded_document(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    manifest_path = vllm_metal_worker.write_runtime_manifest(
+        runtime_root,
+        python_version="3.12.13",
+        architecture="arm64",
+        pip_check="ok",
+        package_versions=_package_versions(),
+        dependency_freeze_sha256=DEPENDENCY_DIGEST,
+        installed_distributions_sha256=INSTALLED_DIGEST,
+        release_age_override_cutoff=vllm_metal_worker.FRESH_RELEASE_CUTOFF,
+    )
+    payload = manifest_path.read_bytes()
+    manifest_path.write_bytes(payload + b" " * (16_384 - len(payload)) + b"x")
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(vllm_metal_worker.WorkerProvisionError, match="size limit"):
         vllm_metal_worker.load_runtime_manifest(runtime_root)
 
 

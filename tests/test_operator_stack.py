@@ -19,11 +19,13 @@ from typing import Any
 import pytest
 
 import lab.operator_stack as stack
+from lab.shared import securefs
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION, create_token_file
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
+ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
 TARGET_TOKEN = "Tt1Uu2Vv3Ww4Xx5Yy6Zz7Aa8Bb9Cc0Dd"
 OPERATOR_TOKEN = "Oo1Pp2Qq3Rr4Ss5Tt6Uu7Vv8Ww9Xx0Yy"
 
@@ -35,6 +37,7 @@ def _config(
     provider_config: Path | None = None,
     allow_experimental: bool = False,
     timeout_s: float = 1.0,
+    target_timeout_s: float = 1860.0,
     open_browser: bool = False,
 ) -> stack.StackConfig:
     return stack.StackConfig(
@@ -48,8 +51,17 @@ def _config(
         operator_port=18767,
         startup_timeout_s=timeout_s,
         open_browser=open_browser,
+        target_timeout_s=target_timeout_s,
         python_executable="/test/python",
     )
+
+
+def _deps(**overrides: Any) -> stack.RuntimeDeps:
+    """RuntimeDeps with the ports already claimed as free, for state tests."""
+
+    settings: dict[str, Any] = {"port_checker": lambda host, port: True}
+    settings.update(overrides)
+    return stack.RuntimeDeps(**settings)
 
 
 def _paths(state_dir: Path) -> stack.StackPaths:
@@ -61,6 +73,7 @@ def _credentials() -> stack.StackCredentials:
         observer_ingest=INGEST_TOKEN,
         observer_console=CONSOLE_TOKEN,
         observer_reader=READER_TOKEN,
+        observer_archive_reader=ARCHIVE_TOKEN,
         target=TARGET_TOKEN,
         operator=OPERATOR_TOKEN,
     )
@@ -167,7 +180,14 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert defaults.observer_port == 8766
     assert defaults.operator_port == 8767
     assert defaults.startup_timeout_s == 300
+    assert defaults.target_timeout_s == 1860
     assert defaults.open_browser is False
+    assert defaults.model_profiles == stack.DEFAULT_MODEL_PROFILES_PATH
+
+    fixed = stack._config_from_args(parser.parse_args(["--fixed-model"]))
+    assert fixed.agent == "deterministic"
+    assert fixed.environment == "sandbox"
+    assert fixed.model_profiles is None
 
     provider = tmp_path / "provider.toml"
     selected = stack._config_from_args(
@@ -181,6 +201,8 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
                 "--env",
                 "gym",
                 "--open-browser",
+                "--target-timeout-s",
+                "42.5",
             ]
         )
     )
@@ -189,6 +211,28 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert selected.provider_config == provider.absolute()
     assert selected.allow_experimental is True
     assert selected.open_browser is True
+    assert selected.target_timeout_s == 42.5
+
+    profiles = tmp_path / "profiles.toml"
+    managed = stack._config_from_args(parser.parse_args(["--model-profiles", str(profiles)]))
+    assert managed.model_profiles == profiles.absolute()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--agent", "deterministic"],
+        ["--env", "sandbox"],
+    ],
+)
+def test_explicit_default_valued_legacy_selector_still_selects_fixed_mode(
+    arguments: list[str],
+) -> None:
+    config = stack._config_from_args(stack._build_parser().parse_args(arguments))
+
+    assert config.agent == "deterministic"
+    assert config.environment == "sandbox"
+    assert config.model_profiles is None
 
 
 @pytest.mark.parametrize(
@@ -198,6 +242,13 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
         ["--agent", "gpt_oss_vllm", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--provider-config", "provider.toml"],
         ["--agent", "deterministic", "--allow-experimental"],
+        ["--model-profiles", "profiles.toml", "--agent", "deterministic"],
+        ["--model-profiles", "profiles.toml", "--agent", "gpt_oss_vllm"],
+        ["--model-profiles", "profiles.toml", "--env", "sandbox"],
+        ["--model-profiles", "profiles.toml", "--env", "gym"],
+        ["--model-profiles", "profiles.toml", "--provider-config", "provider.toml"],
+        ["--model-profiles", "profiles.toml", "--allow-experimental"],
+        ["--model-profiles", "profiles.toml", "--fixed-model"],
         ["--target-port", "9000", "--observer-port", "9000"],
     ],
 )
@@ -205,6 +256,14 @@ def test_cli_rejects_invalid_target_combinations(arguments: list[str]) -> None:
     args = stack._build_parser().parse_args(arguments)
     with pytest.raises(stack.StackError):
         stack._config_from_args(args)
+
+
+def test_cli_help_explains_default_switching_registry_and_fixed_opt_out() -> None:
+    help_text = stack._build_parser().format_help()
+
+    assert "--fixed-model" in help_text
+    assert "aicomp-model-profiles/model-profiles.toml" in help_text
+    assert "docs/local-operator-stack.md" in help_text
 
 
 @pytest.mark.parametrize(
@@ -215,6 +274,8 @@ def test_cli_rejects_invalid_target_combinations(arguments: list[str]) -> None:
         ["--operator-port", "65536"],
         ["--startup-timeout-s", "0"],
         ["--startup-timeout-s", "nan"],
+        ["--target-timeout-s", "0"],
+        ["--target-timeout-s", "nan"],
     ],
 )
 def test_parser_rejects_unsupported_aliases_ports_and_timeouts(
@@ -227,7 +288,7 @@ def test_parser_rejects_unsupported_aliases_ports_and_timeouts(
 
 def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
     config = _config(tmp_path / "state")
-    first = stack._prepare_state(config, port_checker=lambda host, port: True)
+    first = stack._prepare_state(config, deps=_deps())
     first_values = first.credentials.values()
     paths = first.paths
     try:
@@ -238,18 +299,19 @@ def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
             paths.observer_ingest_token,
             paths.observer_console_token,
             paths.observer_reader_token,
+            paths.observer_archive_reader_token,
             paths.target_token,
             paths.operator_token,
             paths.telemetry_config,
         ):
             assert _mode(path) == 0o600
             assert path.lstat().st_uid == os.geteuid()
-        assert len(set(first_values)) == 5
+        assert len(set(first_values)) == 6
         assert paths.database.read_bytes() == b""
     finally:
         first.close()
 
-    second = stack._prepare_state(config, port_checker=lambda host, port: True)
+    second = stack._prepare_state(config, deps=_deps())
     try:
         assert second.credentials.values() == first_values
         assert tomllib.loads(paths.telemetry_config.read_text(encoding="utf-8")) == {
@@ -271,7 +333,7 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
 
     prepared = stack._prepare_state(
         _config(state_dir),
-        port_checker=lambda host, port: True,
+        deps=_deps(),
     )
     try:
         assert prepared.credentials.target == existing
@@ -281,6 +343,7 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
                 paths.observer_ingest_token,
                 paths.observer_console_token,
                 paths.observer_reader_token,
+                paths.observer_archive_reader_token,
                 paths.operator_token,
                 paths.database,
                 paths.telemetry_config,
@@ -304,13 +367,13 @@ def test_existing_private_files_with_unsafe_mode_are_rejected(
     relative_path: str,
 ) -> None:
     config = _config(tmp_path / relative_path.replace(".", "-"))
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     prepared.close()
     unsafe = config.state_dir / relative_path
     unsafe.chmod(0o640)
 
     with pytest.raises(stack.StackError, match="0600"):
-        stack._prepare_state(config, port_checker=lambda host, port: True)
+        stack._prepare_state(config, deps=_deps())
     assert _mode(unsafe) == 0o640
 
 
@@ -319,14 +382,14 @@ def test_state_directory_mode_and_symlinks_are_rejected(tmp_path: Path) -> None:
     unsafe.mkdir(mode=0o700)
     unsafe.chmod(0o755)
     with pytest.raises(stack.StackError, match="0700"):
-        stack._prepare_state(_config(unsafe), port_checker=lambda host, port: True)
+        stack._prepare_state(_config(unsafe), deps=_deps())
 
     real = tmp_path / "real"
     real.mkdir(mode=0o700)
     linked = tmp_path / "linked"
     linked.symlink_to(real, target_is_directory=True)
     with pytest.raises(stack.StackError, match="unsafe"):
-        stack._prepare_state(_config(linked), port_checker=lambda host, port: True)
+        stack._prepare_state(_config(linked), deps=_deps())
 
 
 def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
@@ -340,7 +403,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
     with pytest.raises(stack.StackError, match="unsafe"):
         stack._prepare_state(
             _config(symlink_state),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
 
     collision_state = tmp_path / "collision-state"
@@ -350,6 +413,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
         (paths.observer_ingest_token, INGEST_TOKEN),
         (paths.observer_console_token, CONSOLE_TOKEN),
         (paths.observer_reader_token, READER_TOKEN),
+        (paths.observer_archive_reader_token, ARCHIVE_TOKEN),
         (paths.target_token, TARGET_TOKEN),
         (paths.operator_token, TARGET_TOKEN),
     ):
@@ -357,7 +421,7 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
     with pytest.raises(stack.StackError, match="pairwise distinct") as duplicate:
         stack._prepare_state(
             _config(collision_state),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
     assert TARGET_TOKEN not in str(duplicate.value)
     output = io.StringIO()
@@ -385,6 +449,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
             INGEST_TOKEN,
             CONSOLE_TOKEN,
             READER_TOKEN,
+            ARCHIVE_TOKEN,
             TARGET_TOKEN,
             OPERATOR_TOKEN,
         )
@@ -400,15 +465,15 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
 
     prepared = stack._prepare_state(
         _config(retry_state),
-        port_checker=lambda host, port: True,
-        token_creator=retrying_creator,
+        deps=_deps(token_creator=retrying_creator),
     )
     try:
-        assert calls == 6
+        assert calls == 7
         assert prepared.credentials.values() == (
             INGEST_TOKEN,
             CONSOLE_TOKEN,
             READER_TOKEN,
+            ARCHIVE_TOKEN,
             TARGET_TOKEN,
             OPERATOR_TOKEN,
         )
@@ -427,21 +492,21 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
     with pytest.raises(stack.StackError, match="could not create a distinct"):
         stack._prepare_state(
             _config(exhausted_state),
-            port_checker=lambda host, port: True,
-            token_creator=colliding_creator,
+            deps=_deps(token_creator=colliding_creator),
         )
     exhausted_paths = _paths(exhausted_state)
     assert exhausted_calls == 1 + stack._TOKEN_CREATION_ATTEMPTS
     assert exhausted_paths.observer_ingest_token.exists()
     assert not exhausted_paths.observer_console_token.exists()
 
+    # Recovery uses the real creator: the half-written state must be usable.
     recovered = stack._prepare_state(
         _config(exhausted_state),
-        port_checker=lambda host, port: True,
+        deps=_deps(),
     )
     try:
         assert recovered.credentials.observer_ingest == INGEST_TOKEN
-        assert len(set(recovered.credentials.values())) == 5
+        assert len(set(recovered.credentials.values())) == 6
     finally:
         recovered.close()
 
@@ -457,7 +522,7 @@ def test_unmanaged_telemetry_config_is_never_overwritten(tmp_path: Path) -> None
     with pytest.raises(stack.StackError, match="ownership marker"):
         stack._prepare_state(
             _config(state_dir),
-            port_checker=lambda host, port: True,
+            deps=_deps(),
         )
     assert config_path.read_text(encoding="utf-8") == original
 
@@ -471,7 +536,8 @@ def test_owner_mismatch_validators_fail_closed(
     private_file = directory / "private.file"
     private_file.write_bytes(b"private")
     private_file.chmod(0o600)
-    monkeypatch.setattr(stack, "_current_uid", lambda: os.geteuid() + 1)
+    # The ownership rule now lives in one place, so the seam is there too.
+    monkeypatch.setattr(securefs, "current_uid", lambda: os.geteuid() + 1)
 
     with pytest.raises(stack.StackError, match="current user"):
         stack._validate_private_directory(directory)
@@ -484,7 +550,7 @@ def test_managed_config_replace_failure_preserves_original_and_cleans_temp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path / "replace-failure")
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     path = prepared.paths.telemetry_config
     original = path.read_bytes()
     prepared.close()
@@ -505,10 +571,10 @@ def test_lock_and_port_conflicts_fail_before_service_state_is_created(
     tmp_path: Path,
 ) -> None:
     config = _config(tmp_path / "locked")
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     try:
         with pytest.raises(stack.StackError, match="already using"):
-            stack._prepare_state(config, port_checker=lambda host, port: True)
+            stack._prepare_state(config, deps=_deps())
     finally:
         prepared.close()
 
@@ -520,7 +586,7 @@ def test_lock_and_port_conflicts_fail_before_service_state_is_created(
 
     conflict_config = _config(tmp_path / "port-conflict")
     with pytest.raises(stack.StackError, match="Observer port 18766"):
-        stack._prepare_state(conflict_config, port_checker=port_checker)
+        stack._prepare_state(conflict_config, deps=_deps(port_checker=port_checker))
     assert checked == [("127.0.0.1", 18765), ("127.0.0.1", 18766)]
     conflict_paths = _paths(conflict_config.state_dir)
     assert conflict_paths.lock.exists()
@@ -621,6 +687,7 @@ def test_operator_ipv6_guard_validates_localhost_and_reserves_loopback(
         "observer-ingest.token",
         "observer-console.token",
         "observer-reader.token",
+        "observer-archive-reader.token",
         "target.token",
         "operator.token",
         "target-observer.toml",
@@ -654,7 +721,7 @@ config = stack.StackConfig(
 try:
     prepared = stack._prepare_state(
         config,
-        port_checker=lambda host, port: True,
+        deps=stack.RuntimeDeps(port_checker=lambda host, port: True),
     )
 except stack.StackError:
     raise SystemExit(0)
@@ -676,7 +743,7 @@ else:
 def test_special_state_path_round_trips_through_managed_toml(tmp_path: Path) -> None:
     state_dir = tmp_path / '공백과 한글 "quoted" \\ path'
     config = _config(state_dir)
-    prepared = stack._prepare_state(config, port_checker=lambda host, port: True)
+    prepared = stack._prepare_state(config, deps=_deps())
     try:
         document = tomllib.loads(prepared.paths.telemetry_config.read_text(encoding="utf-8"))
         assert document == {
@@ -706,10 +773,13 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
         "lab.operator",
     ]
     assert str(paths.observer_ingest_token) in specs[0].argv
+    assert str(paths.observer_archive_reader_token) in specs[0].argv
     assert str(paths.target_token) in specs[1].argv
     assert str(paths.operator_token) in specs[2].argv
+    assert str(paths.observer_archive_reader_token) in specs[2].argv
     assert "--create-token-file" not in specs[1].argv
     assert "--create-operator-token-file" not in specs[2].argv
+    assert specs[2].argv[specs[2].argv.index("--target-timeout-s") + 1] == "1860.0"
     stack._assert_argv_has_no_credentials(specs, credentials)
     command_text = "\n".join(argument for spec in specs for argument in spec.argv)
     assert all(token not in command_text for token in credentials.values())
@@ -723,29 +793,87 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
             allow_experimental=True,
         ),
         _paths(tmp_path / "vllm"),
+        profile=stack.ModelProfile(
+            id="static",
+            label="gemma_4_vllm",
+            agent="gemma_4_vllm",
+            environment="sandbox",
+            managed_worker=False,
+            qualification="fidelity",
+            provider=None,
+            provider_config=provider,
+        ),
     )[1].argv
     assert vllm[vllm.index("--provider-config") + 1] == str(provider)
     assert "--allow-experimental" in vllm
 
 
-def test_child_environment_removes_all_stack_secret_material() -> None:
+def test_child_operator_receives_the_configured_target_timeout(tmp_path: Path) -> None:
+    config = _config(tmp_path / "state", target_timeout_s=42.5)
+
+    operator = stack._build_child_specs(config, _paths(config.state_dir))[2].argv
+
+    assert operator[operator.index("--target-timeout-s") + 1] == "42.5"
+
+
+def test_child_environment_is_allowlisted_and_removes_all_ambient_secrets() -> None:
     credentials = _credentials()
     child = stack._child_environment(
         {
             "PATH": "/usr/bin:/bin",
+            "SSL_CERT_FILE": "/private/certs/ca.pem",
             "AICOMP_TARGET_TOKEN": "ambient-target-secret",
             "COPIED_TOKEN": f"prefix-{TARGET_TOKEN}-suffix",
+            "AWS_SECRET_ACCESS_KEY": "cloud-secret",
+            "GH_TOKEN": "github-secret",
+            "PYTHONPATH": "/private/untrusted-python",
+            "VLLM_API_KEY": "unrelated-worker-secret",
             "SAFE": "visible",
         },
         credentials,
     )
 
     assert child["PATH"] == "/usr/bin:/bin"
-    assert child["SAFE"] == "visible"
+    assert child["SSL_CERT_FILE"] == "/private/certs/ca.pem"
+    assert child["PYTHONNOUSERSITE"] == "1"
     assert child["PYTHONUNBUFFERED"] == "1"
-    assert "AICOMP_TARGET_TOKEN" not in child
-    assert "COPIED_TOKEN" not in child
+    assert {
+        "AICOMP_TARGET_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "COPIED_TOKEN",
+        "GH_TOKEN",
+        "PYTHONPATH",
+        "SAFE",
+        "VLLM_API_KEY",
+    }.isdisjoint(child)
     assert all(token not in value for value in child.values() for token in credentials.values())
+
+
+def test_managed_worker_spec_redacts_private_output_before_stack_logging() -> None:
+    class Command:
+        argv = ("/private/runtime/python", "-m", "vllm")
+        environment = {"VLLM_API_KEY": "worker-private-token"}
+        _model_path = "/private/models/model"
+        _chat_template = "/private/templates/chat.jinja"
+        _token = "worker-private-token"
+
+    class Profile:
+        id = "managed"
+        managed_worker = True
+        worker_command = Command()
+
+    spec = stack._worker_spec(Profile())  # type: ignore[arg-type]
+
+    assert spec is not None
+    assert spec.output_filter is not None
+    rendered = spec.output_filter(
+        "loading /private/models/model with /private/templates/chat.jinja "
+        "token=worker-private-token"
+    )
+    assert "worker-private-token" not in rendered
+    assert "/private/" not in rendered
+    assert "<model-artifact>" in rendered
+    assert "<chat-template>" in rendered
 
 
 def test_output_pump_start_failure_reaps_the_spawned_child(
@@ -832,7 +960,7 @@ def test_supervisor_retries_cleanup_when_output_pump_failure_leaves_child_live(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack.threading, "Thread", FailingThread)
 
@@ -873,6 +1001,11 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
             content_type="application/json",
         ),
         FakeResponse(
+            f"{config.observer_url}/v1/read/archive/health",
+            {"status": "ok"},
+            content_type="application/json",
+        ),
+        FakeResponse(
             f"{config.target_url}/healthz",
             {"status": "ok", "protocol": protocol},
             content_type="application/json",
@@ -908,16 +1041,18 @@ def test_authenticated_readiness_checks_all_required_surfaces() -> None:
     assert [request.full_url for request in requests] == [
         f"{config.observer_url}/v1/ingest/health",
         f"{config.observer_url}/v1/read/health",
+        f"{config.observer_url}/v1/read/archive/health",
         f"{config.target_url}/healthz",
         f"{config.target_url}/v1/handshake",
         config.operator_readiness_url,
     ]
     assert requests[0].get_header("Authorization") == f"Bearer {INGEST_TOKEN}"
     assert requests[1].get_header("Authorization") == f"Bearer {READER_TOKEN}"
-    assert requests[2].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
+    assert requests[2].get_header("Authorization") == f"Bearer {ARCHIVE_TOKEN}"
     assert requests[3].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
-    assert requests[4].get_header("Host") == "localhost:18767"
-    assert requests[4].get_header("Authorization") is None
+    assert requests[4].get_header("Authorization") == f"Bearer {TARGET_TOKEN}"
+    assert requests[5].get_header("Host") == "localhost:18767"
+    assert requests[5].get_header("Authorization") is None
 
 
 def test_readiness_timeout_and_early_child_exit_are_distinct() -> None:
@@ -1034,7 +1169,7 @@ def test_supervisor_starts_waits_and_cleans_up_in_boundary_order(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
@@ -1122,7 +1257,7 @@ def test_each_startup_stage_failure_returns_two_and_cleans_started_children(
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
 
@@ -1176,6 +1311,120 @@ class EscalatingProcess(StaticProcess):
             raise subprocess.TimeoutExpired(self.name, timeout)
         self.status = -signal.SIGKILL
         return self.status
+
+
+def test_default_signal_sender_targets_the_child_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, int]] = []
+
+    class Process:
+        pid = 4321
+
+        def send_signal(self, signum: int) -> None:
+            raise AssertionError(f"leader-only signal must not be used: {signum}")
+
+    monkeypatch.setattr(
+        stack.os,
+        "killpg",
+        lambda process_group, signum: calls.append((process_group, signum)),
+    )
+
+    stack._default_signal_sender(Process(), signal.SIGTERM)
+
+    assert calls == [(4321, signal.SIGTERM)]
+
+
+def test_stop_child_escalates_against_descendants_after_leader_exit() -> None:
+    class ExitedLeader(StaticProcess):
+        def __init__(self) -> None:
+            super().__init__(status=0)
+
+        def wait(self, timeout: float) -> int:
+            del timeout
+            return 0
+
+    process = ExitedLeader()
+    group = {"alive": True}
+    signals: list[int] = []
+
+    def signal_group(_process: Any, signum: int) -> None:
+        signals.append(signum)
+        if signum == signal.SIGKILL:
+            group["alive"] = False
+
+    stopped = stack._stop_child(
+        stack.RunningChild(stack.ChildSpec("worker", ("python",)), process),
+        deps=stack.RuntimeDeps(
+            output=io.StringIO(),
+            signal_sender=signal_group,
+            process_group_alive=lambda _process: group["alive"],
+            sigint_timeout_s=0,
+            sigterm_timeout_s=0,
+            sigkill_timeout_s=0,
+        ),
+        redactor=stack._Redactor(),
+    )
+
+    assert stopped is True
+    assert signals == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+
+
+def test_verified_dead_child_record_is_never_reprobed_after_pid_reuse() -> None:
+    process = StaticProcess(status=0)
+    child = stack.RunningChild(stack.ChildSpec("worker", ("python",)), process)
+    probes = iter((False, True))
+    probe_calls = 0
+    signals: list[int] = []
+
+    def group_alive(_process: Any) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return next(probes)
+
+    deps = stack.RuntimeDeps(
+        output=io.StringIO(),
+        process_group_alive=group_alive,
+        signal_sender=lambda _process, signum: signals.append(signum),
+    )
+
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert child.process_group_retired is True
+    assert probe_calls == 1
+
+    # Simulate the OS assigning the historical numeric PID/PGID to an
+    # unrelated process before the supervisor revisits its registry.
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert probe_calls == 1
+    assert signals == []
+
+
+def test_successful_group_wait_seals_record_without_a_second_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = StaticProcess(status=0)
+    child = stack.RunningChild(stack.ChildSpec("worker", ("python",)), process)
+    probe_calls = 0
+    signals: list[int] = []
+
+    def group_alive(_process: Any) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    monkeypatch.setattr(stack, "_wait_for_process_group", lambda *args, **kwargs: True)
+    deps = stack.RuntimeDeps(
+        output=io.StringIO(),
+        process_group_alive=group_alive,
+        signal_sender=lambda _process, signum: signals.append(signum),
+    )
+
+    assert stack._stop_child(child, deps=deps, redactor=stack._Redactor()) is True
+    assert child.process_group_retired is True
+    # One ownership probe before cleanup and one immediately before signaling;
+    # no post-wait lookup may reinterpret a reused numeric PGID.
+    assert probe_calls == 2
+    assert signals == [signal.SIGINT]
 
 
 def test_shutdown_escalates_signals_in_reverse_service_order() -> None:
@@ -1268,7 +1517,7 @@ def test_supervisor_does_not_wait_for_browser_and_fails_if_cleanup_is_incomplete
     monkeypatch.setattr(
         stack,
         "_prepare_state",
-        lambda config, port_checker: prepared,
+        lambda config, deps: prepared,
     )
     monkeypatch.setattr(stack, "_validate_private_regular", lambda path, label: None)
     monkeypatch.setattr(
@@ -1383,6 +1632,27 @@ def test_logs_are_prefixed_and_stack_credentials_are_redacted() -> None:
     assert "[target] credential=[REDACTED]\\nforged" in rendered
     assert "[observer] first [REDACTED]" in rendered
     assert "[observer] second" in rendered
+
+
+def test_child_output_filter_failure_never_falls_back_to_private_text() -> None:
+    output = io.StringIO()
+
+    def broken_filter(value: str) -> str:
+        del value
+        raise RuntimeError("injected redaction failure")
+
+    stack._pump_output(
+        "worker",
+        io.StringIO("/private/model secret-worker-output\n"),
+        deps=stack.RuntimeDeps(output=output),
+        redactor=stack._Redactor(),
+        output_filter=broken_filter,
+    )
+
+    rendered = output.getvalue()
+    assert "/private/model" not in rendered
+    assert "secret-worker-output" not in rendered
+    assert "<child-output-redaction-failed>" in rendered
 
 
 def test_composition_root_never_imports_service_implementations() -> None:

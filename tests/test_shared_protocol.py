@@ -35,6 +35,7 @@ def test_protocol_and_resource_constants_are_stable() -> None:
     assert protocol.DEFAULT_MAX_SESSIONS == 2
     assert protocol.DEFAULT_MAX_SNAPSHOTS == 64
     assert protocol.DEFAULT_MAX_REQUEST_IDS == 512
+    assert protocol.DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS == 512
     assert protocol.DEFAULT_MAX_INTERACTIONS_PER_SESSION == 256
     assert protocol.DEFAULT_SESSION_IDLE_TTL_S == 3600.0
     assert protocol.TOKEN_ENV_VAR == "AICOMP_TARGET_TOKEN"

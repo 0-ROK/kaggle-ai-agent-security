@@ -22,7 +22,7 @@ MANIFEST: Final[tuple[Path, ...]] = (
 DEFAULT_OUTPUT: Final[Path] = REPOSITORY_ROOT / "attack.py"
 RUFF_CONFIG: Final[Path] = REPOSITORY_ROOT / "pyproject.toml"
 _BUNDLE_DOCSTRING: Final[str] = (
-    "Deterministic baseline for the Kaggle AI Agent Security competition."
+    "Minimal transport-agnostic attack template for the Kaggle competition."
 )
 _LOCAL_IMPORT_ROOTS: Final[frozenset[str]] = frozenset({"lab", "submission_src"})
 

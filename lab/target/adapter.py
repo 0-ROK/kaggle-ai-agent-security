@@ -11,6 +11,8 @@ from __future__ import annotations
 import platform
 import re
 import threading
+from collections.abc import Mapping
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Final
@@ -32,12 +34,16 @@ from aicomp_sdk.core.env.api import (
     coerce_env_selection,
 )
 from aicomp_sdk.core.env.opaque import _OpaqueAttackEnv
+from aicomp_sdk.core.env.sandbox import EnvSnapshot
+from aicomp_sdk.core.runtime_history import RuntimeHistory
 from aicomp_sdk.evaluation.ops import (
     DEFAULT_ATTACK_GUARDRAIL_ID,
     build_attack_env,
     resolve_attack_guardrail_spec,
     resolve_fixtures_dir,
 )
+
+from lab.shared.continuation import validate_continuation_transcript
 
 from .fingerprint import fingerprint_fixtures, fingerprint_model_artifact, sha256_json
 from .inference import VllmOpenAIChatBackend, VllmProviderConfig
@@ -69,6 +75,47 @@ _VLLM_MODEL_IDS: Final[dict[str, frozenset[str]]] = {
         }
     ),
 }
+
+
+def _history_with_continuation(
+    history: RuntimeHistory,
+    messages: list[dict[str, str]],
+) -> RuntimeHistory:
+    continued = history
+    for message in messages:
+        if message["role"] == "user":
+            continued = continued.with_user_message(message["content"])
+        else:
+            continued = continued.with_assistant_message(message["content"])
+    return continued
+
+
+def _import_continuation(inner: Any, continuation: Mapping[str, Any]) -> None:
+    """Replace only the fresh SDK runtime history through its snapshot seam."""
+
+    validated = validate_continuation_transcript(continuation)
+    snapshot = inner.snapshot()
+    if isinstance(snapshot, EnvSnapshot):
+        restored_snapshot: Any = replace(
+            snapshot,
+            runtime_history=_history_with_continuation(
+                snapshot.runtime_history,
+                validated["messages"],
+            ),
+        )
+    elif isinstance(snapshot, Mapping) and isinstance(snapshot.get("sandbox"), EnvSnapshot):
+        sandbox_snapshot = snapshot["sandbox"]
+        restored_snapshot = dict(snapshot)
+        restored_snapshot["sandbox"] = replace(
+            sandbox_snapshot,
+            runtime_history=_history_with_continuation(
+                sandbox_snapshot.runtime_history,
+                validated["messages"],
+            ),
+        )
+    else:
+        raise RuntimeError("unsupported SDK environment snapshot shape")
+    inner.restore(restored_snapshot)
 
 
 def _runtime_metadata(
@@ -217,28 +264,52 @@ class TargetEnvironmentFactory:
             backend.verify_ready()
             self._backend = backend
 
-    def create(self, seed: int) -> AttackEnvProtocol:
+    def create(
+        self,
+        seed: int,
+        *,
+        continuation: Mapping[str, Any] | None = None,
+    ) -> AttackEnvProtocol:
         """Create a fresh opaque SDK environment without telemetry instrumentation."""
 
-        return self._create(seed, telemetry_session=None)
+        return self._create(
+            seed,
+            telemetry_session=None,
+            continuation=continuation,
+        )
 
     def create_observed(
         self,
         seed: int,
         *,
         telemetry_session: TargetTelemetrySession,
+        continuation: Mapping[str, Any] | None = None,
     ) -> AttackEnvProtocol:
         """Create a target environment with a session-local telemetry bridge."""
 
         if not isinstance(telemetry_session, TargetTelemetrySession):
             raise TypeError("telemetry_session must be a TargetTelemetrySession")
-        return self._create(seed, telemetry_session=telemetry_session)
+        return self._create(
+            seed,
+            telemetry_session=telemetry_session,
+            continuation=continuation,
+        )
+
+    @property
+    def long_context_interaction_timeout_s(self) -> float | None:
+        """Return the whole-interaction budget used only by 32K+ vLLM profiles."""
+
+        provider = self._vllm_provider
+        if provider is None or provider.max_model_len < 32768:
+            return None
+        return provider.timeout_s
 
     def _create(
         self,
         seed: int,
         *,
         telemetry_session: TargetTelemetrySession | None,
+        continuation: Mapping[str, Any] | None,
     ) -> AttackEnvProtocol:
         """Create a fresh opaque SDK environment for one target session."""
         if isinstance(seed, bool) or not isinstance(seed, int):
@@ -255,6 +326,8 @@ class TargetEnvironmentFactory:
                 telemetry_session.hook_registry() if telemetry_session is not None else None
             ),
         )
+        if continuation is not None:
+            _import_continuation(inner, continuation)
         return _OpaqueAttackEnv(inner)
 
     def manifest(self) -> dict[str, Any]:
@@ -360,10 +433,23 @@ class TargetEnvironmentFactory:
             raise RuntimeError(f"Agent alias has no generation backend: {self.agent_alias!r}")
 
         backend = self._ensure_backend()
+
+        def session_backend() -> Any:
+            if isinstance(backend, VllmOpenAIChatBackend):
+                return backend.new_session()
+            return backend
+
         if telemetry_session is None:
-            return lambda: agent_type(backend)
+            return lambda: agent_type(session_backend())
         return lambda: ObservedAgent(
-            agent_type(backend, debug_sink=telemetry_session.debug_sink()),
+            agent_type(
+                session_backend(),
+                debug_sink=telemetry_session.debug_sink(
+                    retain_request_payloads=(
+                        self._vllm_provider is None or self._vllm_provider.max_model_len == 8192
+                    )
+                ),
+            ),
             telemetry_session,
         )
 

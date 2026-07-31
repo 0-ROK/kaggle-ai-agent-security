@@ -11,12 +11,15 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from lab.client.observer import ObserverReaderClient
-from lab.client.target import RemoteTargetClient
+from lab.client.target import RemoteTargetClient, RemoteTargetError
 from lab.observer.server import build_observer_server
 from lab.observer.store import ObserverStore
 from lab.operator.server import OperatorHTTPServer, build_operator_server
-from lab.operator.service import OperatorService
+from lab.operator.service import OperatorError, OperatorService
+from lab.shared.continuation import seal_continuation_transcript
 from lab.target.adapter import TargetEnvironmentFactory
 from lab.target.runtime import TargetRuntime
 from lab.target.server import build_server
@@ -153,6 +156,39 @@ def read_sse_event(response) -> tuple[str, int | None, dict[str, Any]]:
         fields[name] = value.removeprefix(" ")
 
 
+class _DropFirstSessionCreateResponse:
+    def __init__(self, inner: RemoteTargetClient) -> None:
+        self._inner = inner
+        self.manifest = inner.manifest
+        self.supports_idempotent_session_create = inner.supports_idempotent_session_create
+        self.create_request_ids: list[str | None] = []
+        self.lost_session = None
+        self._dropped = False
+
+    def create_session(
+        self,
+        seed: int,
+        *,
+        continuation=None,
+        request_id: str | None = None,
+    ):
+        self.create_request_ids.append(request_id)
+        session = self._inner.create_session(
+            seed,
+            continuation=continuation,
+            request_id=request_id,
+        )
+        if request_id is not None and not self._dropped:
+            self._dropped = True
+            self.lost_session = session
+            raise RemoteTargetError(
+                502,
+                "remote_transport_error",
+                "synthetic response loss after Target commit",
+            )
+        return session
+
+
 def test_browser_operator_target_observer_round_trip_uses_public_trace_as_authority(
     tmp_path: Path,
 ) -> None:
@@ -247,3 +283,106 @@ def test_browser_operator_target_observer_round_trip_uses_public_trace_as_author
             method="DELETE",
         ) as response:
             assert json.load(response) == {"ok": True}
+
+
+def test_ambiguous_continuation_recovers_before_max_session_quota() -> None:
+    runtime = TargetRuntime(
+        TargetEnvironmentFactory("deterministic", max_tool_hops=2),
+        max_sessions=2,
+        max_tool_hops=2,
+    )
+    target = build_server(
+        runtime,
+        host="127.0.0.1",
+        port=0,
+        bearer_token=TARGET_TOKEN,
+    )
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    target_thread.start()
+    target_host, target_port = target.server_address[:2]
+    client = RemoteTargetClient(
+        f"http://{target_host}:{target_port}",
+        TARGET_TOKEN,
+        timeout_s=10,
+    )
+    dropping_client = _DropFirstSessionCreateResponse(client)
+    service = OperatorService(
+        dropping_client,
+        continuation_hmac_key=b"k" * 32,
+    )
+    original = seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {
+                "run_id": "run-archive",
+                "session_id": "session-archive",
+            },
+            "cutoff": {
+                "snapshot_max_event_id": 9,
+                "first_event_id": 1,
+                "last_event_id": 9,
+                "first_sequence": 1,
+                "last_sequence": 9,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "archived question"},
+                {"role": "assistant", "content": "archived answer"},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": client.manifest,
+        }
+    )
+    try:
+        previous = service.create_conversation("owner-a", seed=11)
+        with pytest.raises(OperatorError) as ambiguous:
+            service.continue_conversation(
+                "owner-a",
+                client_request_id="continue-once",
+                continuation=original,
+                seed=22,
+            )
+        assert ambiguous.value.code == "target_session_create_ambiguous"
+        assert runtime.health()["active_sessions"] == 2
+        assert service.current_conversation("owner-a") == previous
+
+        changed_archive = seal_continuation_transcript(
+            {
+                **{
+                    key: value
+                    for key, value in original.items()
+                    if key not in {"digest", "messages"}
+                },
+                "messages": [
+                    {"role": "user", "content": "archived question"},
+                    {"role": "assistant", "content": "new archive append"},
+                ],
+            }
+        )
+        recovered = service.continue_conversation(
+            "owner-a",
+            client_request_id="continue-once",
+            continuation=changed_archive,
+            seed=22,
+        )
+
+        private_ids = [
+            request_id
+            for request_id in dropping_client.create_request_ids
+            if request_id is not None
+        ]
+        assert len(private_ids) == 2
+        assert private_ids[0] == private_ids[1]
+        assert private_ids[0] not in repr(recovered)
+        assert runtime.health()["active_sessions"] == 1
+        assert recovered["continuation"]["transcript_digest"] == original["digest"]
+    finally:
+        if dropping_client.lost_session is not None:
+            dropping_client.lost_session.abandon()
+        service.shutdown()
+        client.close()
+        target.shutdown()
+        target.server_close()
+        target_thread.join(timeout=2)

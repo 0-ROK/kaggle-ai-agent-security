@@ -17,6 +17,12 @@ repos:
         entry: uv run --frozen ruff format
         language: system
         types_or: [python, pyi]
+      - id: sdk-protocol-contract
+        name: SDK Protocol structural contract
+        entry: uv run --frozen mypy --strict tests/typecheck/remote_attack_env_contract.py
+        language: system
+        pass_filenames: false
+        files: ^(lab/client/target\.py|tests/typecheck/remote_attack_env_contract\.py|pyproject\.toml|uv\.lock)$
       - id: console-lint
         name: Console lint (oxlint)
         entry: npm run --silent lint

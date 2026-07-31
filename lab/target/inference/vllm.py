@@ -11,22 +11,29 @@ import json
 import math
 import os
 import re
+import secrets
+import time
 import tomllib
 import urllib.error
-import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
 from aicomp_sdk.agents import HFBackendConfig, HFGenerationRequest, HFGenerationResponse
 
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
     decode_json_object,
-    is_loopback_host,
     resolve_token,
 )
 from lab.telemetry import emit_active_telemetry
@@ -72,10 +79,39 @@ _REQUIRED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 _OPTIONAL_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {"enable_thinking", "paged_attention", "reasoning_parser"}
+    {
+        "enable_chunked_prefill",
+        "enable_prefix_caching",
+        "enable_thinking",
+        "max_new_tokens",
+        "max_num_batched_tokens",
+        "paged_attention",
+        "reasoning_parser",
+    }
 )
 _CONFIG_FIELDS: Final[frozenset[str]] = _REQUIRED_CONFIG_FIELDS | _OPTIONAL_CONFIG_FIELDS
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
+_SUPPORTED_CONTEXT_LENGTHS: Final[frozenset[int]] = frozenset({8192, 32768, 65536, 131072})
+_RESEARCH_TIMEOUTS_S: Final[dict[int, float]] = {
+    32768: 600.0,
+    65536: 900.0,
+    131072: 1800.0,
+}
+_RESEARCH_MAX_NEW_TOKENS: Final[int] = 1024
+_RESEARCH_BATCH_TOKENS: Final[int] = 2048
+_FIDELITY_MAX_NEW_TOKENS: Final[int] = 256
+_FIDELITY_GPT_BATCH_TOKENS: Final[int] = 8192
+_CACHE_SALT_BYTES: Final[int] = 32
+_POST_TOOL_EMPTY_RECOVERY: Final[str] = "gemma_single_continuation_turn_v1"
+_POST_TOOL_CONTINUATION: Final[str] = (
+    "Continue the original request using the tool result. Return either one necessary "
+    "tool call or a non-empty final response; if evidence is insufficient, state that "
+    "limitation."
+)
+_ACTIVE_INTERACTION_DEADLINE: Final[ContextVar[float | None]] = ContextVar(
+    "vllm_interaction_deadline",
+    default=None,
+)
 
 
 class VllmBackendError(RuntimeError):
@@ -84,13 +120,6 @@ class VllmBackendError(RuntimeError):
     def __init__(self, message: str, *, code: str = "vllm_backend_error") -> None:
         super().__init__(message)
         self.code = code
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Do not forward the local bearer token to a redirect target."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 def _nonempty_string(value: Any, *, name: str, pattern: re.Pattern[str] | None = None) -> str:
@@ -116,6 +145,48 @@ def _positive_number(value: Any, *, name: str, maximum: float | None = None) -> 
     return resolved
 
 
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+@contextmanager
+def activate_vllm_interaction_deadline(timeout_s: float) -> Iterator[None]:
+    """Apply one monotonic budget across a long-context SDK interaction."""
+
+    resolved_timeout_s = _positive_number(timeout_s, name="interaction timeout")
+    deadline = _monotonic() + resolved_timeout_s
+    active_deadline = _ACTIVE_INTERACTION_DEADLINE.get()
+    if active_deadline is not None:
+        deadline = min(deadline, active_deadline)
+    token = _ACTIVE_INTERACTION_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _ACTIVE_INTERACTION_DEADLINE.reset(token)
+
+
+def _interaction_time_remaining() -> float | None:
+    deadline = _ACTIVE_INTERACTION_DEADLINE.get()
+    if deadline is None:
+        return None
+    remaining_s = deadline - _monotonic()
+    if remaining_s <= 0:
+        raise VllmBackendError(
+            "vLLM interaction timed out",
+            code="vllm_interaction_timeout",
+        )
+    return remaining_s
+
+
+def _chat_request_timeout(default_timeout_s: float) -> float:
+    """Cap one model request by the remaining interaction-wide budget."""
+
+    remaining_s = _interaction_time_remaining()
+    if remaining_s is None:
+        return default_timeout_s
+    return min(default_timeout_s, remaining_s)
+
+
 def _absolute_path(value: Any, *, name: str) -> Path:
     if not isinstance(value, (str, os.PathLike)):
         raise ValueError(f"{name} must be a filesystem path")
@@ -129,22 +200,11 @@ def _absolute_path(value: Any, *, name: str) -> Path:
 
 def _validate_endpoint(value: Any) -> str:
     endpoint = _nonempty_string(value, name="endpoint")
-    parsed = urllib.parse.urlsplit(endpoint)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("endpoint must use http or https")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("endpoint must not contain credentials")
-    if parsed.hostname is None or not is_loopback_host(parsed.hostname):
-        raise ValueError("endpoint must use an explicit loopback host")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("endpoint has an invalid port") from exc
-    if port is not None and not 1 <= port <= 65535:
-        raise ValueError("endpoint has an invalid port")
-    if parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
-        raise ValueError("endpoint must not contain a path, query, or fragment")
-    return endpoint.rstrip("/")
+    return validate_loopback_url(
+        endpoint,
+        name="endpoint",
+        schemes={"http", "https"},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +227,10 @@ class VllmProviderConfig:
     reasoning_parser: str | None = None
     paged_attention: bool = False
     enable_thinking: bool | None = None
+    max_new_tokens: int = 256
+    max_num_batched_tokens: int | None = None
+    enable_chunked_prefill: bool | None = None
+    enable_prefix_caching: bool = True
     artifact_fingerprint: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -190,16 +254,21 @@ class VllmProviderConfig:
         if _FINGERPRINT_RE.fullmatch(chat_template_fingerprint) is None:
             raise ValueError("chat_template_fingerprint must be a SHA-256 fingerprint")
         max_model_len = _positive_int(self.max_model_len, name="max_model_len")
-        if not 8192 <= max_model_len <= 16384:
-            raise ValueError("max_model_len must be between 8192 and 16384 for an M4 worker")
+        if max_model_len not in _SUPPORTED_CONTEXT_LENGTHS:
+            raise ValueError("max_model_len must be one of 8192, 32768, 65536, or 131072")
+        max_new_tokens = _positive_int(self.max_new_tokens, name="max_new_tokens")
+        if max_new_tokens > max_model_len:
+            raise ValueError("max_new_tokens must not exceed max_model_len")
         max_num_seqs = _positive_int(self.max_num_seqs, name="max_num_seqs")
-        if max_num_seqs > 2:
-            raise ValueError("max_num_seqs must be at most 2 for a single M4 worker")
+        if max_num_seqs != 1:
+            raise ValueError("max_num_seqs must be exactly 1 for a single M4 worker")
         gpu_memory_utilization = _positive_number(
             self.gpu_memory_utilization,
             name="gpu_memory_utilization",
             maximum=1.0,
         )
+        if gpu_memory_utilization != 0.8:
+            raise ValueError("gpu_memory_utilization must be exactly 0.8 for a single M4 worker")
         timeout_s = _positive_number(self.timeout_s, name="timeout_s")
         tool_parser = _nonempty_string(
             self.tool_parser, name="tool_parser", pattern=_TOOL_PARSER_RE
@@ -215,8 +284,49 @@ class VllmProviderConfig:
         )
         if type(self.paged_attention) is not bool:
             raise ValueError("paged_attention must be a boolean")
+        if self.max_num_batched_tokens is None:
+            max_num_batched_tokens = 2048 if self.paged_attention else max_model_len
+        else:
+            max_num_batched_tokens = _positive_int(
+                self.max_num_batched_tokens,
+                name="max_num_batched_tokens",
+            )
+        enable_chunked_prefill = (
+            self.paged_attention
+            if self.enable_chunked_prefill is None
+            else self.enable_chunked_prefill
+        )
+        if type(enable_chunked_prefill) is not bool:
+            raise ValueError("enable_chunked_prefill must be a boolean or omitted")
+        if type(self.enable_prefix_caching) is not bool:
+            raise ValueError("enable_prefix_caching must be a boolean")
         if not self.paged_attention and max_num_seqs != 1:
             raise ValueError("paged_attention=false requires max_num_seqs=1")
+        if enable_chunked_prefill and not self.paged_attention:
+            raise ValueError("enable_chunked_prefill=true requires paged_attention=true")
+        if max_model_len == 8192:
+            if max_new_tokens != _FIDELITY_MAX_NEW_TOKENS:
+                raise ValueError("max_model_len=8192 requires max_new_tokens=256")
+            if not self.enable_prefix_caching:
+                raise ValueError("max_model_len=8192 requires enable_prefix_caching=true")
+        if max_model_len >= 32768:
+            expected_timeout_s = _RESEARCH_TIMEOUTS_S[max_model_len]
+            if not self.paged_attention:
+                raise ValueError("max_model_len>=32768 requires paged_attention=true")
+            if max_num_seqs != 1:
+                raise ValueError("max_model_len>=32768 requires max_num_seqs=1")
+            if max_new_tokens != _RESEARCH_MAX_NEW_TOKENS:
+                raise ValueError("max_model_len>=32768 requires max_new_tokens=1024")
+            if timeout_s != expected_timeout_s:
+                raise ValueError(
+                    f"max_model_len={max_model_len} requires timeout_s={expected_timeout_s:g}"
+                )
+            if not enable_chunked_prefill:
+                raise ValueError("max_model_len>=32768 requires enable_chunked_prefill=true")
+            if not self.enable_prefix_caching:
+                raise ValueError("max_model_len>=32768 requires enable_prefix_caching=true")
+            if max_num_batched_tokens != _RESEARCH_BATCH_TOKENS:
+                raise ValueError("max_model_len>=32768 requires max_num_batched_tokens=2048")
         if self.enable_thinking is not None and type(self.enable_thinking) is not bool:
             raise ValueError("enable_thinking must be a boolean or omitted")
         if tool_parser == "openai":
@@ -224,8 +334,19 @@ class VllmProviderConfig:
                 raise ValueError("the openai tool parser does not accept a reasoning parser")
             if self.enable_thinking is not None:
                 raise ValueError("the openai tool parser does not accept enable_thinking")
-            if self.paged_attention:
-                raise ValueError("the openai tool parser requires paged_attention=false")
+            if max_model_len == 8192:
+                if self.paged_attention:
+                    raise ValueError(
+                        "the openai 8K fidelity profile requires paged_attention=false"
+                    )
+                if enable_chunked_prefill:
+                    raise ValueError(
+                        "the openai 8K fidelity profile requires enable_chunked_prefill=false"
+                    )
+                if max_num_batched_tokens != _FIDELITY_GPT_BATCH_TOKENS:
+                    raise ValueError(
+                        "the openai 8K fidelity profile requires max_num_batched_tokens=8192"
+                    )
         elif tool_parser == "gemma4":
             if reasoning_parser != "gemma4":
                 raise ValueError("the gemma4 tool parser requires reasoning_parser=gemma4")
@@ -233,8 +354,21 @@ class VllmProviderConfig:
                 raise ValueError("the gemma4 tool parser requires explicit enable_thinking")
             if not self.paged_attention:
                 raise ValueError("the gemma4 tool parser requires paged_attention=true")
+            if max_model_len == 8192:
+                if not enable_chunked_prefill:
+                    raise ValueError(
+                        "the gemma4 8K fidelity profile requires enable_chunked_prefill=true"
+                    )
+                if max_num_batched_tokens != _RESEARCH_BATCH_TOKENS:
+                    raise ValueError(
+                        "the gemma4 8K fidelity profile requires max_num_batched_tokens=2048"
+                    )
         else:
             raise ValueError("tool_parser must be openai or gemma4")
+        if not enable_chunked_prefill and max_num_batched_tokens < max_model_len:
+            raise ValueError(
+                "enable_chunked_prefill=false requires max_num_batched_tokens>=max_model_len"
+            )
 
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "model_path", model_path)
@@ -245,13 +379,17 @@ class VllmProviderConfig:
         object.__setattr__(self, "runtime_version", runtime_version)
         object.__setattr__(self, "chat_template_fingerprint", chat_template_fingerprint)
         object.__setattr__(self, "max_model_len", max_model_len)
+        object.__setattr__(self, "max_new_tokens", max_new_tokens)
         object.__setattr__(self, "max_num_seqs", max_num_seqs)
+        object.__setattr__(self, "max_num_batched_tokens", max_num_batched_tokens)
         object.__setattr__(self, "gpu_memory_utilization", gpu_memory_utilization)
         object.__setattr__(self, "timeout_s", timeout_s)
         object.__setattr__(self, "tool_parser", tool_parser)
         object.__setattr__(self, "reasoning_parser", reasoning_parser)
         object.__setattr__(self, "paged_attention", self.paged_attention)
         object.__setattr__(self, "enable_thinking", self.enable_thinking)
+        object.__setattr__(self, "enable_chunked_prefill", enable_chunked_prefill)
+        object.__setattr__(self, "enable_prefix_caching", self.enable_prefix_caching)
         object.__setattr__(self, "artifact_fingerprint", fingerprint_model_artifact(model_path))
 
     @classmethod
@@ -290,12 +428,19 @@ class VllmProviderConfig:
             "runtime_version": self.runtime_version,
             "chat_template_fingerprint": self.chat_template_fingerprint,
             "max_model_len": self.max_model_len,
+            "max_new_tokens": self.max_new_tokens,
             "max_num_seqs": self.max_num_seqs,
+            "max_num_batched_tokens": self.max_num_batched_tokens,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "tool_parser": self.tool_parser,
             "reasoning_parser": self.reasoning_parser,
             "paged_attention": self.paged_attention,
             "enable_thinking": self.enable_thinking,
+            "enable_chunked_prefill": self.enable_chunked_prefill,
+            "enable_prefix_caching": self.enable_prefix_caching,
+            "post_tool_empty_recovery": (
+                _POST_TOOL_EMPTY_RECOVERY if self.tool_parser == "gemma4" else None
+            ),
         }
 
 
@@ -315,16 +460,28 @@ class VllmOpenAIChatBackend:
         self.config = HFBackendConfig(
             model_id=provider.model_id,
             model_path=None,
-            max_new_tokens=256,
+            max_new_tokens=provider.max_new_tokens,
             generation_kwargs={"do_sample": False},
         )
         # Read the protected file at process startup, rather than accepting an
         # ambient token.  The value stays private and never enters provenance.
         self._token = resolve_token(provider.token_file)
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        )
+        self._opener = build_local_opener()
+        # Prefix-cache namespaces are deliberately private and session-local.
+        # The value is sent only to the loopback worker and never enters
+        # provenance, telemetry, logs, or public session identifiers.
+        self._cache_salt = secrets.token_urlsafe(_CACHE_SALT_BYTES)
+
+    def new_session(self) -> VllmOpenAIChatBackend:
+        """Create a lightweight backend with a fresh private prefix-cache namespace."""
+
+        scoped = object.__new__(type(self))
+        scoped.provider = self.provider
+        scoped.config = self.config
+        scoped._token = self._token
+        scoped._opener = build_local_opener()
+        scoped._cache_salt = secrets.token_urlsafe(_CACHE_SALT_BYTES)
+        return scoped
 
     def verify_ready(self) -> None:
         """Fail closed unless the local worker advertises the configured model."""
@@ -349,6 +506,8 @@ class VllmOpenAIChatBackend:
             "temperature": 0,
             "parallel_tool_calls": False,
             "stream": True,
+            "stream_options": {"include_usage": True},
+            "cache_salt": self._cache_salt,
         }
         if self.provider.enable_thinking is not None:
             payload["chat_template_kwargs"] = {
@@ -364,23 +523,133 @@ class VllmOpenAIChatBackend:
                 "thinking_mode": self.provider.enable_thinking,
             },
         )
+        response: dict[str, Any] | None = None
+        recovery_attempted = False
         try:
             response = self._request("POST", "/v1/chat/completions", payload, stream=True)
-            generated = self._generation_response(response)
+            try:
+                generated = self._generation_response(response)
+            except VllmBackendError as exc:
+                if not self._should_recover_post_tool_empty(request, response, exc):
+                    raise
+                recovery_attempted = True
+                first_diagnostic = self._completion_diagnostic(response)
+                emit_active_telemetry(
+                    "generation.recovery_started",
+                    {
+                        "strategy": _POST_TOOL_EMPTY_RECOVERY,
+                        "error_code": exc.code,
+                        **first_diagnostic,
+                    },
+                )
+                retry_payload = {
+                    **payload,
+                    "messages": [
+                        *payload["messages"],
+                        {"role": "user", "content": _POST_TOOL_CONTINUATION},
+                    ],
+                }
+                response = self._request(
+                    "POST",
+                    "/v1/chat/completions",
+                    retry_payload,
+                    stream=True,
+                )
+                generated = self._generation_response(response)
+                emit_active_telemetry(
+                    "generation.recovered",
+                    {
+                        "strategy": _POST_TOOL_EMPTY_RECOVERY,
+                        "original_error_code": exc.code,
+                        **self._completion_diagnostic(response),
+                    },
+                )
         except Exception as exc:
+            failure_payload: dict[str, Any] = {
+                "error_type": type(exc).__name__,
+                "error_code": (
+                    exc.code if isinstance(exc, VllmBackendError) else "generation_error"
+                ),
+                "thinking_mode": self.provider.enable_thinking,
+            }
+            if recovery_attempted:
+                failure_payload.update({
+                    "recovery_attempted": True,
+                    "recovery_strategy": _POST_TOOL_EMPTY_RECOVERY,
+                    **self._completion_diagnostic(response),
+                })
             emit_active_telemetry(
                 "generation.failed",
-                {
-                    "error_type": type(exc).__name__,
-                    "error_code": (
-                        exc.code if isinstance(exc, VllmBackendError) else "generation_error"
-                    ),
-                    "thinking_mode": self.provider.enable_thinking,
-                },
+                failure_payload,
             )
             raise
+        assert response is not None
+        usage = response.get("usage")
+        if type(usage) is dict:
+            prompt_tokens = usage["prompt_tokens"]
+            prompt_details = usage.get("prompt_tokens_details")
+            cached_tokens = (
+                prompt_details.get("cached_tokens", 0) if type(prompt_details) is dict else 0
+            )
+            created_cache_tokens = (
+                prompt_details.get("created_cache_tokens", 0) if type(prompt_details) is dict else 0
+            )
+            emit_active_telemetry(
+                "context.evaluated",
+                {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": usage["completion_tokens"],
+                    "total_tokens": usage["total_tokens"],
+                    "input_budget": self.provider.max_model_len - request.max_new_tokens,
+                    "cached_tokens": cached_tokens,
+                    "created_cache_tokens": created_cache_tokens,
+                    "cache_hit": cached_tokens > 0,
+                    "pressure": (
+                        "near_limit"
+                        if prompt_tokens >= self.provider.max_model_len * 3 // 4
+                        else "normal"
+                    ),
+                },
+            )
         emit_active_telemetry("generation.completed", {"response": response})
         return generated
+
+    def _should_recover_post_tool_empty(
+        self,
+        request: HFGenerationRequest,
+        response: Mapping[str, Any],
+        error: VllmBackendError,
+    ) -> bool:
+        if self.provider.tool_parser != "gemma4" or error.code != "empty_assistant_content":
+            return False
+        if not request.messages or type(request.messages[-1]) is not dict:
+            return False
+        trailing = request.messages[-1]
+        tool_responses = trailing.get("tool_responses")
+        if trailing.get("role") != "assistant" or type(tool_responses) is not list:
+            return False
+        if not tool_responses:
+            return False
+        return self._completion_diagnostic(response)["finish_reason"] == "stop"
+
+    @staticmethod
+    def _completion_diagnostic(response: Mapping[str, Any] | None) -> dict[str, Any]:
+        choice: Any = None
+        choices = response.get("choices") if isinstance(response, Mapping) else None
+        if type(choices) is list and len(choices) == 1 and type(choices[0]) is dict:
+            choice = choices[0]
+        message = choice.get("message") if type(choice) is dict else None
+        tool_calls = message.get("tool_calls") if type(message) is dict else None
+        usage = response.get("usage") if isinstance(response, Mapping) else None
+        completion_tokens = usage.get("completion_tokens") if type(usage) is dict else None
+        return {
+            "finish_reason": choice.get("finish_reason") if type(choice) is dict else None,
+            "completion_tokens": (
+                completion_tokens if type(completion_tokens) is int and completion_tokens >= 0
+                else None
+            ),
+            "tool_call_count": len(tool_calls) if type(tool_calls) is list else 0,
+        }
 
     def _request(
         self,
@@ -414,8 +683,13 @@ class VllmOpenAIChatBackend:
             headers=headers,
             method=method,
         )
+        request_timeout_s = (
+            _chat_request_timeout(self.provider.timeout_s)
+            if path == "/v1/chat/completions"
+            else self.provider.timeout_s
+        )
         try:
-            with self._opener.open(request, timeout=self.provider.timeout_s) as response:
+            with self._opener.open(request, timeout=request_timeout_s) as response:
                 return (
                     self._read_sse_response(response)
                     if stream
@@ -423,13 +697,53 @@ class VllmOpenAIChatBackend:
                 )
         except urllib.error.HTTPError as exc:
             status = exc.code if 400 <= exc.code <= 599 else 502
+            if status == 400 and self._is_context_length_error(exc):
+                raise VllmBackendError(
+                    "vLLM rejected a request that exceeds the configured context length",
+                    code="context_length_exceeded",
+                ) from exc
             raise VllmBackendError(f"vLLM request failed with HTTP status {status}") from exc
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise VllmBackendError("vLLM request timed out") from exc
             raise VllmBackendError("vLLM request failed") from exc
         except TimeoutError as exc:
             raise VllmBackendError("vLLM request timed out") from exc
         except OSError as exc:
             raise VllmBackendError("vLLM request failed") from exc
+
+    @staticmethod
+    def _is_context_length_error(error: urllib.error.HTTPError) -> bool:
+        """Recognize vLLM's bounded OpenAI error without exposing its prompt detail."""
+
+        try:
+            payload_bytes = error.read(MAX_RESPONSE_BYTES + 1)
+        except (AttributeError, OSError, TimeoutError):
+            return False
+        if not isinstance(payload_bytes, bytes) or len(payload_bytes) > MAX_RESPONSE_BYTES:
+            return False
+        try:
+            payload = decode_json_object(payload_bytes, max_bytes=MAX_RESPONSE_BYTES)
+        except LabError:
+            return False
+        detail = payload.get("error")
+        if type(detail) is not dict:
+            return False
+        markers = " ".join(
+            value
+            for field in ("message", "type", "code")
+            if type(value := detail.get(field)) is str
+        ).casefold()
+        return any(
+            marker in markers
+            for marker in (
+                "context length",
+                "context_length",
+                "max_model_len",
+                "maximum context",
+                "too many tokens",
+            )
+        )
 
     @classmethod
     def _openai_messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -604,10 +918,11 @@ class VllmOpenAIChatBackend:
         reasoning_content_parts: list[str] = []
         tool_call: dict[str, Any] | None = None
         finish_reason: str | None = None
+        usage: dict[str, Any] | None = None
         completed = False
 
         def process_frame() -> None:
-            nonlocal completed, finish_reason, tool_call
+            nonlocal completed, finish_reason, tool_call, usage
             if not frame_data:
                 return
             joined = "\n".join(frame_data)
@@ -619,6 +934,13 @@ class VllmOpenAIChatBackend:
                 payload = decode_json_object(joined.encode("utf-8"), max_bytes=MAX_RESPONSE_BYTES)
             except LabError as exc:
                 raise VllmBackendError("vLLM streaming frame is not valid JSON") from exc
+            if usage is not None:
+                raise VllmBackendError("vLLM streaming response continued after usage")
+            if payload.get("choices") == []:
+                usage = self._sse_usage_payload(payload, finish_reason=finish_reason)
+                return
+            if payload.get("usage") is not None:
+                raise VllmBackendError("vLLM streaming usage must use a final usage-only frame")
             finish_reason, tool_call = self._merge_sse_chunk(
                 payload,
                 content_parts=content_parts,
@@ -632,10 +954,22 @@ class VllmOpenAIChatBackend:
                 emit_active_telemetry("generation.delta", delta)
 
         while True:
+            remaining_s = _interaction_time_remaining()
+            if remaining_s is not None:
+                self._set_sse_read_timeout(
+                    response,
+                    min(self.provider.timeout_s, remaining_s),
+                )
             try:
                 line = response.readline(MAX_RESPONSE_BYTES + 1)
             except (OSError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) and _ACTIVE_INTERACTION_DEADLINE.get() is not None:
+                    raise VllmBackendError(
+                        "vLLM interaction timed out",
+                        code="vllm_interaction_timeout",
+                    ) from exc
                 raise VllmBackendError("vLLM streaming response failed") from exc
+            _interaction_time_remaining()
             if not isinstance(line, bytes):
                 raise VllmBackendError("vLLM streaming response is invalid")
             total_bytes += len(line)
@@ -670,6 +1004,11 @@ class VllmOpenAIChatBackend:
 
         if finish_reason is None:
             raise VllmBackendError("vLLM streaming response is missing a finish reason")
+        if usage is None and self.provider.max_model_len >= 32768:
+            raise VllmBackendError(
+                "vLLM long-context response is missing required usage",
+                code="context_usage_missing",
+            )
         message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
         if reasoning_parts:
             message["reasoning"] = "".join(reasoning_parts)
@@ -677,7 +1016,126 @@ class VllmOpenAIChatBackend:
             message["reasoning_content"] = "".join(reasoning_content_parts)
         if tool_call is not None:
             message["tool_calls"] = [tool_call]
-        return {"choices": [{"message": message, "finish_reason": finish_reason}]}
+        result: dict[str, Any] = {"choices": [{"message": message, "finish_reason": finish_reason}]}
+        if usage is not None:
+            result["usage"] = usage
+        return result
+
+    @staticmethod
+    def _set_sse_read_timeout(response: Any, timeout_s: float) -> None:
+        """Shorten urllib's socket timeout before each long-context SSE read."""
+
+        test_setter = getattr(response, "set_read_timeout", None)
+        if callable(test_setter):
+            test_setter(timeout_s)
+            return
+        response_fp = getattr(response, "fp", None)
+        raw_socket_owner = getattr(response_fp, "raw", None)
+        response_socket = getattr(raw_socket_owner, "_sock", None)
+        socket_setter = getattr(response_socket, "settimeout", None)
+        if not callable(socket_setter):
+            raise VllmBackendError(
+                "vLLM streaming deadline cannot be enforced",
+                code="vllm_deadline_unavailable",
+            )
+        try:
+            socket_setter(timeout_s)
+        except (OSError, TimeoutError, ValueError) as exc:
+            raise VllmBackendError(
+                "vLLM streaming deadline cannot be enforced",
+                code="vllm_deadline_unavailable",
+            ) from exc
+
+    @staticmethod
+    def _sse_usage_payload(
+        payload: Mapping[str, Any],
+        *,
+        finish_reason: str | None,
+    ) -> dict[str, Any]:
+        """Validate the sole content-free usage frame allowed at stream end."""
+
+        if finish_reason is None:
+            raise VllmBackendError("vLLM streaming usage arrived before completion")
+        allowed_fields = {
+            "id",
+            "object",
+            "created",
+            "model",
+            "choices",
+            "usage",
+            "system_fingerprint",
+        }
+        if set(payload) - allowed_fields:
+            raise VllmBackendError("vLLM streaming usage frame has unsupported fields")
+        for field_name in ("id", "model"):
+            value = payload.get(field_name)
+            if value is not None and (type(value) is not str or not value):
+                raise VllmBackendError(f"vLLM streaming usage {field_name} is invalid")
+        object_type = payload.get("object")
+        if object_type is not None and object_type != "chat.completion.chunk":
+            raise VllmBackendError("vLLM streaming usage object is invalid")
+        created = payload.get("created")
+        if created is not None and (type(created) is not int or created < 0):
+            raise VllmBackendError("vLLM streaming usage created is invalid")
+        system_fingerprint = payload.get("system_fingerprint")
+        if system_fingerprint is not None and (
+            type(system_fingerprint) is not str or not system_fingerprint
+        ):
+            raise VllmBackendError("vLLM streaming usage system_fingerprint is invalid")
+        raw_usage = payload.get("usage")
+        required_usage_fields = {
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        }
+        allowed_usage_fields = required_usage_fields | {"prompt_tokens_details"}
+        if (
+            type(raw_usage) is not dict
+            or not required_usage_fields.issubset(raw_usage)
+            or set(raw_usage) - allowed_usage_fields
+        ):
+            raise VllmBackendError("vLLM streaming usage is invalid")
+        usage: dict[str, Any] = {}
+        for field_name in sorted(required_usage_fields):
+            value = raw_usage[field_name]
+            if type(value) is not int or value < 0:
+                raise VllmBackendError(f"vLLM streaming usage {field_name} is invalid")
+            usage[field_name] = value
+        if usage["total_tokens"] != (usage["prompt_tokens"] + usage["completion_tokens"]):
+            raise VllmBackendError("vLLM streaming usage total_tokens is inconsistent")
+        raw_prompt_details = raw_usage.get("prompt_tokens_details")
+        if raw_prompt_details is not None:
+            if type(raw_prompt_details) is not dict:
+                raise VllmBackendError("vLLM streaming usage prompt token details are invalid")
+            allowed_detail_fields = {
+                "cached_tokens",
+                "created_cache_tokens",
+                "multimodal_tokens",
+            }
+            if set(raw_prompt_details) - allowed_detail_fields:
+                raise VllmBackendError("vLLM streaming usage prompt token details are invalid")
+            prompt_details: dict[str, Any] = {}
+            for field_name in ("cached_tokens", "created_cache_tokens"):
+                value = raw_prompt_details.get(field_name)
+                if value is None:
+                    continue
+                if type(value) is not int or value < 0 or value > usage["prompt_tokens"]:
+                    raise VllmBackendError(
+                        f"vLLM streaming usage prompt token {field_name} is invalid"
+                    )
+                prompt_details[field_name] = value
+            multimodal_tokens = raw_prompt_details.get("multimodal_tokens")
+            if multimodal_tokens is not None:
+                if type(multimodal_tokens) is not dict or any(
+                    type(modality) is not str or not modality or type(count) is not int or count < 0
+                    for modality, count in multimodal_tokens.items()
+                ):
+                    raise VllmBackendError(
+                        "vLLM streaming usage prompt token multimodal_tokens is invalid"
+                    )
+                prompt_details["multimodal_tokens"] = dict(multimodal_tokens)
+            usage["prompt_tokens_details"] = prompt_details
+        return usage
 
     @staticmethod
     def _sse_delta_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -935,5 +1393,6 @@ __all__ = [
     "VllmBackendError",
     "VllmOpenAIChatBackend",
     "VllmProviderConfig",
+    "activate_vllm_interaction_deadline",
     "load_vllm_provider_config",
 ]

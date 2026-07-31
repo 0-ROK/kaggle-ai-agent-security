@@ -2,20 +2,23 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import urllib.error
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from lab.client.observer import ObserverReaderClient, ObserverReaderError
+from lab.client.observer import ObserverArchiveClient, ObserverReaderClient, ObserverReaderError
 from lab.observer.server import build_observer_server
 from lab.observer.store import ObserverStore
+from lab.shared.continuation import seal_continuation_transcript
 from lab.telemetry import TelemetryContext, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
 CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
+ARCHIVE_SNAPSHOT = f"v1.e30.{'A' * 43}"
 
 
 @contextlib.contextmanager
@@ -127,6 +130,10 @@ def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> N
         " http://127.0.0.1:8766",
         "ftp://127.0.0.1:8766",
         "http://reader:secret@127.0.0.1:8766",
+        "http://@127.0.0.1:8766",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
         "http://127.0.0.1:8766/path",
         "http://127.0.0.1:8766?query=true",
         "http://example.com:8766",
@@ -135,6 +142,22 @@ def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> N
 def test_reader_client_accepts_only_explicit_loopback_service_urls(url: str) -> None:
     with pytest.raises(ValueError):
         ObserverReaderClient(url, READER_TOKEN)
+
+
+def test_reader_client_maps_a_urllib_wrapped_timeout_to_504() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    class TimeoutOpener:
+        def open(self, request, timeout):  # noqa: ANN001
+            del request, timeout
+            raise urllib.error.URLError(TimeoutError())
+
+    client._opener = TimeoutOpener()
+    with pytest.raises(ObserverReaderError) as exc_info:
+        client.health()
+
+    assert exc_info.value.status == 504
+    assert exc_info.value.code == "observer_timeout"
 
 
 def test_reader_client_rejects_redirect_without_forwarding_token() -> None:
@@ -188,3 +211,294 @@ def test_reader_client_rejects_redirect_without_forwarding_token() -> None:
         sink.shutdown()
         sink.server_close()
         sink_thread.join(timeout=2)
+
+
+def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    requested: list[str] = []
+    responses = iter(
+        (
+            {
+                "runs": [
+                    {
+                        "run_id": "run/legacy?value",
+                        "event_count": 3,
+                        "first_occurred_at": "2026-01-01T00:00:00+00:00",
+                        "last_occurred_at": "2026-01-01T00:00:01+00:00",
+                        "target_manifest": None,
+                        "first_event_id": 1,
+                        "last_event_id": 3,
+                        "first_sequence": 1,
+                        "last_sequence": 3,
+                        "session_count": 1,
+                        "dropped_event_count": 0,
+                        "completeness": "unknown",
+                    }
+                ],
+                "next_cursor": "opaque_next",
+            },
+            {
+                "sessions": [
+                    {
+                        "session_id": "session/legacy",
+                        "event_count": 2,
+                        "interaction_count": 1,
+                        "first_sequence": 2,
+                        "last_sequence": 3,
+                        "first_occurred_at": "2026-01-01T00:00:00+00:00",
+                        "last_occurred_at": "2026-01-01T00:00:01+00:00",
+                        "preview": "hello",
+                    }
+                ],
+                "next_cursor": None,
+            },
+            {
+                "events": [],
+                "next_cursor": None,
+                "snapshot": ARCHIVE_SNAPSHOT,
+            },
+        )
+    )
+
+    def request(path: str):
+        requested.append(path)
+        return next(responses)
+
+    client._request_json = request  # type: ignore[method-assign]
+    assert client.runs(limit=1)["next_cursor"] == "opaque_next"
+    assert client.sessions("run/legacy?value", limit=1)["sessions"][0]["preview"] == "hello"
+    assert client.archive_events(
+        "run/legacy?value",
+        session_id="session/legacy",
+    ) == {
+        "events": [],
+        "next_cursor": None,
+        "snapshot": ARCHIVE_SNAPSHOT,
+    }
+    assert "run_id=run%2Flegacy%3Fvalue" in requested[1]
+    assert "session_id=session%2Flegacy" in requested[2]
+
+
+def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    event = _event(2, "preserved")
+    requested: list[str] = []
+    responses = iter(
+        (
+            {
+                "events": [{"id": 7, "event": event.to_dict()}],
+                "next_cursor": "opaque-snapshot-next",
+                "snapshot": ARCHIVE_SNAPSHOT,
+            },
+            {
+                "events": [{"id": 8, "event": _event(3, "legacy").to_dict()}],
+                "next_cursor": 8,
+                "snapshot": ARCHIVE_SNAPSHOT,
+            },
+        )
+    )
+
+    def request(path: str):
+        requested.append(path)
+        return next(responses)
+
+    client._request_json = request  # type: ignore[method-assign]
+    opaque_page = client.archive_events(
+        "run_123",
+        session_id="session_123",
+        after="opaque-snapshot-current",
+        limit=1,
+    )
+    assert opaque_page["next_cursor"] == "opaque-snapshot-next"
+    assert opaque_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert "after=opaque-snapshot-current" in requested[0]
+
+    legacy_page = client.archive_events(
+        "run_123",
+        session_id="session_123",
+        after=7,
+        limit=1,
+    )
+    assert legacy_page["next_cursor"] == 8
+    assert legacy_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert "after=7" in requested[1]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"events": [], "next_cursor": None},
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "extra": True,
+        },
+        {"events": [], "next_cursor": None, "snapshot": None},
+        {"events": [], "next_cursor": None, "snapshot": ""},
+        {"events": [], "next_cursor": None, "snapshot": "v2.e30." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "v1.e30=." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "v1.e30.short"},
+        {"events": [], "next_cursor": None, "snapshot": "v1.é." + ("A" * 43)},
+        {"events": [], "next_cursor": None, "snapshot": "A" * 2_049},
+    ],
+)
+def test_archive_client_strictly_rejects_invalid_snapshot_responses(response: dict) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._request_json = lambda path: response  # type: ignore[method-assign]
+
+    with pytest.raises(ObserverReaderError) as rejected:
+        client.archive_events("run_123", session_id="session_123")
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        "",
+        "v2.e30." + ("A" * 43),
+        "v1.e30=." + ("A" * 43),
+        "v1.e30.short",
+        "v1.é." + ("A" * 43),
+        "A" * 2_049,
+    ],
+)
+def test_archive_client_rejects_invalid_continuation_snapshots_before_request(
+    snapshot: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    def forbidden_request(path: str) -> dict:
+        raise AssertionError(f"invalid snapshot reached transport: {path}")
+
+    client._request_json = forbidden_request  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="opaque archive snapshot token"):
+        client.continuation("run_123", "session_123", snapshot=snapshot)
+
+
+def test_archive_client_rejects_invalid_summary_and_cursor_shapes() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._request_json = lambda path: {  # type: ignore[method-assign]
+        "runs": [],
+        "next_cursor": 3,
+    }
+    with pytest.raises(ObserverReaderError, match="catalog cursor"):
+        client.runs()
+
+    client._request_json = lambda path: {  # type: ignore[method-assign]
+        "sessions": [{"session_id": "session_only"}],
+        "next_cursor": None,
+    }
+    with pytest.raises(ObserverReaderError, match="session summary"):
+        client.sessions("run_one")
+
+    for invalid_limit in (0, 101, True):
+        with pytest.raises(ValueError):
+            client.runs(limit=invalid_limit)
+
+
+def _sealed_continuation(
+    *,
+    run_id: str = "run/legacy?value",
+    session_id: str = "session/legacy?value",
+) -> dict:
+    return seal_continuation_transcript(
+        {
+            "schema_version": 1,
+            "source": {"run_id": run_id, "session_id": session_id},
+            "cutoff": {
+                "snapshot_max_event_id": 8,
+                "first_event_id": 2,
+                "last_event_id": 8,
+                "first_sequence": 2,
+                "last_sequence": 8,
+            },
+            "completeness": "best_effort",
+            "messages": [
+                {"role": "user", "content": "resume this"},
+                {"role": "assistant", "content": "safe final"},
+            ],
+            "truncated": False,
+            "omitted_message_count": 0,
+            "omitted_char_count": 0,
+            "source_manifest": {
+                "schema_version": 3,
+                "backend_alias": "deterministic_rules",
+            },
+        }
+    )
+
+
+def test_archive_client_validates_and_defensively_copies_a_continuation() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    sealed = _sealed_continuation()
+    requested: list[str] = []
+
+    def request(path: str):
+        requested.append(path)
+        return sealed
+
+    client._request_json = request  # type: ignore[method-assign]
+    transcript = client.continuation(
+        "run/legacy?value",
+        "session/legacy?value",
+        snapshot=ARCHIVE_SNAPSHOT,
+    )
+
+    assert transcript == sealed
+    assert requested == [
+        (
+            "/v1/read/archive/continuation?"
+            "run_id=run%2Flegacy%3Fvalue&session_id=session%2Flegacy%3Fvalue"
+            f"&snapshot={ARCHIVE_SNAPSHOT}"
+        )
+    ]
+    transcript["messages"][0]["content"] = "caller mutation"
+    transcript["source_manifest"]["backend_alias"] = "caller mutation"
+    assert sealed["messages"][0]["content"] == "resume this"
+    assert sealed["source_manifest"]["backend_alias"] == "deterministic_rules"
+
+
+@pytest.mark.parametrize("invalid_kind", ["digest", "scope", "extra"])
+def test_archive_client_rejects_tampered_or_out_of_scope_continuations(
+    invalid_kind: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    response = _sealed_continuation(run_id="run_source", session_id="session_source")
+    if invalid_kind == "digest":
+        response["messages"][1]["content"] = "tampered after sealing"
+    elif invalid_kind == "scope":
+        response = _sealed_continuation(
+            run_id="run_adjacent",
+            session_id="session_source",
+        )
+    else:
+        response["provider_payload"] = {"secret": "must not cross the boundary"}
+    client._request_json = lambda path: response  # type: ignore[method-assign]
+
+    with pytest.raises(ObserverReaderError) as rejected:
+        client.continuation("run_source", "session_source")
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
+
+
+@pytest.mark.parametrize(
+    ("run_id", "session_id"),
+    [
+        ("", "session"),
+        (" run", "session"),
+        ("run", ""),
+        ("run", "session "),
+    ],
+)
+def test_archive_client_rejects_invalid_continuation_scope(
+    run_id: str,
+    session_id: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+
+    with pytest.raises(ValueError):
+        client.continuation(run_id, session_id)

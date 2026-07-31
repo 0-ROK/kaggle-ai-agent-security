@@ -49,6 +49,9 @@ jobs:
       - name: Check Ruff formatting
         run: uv run --frozen ruff format --check .
 
+      - name: Check SDK Protocol structural contract
+        run: uv run --frozen mypy --strict tests/typecheck/remote_attack_env_contract.py
+
       - name: Run unit tests
         run: uv run --frozen pytest
 

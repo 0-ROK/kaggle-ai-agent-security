@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   ALL_SESSIONS,
+  boundedTail,
   buildInteraction,
   compactText,
   decisionText,
@@ -15,10 +16,13 @@ import {
   formatTurnIdentity,
   guardrailSummary,
   interactionModels,
+  mergeArchiveRecords,
+  mergeUniquePage,
   messageFromCompletion,
   normalizeTargetManifest,
   previewRecord,
   recordStatus,
+  runCompleteness,
   safeObject,
   shortId,
   statusLabel,
@@ -26,12 +30,14 @@ import {
   targetIdentityFromRecords,
   targetIdentityFromRun,
   targetManifestRecord,
+  timestampInfo,
   toolStatus,
 } from "../../lab/observer/static/model.js";
 
 const SESSION = "session_1111aaaabbbb";
 const INTERACTION = "interaction_2222ccccdddd";
 const TURN = "turn_1_3333eeeeffff";
+const itemKey = (item) => item.key;
 
 let nextId = 0;
 
@@ -114,6 +120,111 @@ describe("event accessors", () => {
     assert.equal(elapsed(base, "2026-07-26T23:00:00.000+00:00"), null);
     assert.equal(elapsed("nonsense", base), null);
     assert.equal(elapsed(base, "nonsense"), null);
+  });
+
+  it("classifies persisted timestamps without inventing a timezone", () => {
+    for (const missing of [null, undefined, "", "   "]) {
+      assert.deepEqual(timestampInfo(missing), {
+        state: "missing",
+        raw: "",
+        epochMs: null,
+        iso: "",
+      });
+    }
+    assert.deepEqual(timestampInfo(7), {
+      state: "invalid",
+      raw: "7",
+      epochMs: null,
+      iso: "",
+    });
+    assert.deepEqual(timestampInfo("2026-07-27T01:02:03.000"), {
+      state: "legacy",
+      raw: "2026-07-27T01:02:03.000",
+      epochMs: null,
+      iso: "",
+    });
+    assert.equal(timestampInfo("not a timestamp").state, "invalid");
+    assert.equal(timestampInfo("2026-99-99T01:02:03Z").state, "invalid");
+    assert.deepEqual(timestampInfo(" 2026-07-27T01:02:03+09:00 "), {
+      state: "ready",
+      raw: "2026-07-27T01:02:03+09:00",
+      epochMs: Date.parse("2026-07-27T01:02:03+09:00"),
+      iso: "2026-07-26T16:02:03.000Z",
+    });
+  });
+
+  it("merges cursor pages by identity and bounds memory", () => {
+    const first = { key: "a", value: 1 };
+    const replacement = { key: "a", value: 2 };
+    const second = { key: 2, value: 3 };
+    assert.deepEqual(
+      mergeUniquePage([first], [replacement, second], itemKey, 2),
+      [replacement, second],
+    );
+    assert.deepEqual(mergeUniquePage([first], [second], itemKey, 1), [second]);
+    assert.deepEqual(
+      mergeUniquePage(null, [
+        { key: null },
+        { key: undefined },
+        { key: "" },
+        first,
+      ], itemKey),
+      [first],
+    );
+    const many = Array.from({ length: 121 }, (_, index) => ({ key: index }));
+    assert.equal(mergeUniquePage(many, null, itemKey, 0).length, 121);
+    assert.deepEqual(boundedTail([1, 2, 3], 2), [2, 3]);
+    assert.deepEqual(boundedTail([1, 2], 3), [1, 2]);
+    assert.deepEqual(boundedTail(null), []);
+    assert.equal(boundedTail(Array.from({ length: 121 }), 0).length, 120);
+
+    const later = record("generation.delta", { content: "later" });
+    const earlier = record("generation.delta", { content: "earlier" });
+    later.event.sequence = 2;
+    earlier.event.sequence = 1;
+    assert.deepEqual(mergeArchiveRecords([later], [earlier, later], 2), [earlier, later]);
+  });
+
+  it("keeps archive completeness explicit for new and legacy runs", () => {
+    assert.deepEqual(runCompleteness({ completeness: "complete" }), {
+      state: "complete",
+      label: "기록 완결",
+      detail: "저장소가 이 실행의 완결성을 확인했습니다.",
+      complete: true,
+    });
+    assert.equal(runCompleteness({ complete: true }).state, "complete");
+    assert.deepEqual(runCompleteness({
+      dropped_event_count: 2,
+      has_sequence_gap: true,
+      manifest_state: "missing",
+    }), {
+      state: "incomplete",
+      label: "일부 기록",
+      detail: "누락 이벤트 2개 · producer sequence gap · 실행 manifest 미기록",
+      complete: false,
+    });
+    assert.equal(runCompleteness({ dropped_count: 1 }).state, "incomplete");
+    assert.equal(runCompleteness({ telemetry_dropped_count: 1 }).state, "incomplete");
+    assert.equal(runCompleteness({ dropped_event_count: 0 }).state, "unknown");
+    assert.equal(runCompleteness({ gap_state: "gap" }).state, "incomplete");
+    assert.equal(runCompleteness({ sequence_state: "gap" }).state, "incomplete");
+    assert.equal(
+      runCompleteness({ completeness: "INCOMPLETE" }).detail,
+      "저장소가 불완전한 실행으로 표시했습니다.",
+    );
+    assert.equal(runCompleteness({ completeness: "partial" }).state, "incomplete");
+    assert.deepEqual(runCompleteness({ completeness: "best_effort" }), {
+      state: "best_effort",
+      label: "최선 확인",
+      detail: "관측된 범위에서는 gap이나 dropped event가 없습니다.",
+      complete: false,
+    });
+    assert.equal(
+      runCompleteness({ manifest_state: "missing" }).detail,
+      "legacy 실행: manifest가 기록되지 않았습니다.",
+    );
+    assert.equal(runCompleteness(null).state, "unknown");
+    assert.equal(runCompleteness([]).state, "unknown");
   });
 });
 
@@ -498,13 +609,13 @@ describe("target execution identity", () => {
     assert.equal(targetIdentityFromRun({}).state, "missing");
   });
 
-  it("uses stable arrival order only as a fallback for malformed producer sequences", () => {
+  it("uses row id and then stable arrival as fallbacks for malformed producer sequences", () => {
     const first = record(
       TARGET_MANIFEST_KIND,
       targetManifest(),
       { session_id: null, interaction_id: null, turn_id: null },
     );
-    first.event.sequence = "bad";
+    first.event.sequence = 0;
     const second = record(
       TARGET_MANIFEST_KIND,
       targetManifest({ backendAlias: "hf_processor" }),
@@ -512,7 +623,15 @@ describe("target execution identity", () => {
     );
     second.event.sequence = null;
 
-    assert.equal(targetManifestRecord([first, second]), first);
+    assert.equal(targetManifestRecord([second, first]), first);
+
+    const noOrderFirst = {
+      event: { ...first.event, sequence: "bad" },
+    };
+    const noOrderSecond = {
+      event: { ...second.event, sequence: null },
+    };
+    assert.equal(targetManifestRecord([noOrderSecond, noOrderFirst]), noOrderSecond);
   });
 });
 
@@ -577,6 +696,51 @@ describe("session grouping", () => {
       [earlierSession, SESSION],
     );
     assert.deepEqual(interactionModels([]), []);
+    assert.deepEqual(deriveSessions(null), []);
+    assert.deepEqual(interactionModels(null), []);
+  });
+
+  it("uses producer order when row arrival disagrees for session boundaries", () => {
+    const laterSession = "session_later";
+    const laterInteraction = "interaction_later";
+    const secondInteraction = "interaction_second";
+    const storedFirst = record(
+      "interaction.started",
+      { user_message: "stored first, produced last" },
+      { session_id: laterSession, interaction_id: laterInteraction },
+    );
+    storedFirst.event.sequence = 6;
+    const storedSecond = record(
+      "interaction.completed",
+      {},
+      { session_id: SESSION, interaction_id: secondInteraction },
+    );
+    storedSecond.event.sequence = 4;
+    const storedThird = record(
+      "interaction.started",
+      { user_message: "second interaction" },
+      { session_id: SESSION, interaction_id: secondInteraction },
+    );
+    storedThird.event.sequence = 3;
+    const storedFourth = record("interaction.completed", {});
+    storedFourth.event.sequence = 2;
+    const storedLast = record("interaction.started", { user_message: "produced first" });
+    storedLast.event.sequence = 1;
+
+    const records = [storedFirst, storedSecond, storedThird, storedFourth, storedLast];
+    const models = interactionModels(records);
+
+    assert.deepEqual(models.map((session) => session.id), [SESSION, laterSession]);
+    assert.equal(models[0].first, storedLast);
+    assert.equal(models[0].last, storedSecond);
+    assert.deepEqual(
+      models[0].interactions.map((interaction) => interaction.id),
+      [INTERACTION, secondInteraction],
+    );
+    assert.deepEqual(
+      deriveSessions(records).map((session) => session.id),
+      [laterSession, SESSION],
+    );
   });
 });
 
@@ -622,7 +786,7 @@ describe("interaction reconstruction", () => {
 
     const ready = normalizeTargetManifest(targetManifest());
     assert.deepEqual(formatTurnIdentity(turn, ready), {
-      text: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers",
+      text: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers · 보고 모델 2개",
       title: "turn 1 · openai/gpt-oss-20b → Hugging Face Transformers (hf_transformers) · Transformers 4.55.0 · Torch 2.7.1 · 보고 모델 2개: served-a, served-b",
     });
 
@@ -692,6 +856,37 @@ describe("interaction reconstruction", () => {
       record("agent.decision_emitted", { text: "ignored second" }),
     ]);
     assert.equal(decided.turns[0].content, "decided");
+
+    const unscopedDecision = interactionOf([
+      record(
+        "interaction.started",
+        { user_message: "archived question" },
+        { turn_id: null },
+      ),
+      record(
+        "agent.decision_emitted",
+        { type: "final_response", text: "archived answer" },
+        { turn_id: null },
+      ),
+      record("interaction.completed", {}, { turn_id: null }),
+    ]);
+    assert.equal(unscopedDecision.turns.length, 1);
+    assert.equal(unscopedDecision.turns[0].content, "archived answer");
+    assert.equal(unscopedDecision.turns[0].streaming, false);
+    assert.equal(unscopedDecision.turns[0].id, null);
+    assert.equal(
+      unscopedDecision.turns[0].syntheticRecordKey,
+      `row:${unscopedDecision.turns[0].first.id}`,
+    );
+
+    const nestedUnscopedDecision = interactionOf([
+      record(
+        "agent.decision_emitted",
+        { decision_payload: { type: "final_response", text: "nested answer" } },
+        { turn_id: null },
+      ),
+    ]);
+    assert.equal(nestedUnscopedDecision.turns[0].content, "nested answer");
 
     const streamWins = interactionOf([
       record("generation.delta", { content: "streamed" }),

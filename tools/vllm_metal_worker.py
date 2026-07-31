@@ -20,6 +20,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lab.shared.protocol import resolve_token
+from lab.shared.securefs import read_private_bytes
+from lab.shared.subprocess_env import sanitized_subprocess_environment
 from lab.target.inference import VllmProviderConfig, load_vllm_provider_config
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?<!\S)/[^\s'\"`]+")
@@ -60,6 +62,14 @@ DEFAULT_RUNTIME_ROOT = (
     / "runtimes"
     / (f"vllm-metal-{PINNED_RUNTIME.metal_tag}-vllm-{PINNED_RUNTIME.vllm_tag}")
 )
+SUPPORTED_CONTEXT_LENGTHS = frozenset({8192, 32768, 65536, 131072})
+LONG_CONTEXT_BATCH_TOKENS = 2048
+LONG_CONTEXT_MAX_NEW_TOKENS = 1024
+LONG_CONTEXT_TIMEOUTS_S = {
+    32768: 600.0,
+    65536: 900.0,
+    131072: 1800.0,
+}
 
 
 class WorkerConfigurationError(ValueError):
@@ -135,22 +145,52 @@ def build_serve_command(
         raise TypeError("provider must be a VllmProviderConfig")
     if provider.runtime_version != PINNED_RUNTIME.runtime_version:
         raise WorkerConfigurationError("provider runtime_version does not match the pinned worker")
-    if provider.max_model_len != 8192 or provider.max_num_seqs != 1:
+    if provider.max_model_len not in SUPPORTED_CONTEXT_LENGTHS or provider.max_num_seqs != 1:
         raise WorkerConfigurationError(
-            "the pinned M4 worker requires context 8192 and max_num_seqs 1"
+            "the pinned M4 worker requires context 8192, 32768, 65536, or 131072 and max_num_seqs 1"
         )
     if provider.gpu_memory_utilization != 0.8:
         raise WorkerConfigurationError("the pinned M4 worker requires memory 0.8")
+    if provider.max_model_len == 8192 and (
+        provider.max_new_tokens != 256 or not provider.enable_prefix_caching
+    ):
+        raise WorkerConfigurationError(
+            "the 8K fidelity profiles require max_new_tokens 256 and prefix caching"
+        )
+    if provider.max_model_len >= 32768:
+        if not provider.paged_attention:
+            raise WorkerConfigurationError("32K, 64K, and 128K profiles require paged attention")
+        if (
+            provider.max_new_tokens != LONG_CONTEXT_MAX_NEW_TOKENS
+            or provider.timeout_s != LONG_CONTEXT_TIMEOUTS_S[provider.max_model_len]
+            or provider.max_num_batched_tokens != LONG_CONTEXT_BATCH_TOKENS
+            or not provider.enable_chunked_prefill
+            or not provider.enable_prefix_caching
+        ):
+            raise WorkerConfigurationError(
+                "32K, 64K, and 128K profiles require max_new_tokens 1024, "
+                "their pinned timeout, max_num_batched_tokens 2048, chunked "
+                "prefill, and prefix caching"
+            )
     template_path: Path | None = None
     if provider.tool_parser == "openai":
         if (
             provider.reasoning_parser is not None
             or provider.enable_thinking is not None
-            or provider.paged_attention
             or chat_template is not None
         ):
             raise WorkerConfigurationError(
-                "the GPT worker requires non-paged attention without thinking or a chat template"
+                "the GPT worker does not accept thinking, a reasoning parser, or a chat template"
+            )
+        if provider.max_model_len == 8192 and provider.paged_attention:
+            raise WorkerConfigurationError("the legacy GPT 8K profile requires non-paged attention")
+        if provider.max_model_len == 8192 and provider.enable_chunked_prefill:
+            raise WorkerConfigurationError(
+                "the legacy GPT 8K profile requires chunked prefill disabled"
+            )
+        if provider.max_model_len == 8192 and provider.max_num_batched_tokens != 8192:
+            raise WorkerConfigurationError(
+                "the legacy GPT 8K profile requires max_num_batched_tokens 8192"
             )
     elif provider.tool_parser == "gemma4":
         if provider.reasoning_parser != "gemma4":
@@ -159,6 +199,15 @@ def build_serve_command(
             raise WorkerConfigurationError("the Gemma worker requires explicit thinking mode")
         if not provider.paged_attention:
             raise WorkerConfigurationError("the Gemma worker requires paged attention")
+        if (
+            provider.max_num_batched_tokens != LONG_CONTEXT_BATCH_TOKENS
+            or not provider.enable_chunked_prefill
+            or not provider.enable_prefix_caching
+        ):
+            raise WorkerConfigurationError(
+                "the Gemma worker requires max_num_batched_tokens 2048 with "
+                "chunked prefill and prefix caching enabled"
+            )
         if chat_template is None:
             raise WorkerConfigurationError("the Gemma worker requires a matching chat template")
         template_path = _matching_chat_template(chat_template, provider.chat_template_fingerprint)
@@ -191,8 +240,21 @@ def build_serve_command(
         str(provider.max_model_len),
         "--max-num-seqs",
         str(provider.max_num_seqs),
+        "--max-num-batched-tokens",
+        str(provider.max_num_batched_tokens),
         "--gpu-memory-utilization",
         str(provider.gpu_memory_utilization),
+        (
+            "--enable-chunked-prefill"
+            if provider.enable_chunked_prefill
+            else "--no-enable-chunked-prefill"
+        ),
+        (
+            "--enable-prefix-caching"
+            if provider.enable_prefix_caching
+            else "--no-enable-prefix-caching"
+        ),
+        "--enable-prompt-tokens-details",
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         provider.tool_parser,
@@ -302,24 +364,12 @@ def load_runtime_manifest(runtime_root: str | Path) -> dict[str, str | int | Non
     """Read and validate the immutable private runtime provenance record."""
 
     path = Path(runtime_root) / "runtime" / "worker-runtime.json"
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise WorkerProvisionError("worker runtime manifest is unavailable") from exc
-    try:
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-        ):
-            raise WorkerProvisionError(
-                "worker runtime manifest must be a current-user mode-0600 file"
-            )
-        payload = os.read(descriptor, 16_384)
-    finally:
-        os.close(descriptor)
+    payload = read_private_bytes(
+        path,
+        max_bytes=16_384,
+        error=WorkerProvisionError,
+        label="worker runtime manifest",
+    )
     try:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -969,42 +1019,10 @@ def _canonical_freeze_line(value: str) -> str:
 
 
 def _sanitized_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
-    allowed_names = {
-        "CFLAGS",
-        "CPATH",
-        "CPPFLAGS",
-        "CPLUS_INCLUDE_PATH",
-        "CXXFLAGS",
-        "CURL_CA_BUNDLE",
-        "DEVELOPER_DIR",
-        "HOME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "LDFLAGS",
-        "LIBRARY_PATH",
-        "MACOSX_DEPLOYMENT_TARGET",
-        "PATH",
-        "REQUESTS_CA_BUNDLE",
-        "SDKROOT",
-        "SSL_CERT_DIR",
-        "SSL_CERT_FILE",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "UV_CACHE_DIR",
-        "UV_PYTHON_INSTALL_DIR",
-        "UV_TOOL_DIR",
-    }
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if name in allowed_names and isinstance(value, str)
-    }
-    environment["PYTHONNOUSERSITE"] = "1"
-    if overrides:
-        environment.update(overrides)
-    return environment
+    return sanitized_subprocess_environment(
+        os.environ,
+        overrides=overrides,
+    )
 
 
 def _runtime_probe_command(worker_python: Path) -> tuple[str, ...]:

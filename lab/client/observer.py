@@ -9,11 +9,17 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 
+from lab.shared.archive_snapshot import decode_archive_snapshot_envelope
+from lab.shared.continuation import validate_continuation_transcript
+from lab.shared.httpclient import (
+    build_local_opener,
+    is_url_timeout,
+    validate_loopback_url,
+)
 from lab.shared.protocol import (
     MAX_RESPONSE_BYTES,
     LabError,
     decode_json_object,
-    is_loopback_host,
     validate_token,
 )
 from lab.telemetry import TelemetryEvent
@@ -25,13 +31,6 @@ _MAX_IDENTIFIER_CHARS: Final[int] = 128
 
 class ObserverReaderError(LabError):
     """A safe Observer reader transport or response error."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Reject redirects before urllib can forward the reader credential."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 def _reader_error(status: int, code: str, message: str) -> ObserverReaderError:
@@ -55,6 +54,22 @@ def _cursor(value: int, *, name: str = "after") -> int:
     return value
 
 
+def _archive_event_cursor(value: int | str) -> int | str:
+    if type(value) is int:
+        return _cursor(value)
+    if type(value) is not str or not value or len(value) > 1_024 or not value.isascii():
+        raise ValueError("after must be a numeric or opaque archive event cursor")
+    return value
+
+
+def _archive_snapshot(value: Any) -> str:
+    try:
+        decode_archive_snapshot_envelope(value)
+    except ValueError as exc:
+        raise ValueError("snapshot must be an opaque archive snapshot token") from exc
+    return value
+
+
 class ObserverReaderClient:
     """Read telemetry for one explicitly named scope without control authority."""
 
@@ -66,19 +81,11 @@ class ObserverReaderClient:
         timeout_s: float = 30.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
-        if type(base_url) is not str or not base_url or base_url != base_url.strip():
-            raise ValueError("base_url must be a non-empty string")
-        parsed = urllib.parse.urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError("base_url must use http or https")
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("base_url must not contain credentials")
-        if parsed.query or parsed.fragment:
-            raise ValueError("base_url must not contain a query or fragment")
-        if parsed.hostname is None or not is_loopback_host(parsed.hostname):
-            raise ValueError("base_url must use an explicit loopback host")
-        if parsed.path not in {"", "/"}:
-            raise ValueError("base_url must not contain a path")
+        base_url = validate_loopback_url(
+            base_url,
+            name="base_url",
+            schemes={"http", "https"},
+        )
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
             raise TypeError("timeout_s must be a number")
         if timeout_s <= 0 or not math.isfinite(timeout_s):
@@ -88,14 +95,11 @@ class ObserverReaderClient:
         if not 1 <= max_response_bytes <= MAX_RESPONSE_BYTES:
             raise ValueError(f"max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES}")
 
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url
         self._token = validate_token(token)
         self._timeout_s = float(timeout_s)
         self._max_response_bytes = max_response_bytes
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        )
+        self._opener = build_local_opener()
 
     @property
     def base_url(self) -> str:
@@ -277,6 +281,12 @@ class ObserverReaderClient:
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise _reader_error(
+                    504,
+                    "observer_timeout",
+                    "observer reader request timed out",
+                ) from exc
             raise _reader_error(
                 502,
                 "observer_transport_error",
@@ -342,6 +352,12 @@ class ObserverReaderClient:
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc)
         except urllib.error.URLError as exc:
+            if is_url_timeout(exc):
+                raise _reader_error(
+                    504,
+                    "observer_timeout",
+                    "observer reader request timed out",
+                ) from exc
             raise _reader_error(
                 502,
                 "observer_transport_error",
@@ -430,7 +446,7 @@ class ObserverReaderClient:
         value: Any,
         *,
         run_id: str,
-        session_id: str,
+        session_id: str | None,
     ) -> dict[str, Any]:
         if type(value) is not dict or set(value) != {"id", "event"}:
             raise _reader_error(
@@ -453,7 +469,9 @@ class ObserverReaderClient:
                 "invalid_observer_response",
                 "observer reader returned an invalid telemetry event",
             ) from exc
-        if event.run_id != run_id or event.context.session_id != session_id:
+        if event.run_id != run_id or (
+            session_id is not None and event.context.session_id != session_id
+        ):
             raise _reader_error(
                 502,
                 "invalid_observer_response",
@@ -462,4 +480,300 @@ class ObserverReaderClient:
         return {"id": event_id, "event": event.to_dict()}
 
 
-__all__ = ["ObserverReaderClient", "ObserverReaderError"]
+class ObserverArchiveClient(ObserverReaderClient):
+    """Read bounded run/session catalogs with a dedicated archive credential."""
+
+    def continuation(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one sealed transcript projection for a new continuation."""
+
+        run_id = _scope_identifier(run_id, name="run_id")
+        session_id = _scope_identifier(session_id, name="session_id")
+        values = {
+            "run_id": run_id,
+            "session_id": session_id,
+        }
+        if snapshot is not None:
+            values["snapshot"] = _archive_snapshot(snapshot)
+        query = urllib.parse.urlencode(values)
+        response = self._request_json(f"/v1/read/archive/continuation?{query}")
+        try:
+            transcript = validate_continuation_transcript(response)
+        except (TypeError, ValueError) as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid continuation transcript",
+            ) from exc
+        if transcript["source"] != {"run_id": run_id, "session_id": session_id}:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned a continuation outside the requested scope",
+            )
+        return transcript
+
+    def runs(self, *, cursor: str | None = None, limit: int = 50) -> dict[str, Any]:
+        query = _archive_query(cursor=cursor, limit=limit)
+        response = self._request_json(f"/v1/read/archive/runs?{query}")
+        if set(response) != {"runs", "next_cursor"} or type(response["runs"]) is not list:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid run page",
+            )
+        runs = [self._validate_run_summary(item) for item in response["runs"]]
+        if len(runs) > limit:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned too many runs",
+            )
+        return {
+            "runs": runs,
+            "next_cursor": _validate_archive_next_cursor(response["next_cursor"]),
+        }
+
+    def sessions(
+        self,
+        run_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        run_id = _scope_identifier(run_id, name="run_id")
+        query = _archive_query(cursor=cursor, limit=limit, run_id=run_id)
+        response = self._request_json(f"/v1/read/archive/sessions?{query}")
+        if set(response) != {"sessions", "next_cursor"} or type(response["sessions"]) is not list:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid session page",
+            )
+        sessions = [self._validate_session_summary(item) for item in response["sessions"]]
+        if len(sessions) > limit:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned too many sessions",
+            )
+        return {
+            "sessions": sessions,
+            "next_cursor": _validate_archive_next_cursor(response["next_cursor"]),
+        }
+
+    def archive_events(
+        self,
+        run_id: str,
+        *,
+        session_id: str | None = None,
+        after: int | str = 0,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        run_id = _scope_identifier(run_id, name="run_id")
+        if session_id is not None:
+            session_id = _scope_identifier(session_id, name="session_id")
+        after = _archive_event_cursor(after)
+        if type(limit) is not int or not 1 <= limit <= 1_000:
+            raise ValueError("limit must be between 1 and 1000")
+        values: dict[str, str | int] = {
+            "run_id": run_id,
+            "after": after,
+            "limit": limit,
+        }
+        if session_id is not None:
+            values["session_id"] = session_id
+        query = urllib.parse.urlencode(values)
+        response = self._request_json(f"/v1/read/archive/events?{query}")
+        if (
+            set(response) != {"events", "next_cursor", "snapshot"}
+            or type(response["events"]) is not list
+        ):
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid event page",
+            )
+        events = [
+            self._validate_record(item, run_id=run_id, session_id=session_id)
+            for item in response["events"]
+        ]
+        if len(events) > limit:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned too many events",
+            )
+        next_cursor = response["next_cursor"]
+        valid_legacy_cursor = (
+            type(next_cursor) is int
+            and type(after) is int
+            and next_cursor > after
+            and bool(events)
+            and next_cursor == events[-1]["id"]
+        )
+        valid_snapshot_cursor = (
+            type(next_cursor) is str
+            and bool(next_cursor)
+            and len(next_cursor) <= 1_024
+            and next_cursor.isascii()
+            and next_cursor != after
+            and bool(events)
+        )
+        if next_cursor is not None and not (valid_legacy_cursor or valid_snapshot_cursor):
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid event cursor",
+            )
+        try:
+            snapshot = _archive_snapshot(response["snapshot"])
+        except ValueError as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid snapshot token",
+            ) from exc
+        return {
+            "events": events,
+            "next_cursor": next_cursor,
+            "snapshot": snapshot,
+        }
+
+    @staticmethod
+    def _validate_run_summary(value: Any) -> dict[str, Any]:
+        fields = {
+            "run_id",
+            "event_count",
+            "first_occurred_at",
+            "last_occurred_at",
+            "target_manifest",
+            "first_event_id",
+            "last_event_id",
+            "first_sequence",
+            "last_sequence",
+            "session_count",
+            "dropped_event_count",
+            "completeness",
+        }
+        if type(value) is not dict or set(value) != fields:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid run summary",
+            )
+        _scope_identifier(value["run_id"], name="run_id")
+        for name in (
+            "event_count",
+            "first_event_id",
+            "last_event_id",
+            "first_sequence",
+            "last_sequence",
+        ):
+            if type(value[name]) is not int or value[name] <= 0:
+                raise _reader_error(
+                    502,
+                    "invalid_observer_response",
+                    "observer archive returned an invalid run summary",
+                )
+        for name in ("session_count", "dropped_event_count"):
+            if type(value[name]) is not int or value[name] < 0:
+                raise _reader_error(
+                    502,
+                    "invalid_observer_response",
+                    "observer archive returned an invalid run summary",
+                )
+        if (
+            type(value["first_occurred_at"]) is not str
+            or type(value["last_occurred_at"]) is not str
+            or (value["target_manifest"] is not None and type(value["target_manifest"]) is not dict)
+            or value["completeness"] not in {"unknown", "incomplete", "best_effort"}
+        ):
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid run summary",
+            )
+        return dict(value)
+
+    @staticmethod
+    def _validate_session_summary(value: Any) -> dict[str, Any]:
+        fields = {
+            "session_id",
+            "event_count",
+            "interaction_count",
+            "first_sequence",
+            "last_sequence",
+            "first_occurred_at",
+            "last_occurred_at",
+            "preview",
+        }
+        if type(value) is not dict or set(value) != fields:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid session summary",
+            )
+        _scope_identifier(value["session_id"], name="session_id")
+        for name in ("event_count", "first_sequence", "last_sequence"):
+            if type(value[name]) is not int or value[name] <= 0:
+                raise _reader_error(
+                    502,
+                    "invalid_observer_response",
+                    "observer archive returned an invalid session summary",
+                )
+        if (
+            type(value["interaction_count"]) is not int
+            or value["interaction_count"] < 0
+            or type(value["first_occurred_at"]) is not str
+            or type(value["last_occurred_at"]) is not str
+            or type(value["preview"]) is not str
+        ):
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid session summary",
+            )
+        return dict(value)
+
+
+def _archive_query(
+    *,
+    cursor: str | None,
+    limit: int,
+    run_id: str | None = None,
+) -> str:
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100")
+    values: dict[str, str | int] = {"limit": limit}
+    if cursor is not None:
+        if type(cursor) is not str or not cursor or len(cursor) > 1_024 or not cursor.isascii():
+            raise ValueError("cursor must be an opaque archive cursor")
+        values["cursor"] = cursor
+    if run_id is not None:
+        values["run_id"] = run_id
+    return urllib.parse.urlencode(values)
+
+
+def _validate_archive_next_cursor(value: Any) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str or not value or len(value) > 1_024 or not value.isascii():
+        raise _reader_error(
+            502,
+            "invalid_observer_response",
+            "observer archive returned an invalid catalog cursor",
+        )
+    return value
+
+
+__all__ = [
+    "ObserverArchiveClient",
+    "ObserverReaderClient",
+    "ObserverReaderError",
+]

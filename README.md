@@ -55,8 +55,9 @@ replay**를 분리합니다.
 │   │   ├── __main__.py       # python -m lab.runner
 │   │   ├── attack.py         # in-process/remote 실행과 replay report
 │   │   └── remote.py         # 기존 import 호환 opaque facade
-│   ├── operator/             # 인증 Gateway와 별도 agent 대화 UI
+│   ├── operator/             # 인증 Gateway와 통합 대화·archive UI
 │   ├── operator_stack.py      # Observer → Target → Operator 통합 supervisor
+│   ├── operator_stack_*.py    # managed model profile·lifecycle control
 │   ├── target/
 │   │   ├── __main__.py       # python -m lab.target
 │   │   ├── adapter.py        # SDK 타깃 생성의 단일 호환성 경계
@@ -93,15 +94,21 @@ replay**를 분리합니다.
   trace와 snapshot을 소유합니다. session ID와 raw snapshot ID는 runner의 transport
   계층에만 남기며 공격 코드에는 전달하지 않습니다.
 - **중립 client:** `lab.client.target`은 Target transport/session을,
-  `lab.client.observer`는 session-scoped read API만 소유합니다. runner는 전자를
-  opaque facade 뒤에서 사용하고 Operator는 두 client의 고수준 표면만 조합합니다.
-- **Operator:** `lab.operator`는 사람이 fresh Target session과 대화하는 별도
-  loopback Gateway입니다. Target command를 실행할 수 있지만 Observer 구현이나
-  Target runtime을 import하지 않고, raw control ID와 bearer를 browser에 보내지
-  않습니다.
+  `lab.client.observer`는 session-scoped live read와 bounded archive catalog
+  read API를 소유합니다. runner는 전자를 opaque facade 뒤에서 사용하고 Operator는
+  두 client의 고수준 표면만 조합합니다.
+- **Operator:** `lab.operator`는 사람이 fresh Target session과 대화하고 보존된
+  Observer run/session을 같은 시간선에서 탐색하거나 안전한 새 대화로 이어 가는
+  통합 loopback Gateway입니다. Target command를 실행할 수 있지만 Observer store
+  구현이나 Target runtime을 import하지 않고, raw control ID와 backend bearer를
+  browser에 보내지 않습니다.
 - **Observer:** `lab.observer`는 ingest·archive·read-only stream을 소유하며
-  Target command를 proxy하지 않습니다. reader credential로 run 전체 열거,
-  ingest 또는 삭제를 수행할 수 없습니다.
+  Target command를 proxy하지 않습니다. live reader와 archive catalog reader는
+  credential이 분리되며 어느 reader도 ingest 또는 삭제를 수행할 수 없습니다.
+- **Stack supervisor:** 고정 mode는 기존 Target/external-worker 구성을 유지하고,
+  기본 managed mode와 명시적 registry override는 worker·Target lifecycle의
+  single writer가 됩니다. browser는 startup에 검증된 opaque profile ID만
+  선택합니다.
 - **공유 경계:** `lab.shared`는 runner와 target이 같은 의미로 해석해야 하는
   HTTP JSON schema, 인증, quota 기본값과 검증만 소유합니다. 공격 후보나 탐색
   정책은 이 패키지에 두지 않습니다.
@@ -187,29 +194,71 @@ release-age 또는 `exclude-newer` 때문에 실패하면 전역 설정을 우�
 
 아래 실행 예시는 `uv sync --locked` 후 생성된 `.venv`를 사용합니다.
 
-## 빠른 시작: deterministic Operator 전체 stack
+## 빠른 시작: Operator 전체 stack
 
-모델 다운로드 없이 Observer → Target → Operator를 한 포그라운드 launcher에서
-실행합니다. 기본 profile은 `sandbox + deterministic`입니다.
+Observer → Target → Operator와 선택한 profile에 필요한 model worker를 한
+포그라운드 launcher에서 실행합니다. 아무 fixed-model option도 주지 않으면
+launcher는 다음 owner-private registry를 사용하는 관리형 model switching mode로
+시작합니다.
+
+```text
+~/Library/Application Support/aicomp-model-profiles/model-profiles.toml
+```
+
+최초 한 번은 안전한 예시를 private directory로 복사하고, 사용할 모든 profile의
+placeholder를 실제 absolute path로 바꿉니다. 이미 만든 private registry를
+`cp -i`로 덮어쓰지 마십시오.
 
 ```bash
 uv sync --locked
+mkdir -p "$HOME/Library/Application Support/aicomp-model-profiles"
+chmod 700 "$HOME/Library/Application Support/aicomp-model-profiles"
+cp -i docs/operator-model-profiles.example.toml \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+chmod 600 \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
+"${EDITOR:-vi}" \
+  "$HOME/Library/Application Support/aicomp-model-profiles/model-profiles.toml"
 .venv/bin/python -m lab.operator_stack --open-browser
 ```
 
-- 대화 화면: [http://localhost:8767](http://localhost:8767)
-- 실행 archive: [http://127.0.0.1:8766](http://127.0.0.1:8766)
+registry의 모든 profile은 public socket을 열기 전에 검증됩니다. 따라서
+placeholder, 누락된 runtime/provider config 또는 잘못된 permission이 하나라도
+있으면 시작이 명시적으로 실패하며 fixed deterministic mode로 조용히 fallback하지
+않습니다. 실제 model 전환에는 유효한 profile이 최소 2개 필요합니다. 다른 위치의
+registry는
+`--model-profiles "/absolute/private/model-profiles.toml"`로 지정합니다.
+
+- 통합 대화·실행 archive:
+  [http://localhost:8767](http://localhost:8767)
 - Operator 로그인:
   `~/Library/Application Support/aicomp-operator-stack/operator.token`
-- Observer 로그인:
+- 별도 Observer 유지보수 화면:
+  [http://127.0.0.1:8766](http://127.0.0.1:8766)
+- Observer 유지보수 로그인:
   `~/Library/Application Support/aicomp-operator-stack/observer-console.token`
 
-새 대화를 만들면 header에 `모델 없음 → Deterministic rules`가 표시됩니다.
-종료할 때는 launcher terminal에서 `Ctrl+C`를 한 번 누릅니다. state와 token을
-재사용하는 방법, 수동 3-process 실행, 장애·보안·화면 점검은
+브라우저는 자동 인증하지 않습니다. 통합 화면에 `operator.token`의 한 줄 값을
+입력하면 왼쪽 archive navigator와 중앙의 단일 대화 시간선이 열립니다. 현재
+대화에서는 Target의 확정 응답과 Observer의 실시간 text·reasoning·tool 신호가
+같은 흐름에 표시됩니다. 보존 세션을 고르면 원본을 수정하지 않는 읽기 전용
+시간선이 열리고, 안전 조건을 충족한 기록은 `이 기록에서 계속`으로 별도의
+lineage-linked Target session에서 이어 갈 수 있습니다. 새 대화의 header에는
+registry default profile의 model과 framework가 표시됩니다. 종료할 때는 launcher
+terminal에서 `Ctrl+C`를 한 번 누릅니다.
+
+모델 전환이 필요 없는 이전의 static deterministic 동작은 명시적으로 선택합니다.
+
+```bash
+.venv/bin/python -m lab.operator_stack --fixed-model --open-browser
+```
+
+이 option은 기존 state directory, token, `observer.sqlite3`를 이동하거나
+초기화하지 않습니다. state와 token을 재사용하는 방법, registry 구성, 수동
+3-process 실행, 장애·보안·화면 점검은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
-외부 worker를 사용하는 profile은 [vLLM-Metal worker 운영](docs/vllm-metal.md)에
-별도로 설명합니다.
+고정·관리형 vLLM worker profile은
+[vLLM-Metal worker 운영](docs/vllm-metal.md)에 별도로 설명합니다.
 
 ## 모드 1: SDK 제출 계약과 빠른 smoke test
 
@@ -433,10 +482,13 @@ reasoning만 반환하고 final content를 비우면 `reasoning_without_final_co
 합니다. tool-call turn의 빈 content는 정상이며 reasoning을 content로 복사하는
 보정은 하지 않습니다.
 
-vLLM은 이 저장소의 dependency가 아닙니다. worker 설치·실행은 project Python
-3.11 밖에서 관리하고, target은 시작 시 worker의 `/v1/models`에 인증 요청을 보내
-선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나 호출이 실패하면
-명시적으로 실패하며 HF/llama.cpp로 전환하지 않습니다.
+vLLM은 이 저장소의 dependency가 아닙니다. worker runtime 설치는 project Python
+3.11 밖에서 관리합니다. 명시적 fixed-model stack mode에서는 worker도 별도로
+시작하지만, 기본 owner-private managed mode 또는 explicit `--model-profiles`
+override에서는 stack supervisor가 검증된 worker와 Target lifecycle을 함께
+소유합니다. target은 시작 시 worker의 `/v1/models`에
+인증 요청을 보내 선택한 `served_model_name`이 있는 경우에만 시작합니다. 검사나
+호출이 실패하면 명시적으로 실패하며 HF/llama.cpp로 전환하지 않습니다.
 
 macOS arm64에서는 일반 PyPI `vllm` wheel 대신 repository worker CLI가 고정한
 vLLM-Metal/vLLM source를 별도 native arm64 Python 3.12 runtime에 설치합니다.
@@ -448,17 +500,21 @@ worker에는 모델 하나만 올리며 pinned M4 profile은 8,192 context,
 [역사적 vLLM-Metal qualification snapshot](docs/qualification/2026-07-27-vllm-metal.md)으로
 분리했습니다.
 
-설치, strict provider config, worker 시작, 통합 stack과 opt-in integration test는
-[vLLM-Metal worker 운영](docs/vllm-metal.md)을 따릅니다. `*_vllm`에는 항상
-`--provider-config`가 필요하며, 현재 experimental HF alias에는 이 option을 줄 수
+설치, strict provider config, 고정 worker 시작, managed profile registry, 통합
+stack과 opt-in integration test는
+[vLLM-Metal worker 운영](docs/vllm-metal.md)을 따릅니다. 고정 `*_vllm`
+명령에는 `--provider-config`와 `--allow-experimental`이 필요하고, managed
+registry는 각 vLLM profile 안의 private provider config를 startup에
+preflight합니다. 현재 experimental HF alias에는 provider config를 줄 수
 없습니다. 실제 model profile은 worker qualification에 실패하면 미승인 상태로
 남겨야 하며 context·memory·backend를 자동 변경하지 않습니다.
 
 ## Target Observatory: local transcript flight recorder
 
 `lab.observer`는 local target의 생성·reasoning·tool loop를 기록하는 **수동
-관측 프로세스**입니다. target 및 vLLM worker를 제어하거나, runner/제출 코드의
-request를 proxy하지 않습니다. 따라서 `submission_src/`와 생성된 `attack.py`에는
+관측 프로세스**입니다. 자체적으로 target 및 vLLM worker를 제어하거나,
+runner/제출 코드의 request를 proxy하지 않습니다. managed lifecycle은 별도 stack
+supervisor가 소유합니다. 따라서 `submission_src/`와 생성된 `attack.py`에는
 observer import·URL·token이 포함되지 않습니다.
 
 관측을 활성화하지 않은 target은 no-op emitter를 사용하므로 기존 wire protocol,
@@ -472,14 +528,23 @@ observer DB에는 system/user message, assistant text, raw `reasoning` 및
 debug payload를 영구 보존합니다. target process는 session event보다 먼저 path-free
 `target.manifest`를 run당 한 번 기록하므로, observer는 canonical model ID와
 `hf_transformers`·`hf_processor`·`vllm_metal` 같은 inference backend 및 안전한
-runtime version을 같은 run에 연결할 수 있습니다. vLLM profile은 OpenAI SSE stream을 엄격하게
-재조립하며 text/reasoning/tool-call delta를 즉시 관측기에 전송한 뒤, 완성된 단일
-응답만 기존 SDK tool loop에 넘깁니다. HF/deterministic profile은 SDK phase와
-완료 transcript를 기록합니다. target의 raw session ID/snapshot ID, target·worker
-token, worker endpoint, absolute model/config path는 telemetry contract에 넣지
-않습니다. archive UI는 canonical model·backend·runtime provenance와 raw event를
-읽기 전용으로 보여주며 target control endpoint가 없습니다. credential 역할,
-수동 시작과 재시작, 보존·삭제 동작은
+runtime version을 같은 run에 연결할 수 있습니다. vLLM profile은 OpenAI SSE
+stream을 엄격하게 재조립하며 text/reasoning/tool-call delta를 즉시 관측기에
+전송한 뒤, 완성된 단일 응답만 기존 SDK tool loop에 넘깁니다.
+HF/deterministic profile은 SDK phase와 완료 transcript를 기록합니다. target의
+raw session ID/snapshot ID, target·worker token, worker endpoint, absolute
+model/config path는 telemetry contract에 넣지 않습니다.
+
+Operator의 통합 시간선은 기존 SQLite를 수정하지 않는 전용 archive-reader
+client로 run → session 경계를 유지해 읽습니다. 각 event의 기록 시각과 당시
+model/backend/runtime provenance를 표시하고, legacy row에 없는
+timestamp·manifest를 현재 값으로 추측하지 않습니다. 안전한 continuation은
+화면에 표시된 event page의 서버 인증 opaque snapshot에 결속하고, 그 상한까지
+완료된 사용자/최종 assistant text만 bounded transcript로 검증해 새 Target
+session에 주입합니다. tool 결과·reasoning·filesystem·guardrail 또는 agent 실행
+상태를 복원하거나 재실행하지 않으며 원본 archive row도 변경하지 않습니다. 통합
+view에는 삭제 endpoint가 없으며 별도 Observer 화면만 명시적 archive 유지보수를
+담당합니다. credential 역할, 수동 시작과 재시작, 보존·삭제·재개 동작은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 
 [Kaggle의 공개 Data 설명](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/data)에
@@ -487,23 +552,56 @@ token, worker endpoint, absolute model/config path는 telemetry contract에 넣�
 현재 이 저장소의 실험적 HF·vLLM backend는 논리·프롬프트·tool-loop 연구용
 근사이며 공식 evaluator와 bit-level 동등성을 제공하지 않습니다.
 
-## Agent Operator: fresh-session 대화 화면
+## Agent Operator: 통합 대화 시간선과 안전한 archive continuation
 
-`lab.operator`는 Observer console과 별도의 local application입니다. browser는
-Operator Gateway에만 고수준 대화 의도를 보내고, Gateway가 중립 Target client와
-선택적인 Observer reader client를 조합합니다. SDK의 `AgentProtocol.next_action()`
-을 browser API로 노출하지 않으며 history, guardrail, tool loop와 rollback은 계속
-Target runtime이 소유합니다.
+`lab.operator`는 현재 대화, read-only archive projection과 live signal을 하나의
+주 대화 시간선에서 제공하되, Observer store와 유지보수 console은 별도
+process·권한 경계로 남깁니다. browser는 Operator Gateway에만 고수준 대화·archive
+탐색·continuation 의도를 보내고, Gateway가 중립 Target client와 서로 다른
+live/archive Observer reader client를 조합합니다. SDK의
+`AgentProtocol.next_action()`을 browser API로 노출하지 않으며 history,
+guardrail, tool loop와 rollback은 계속 Target runtime이 소유합니다.
 
-로그인마다 fresh Target conversation 하나만 소유하며 runner session이나 과거
-archive에는 attach하지 않습니다. live rail은 Observer telemetry를 provisional
-표현에만 쓰고 완료 결과는 Target public trace로 확정하므로 Observer가 중단돼도
-대화 실행은 계속됩니다. Target transport 결과가 불명확하면 자동 재시도하지
+로그인마다 active Target conversation 하나만 소유합니다. archive navigator는
+run/session을 각각 선택하고 중앙 시간선은 정확히 그 scope만 표시하므로 서로
+다른 session의 메시지를 추정으로 합치지 않습니다. Observer telemetry는
+provisional text·reasoning·tool 상태를 inline으로 제공하고 완료 결과는 Target
+public trace로 확정하므로 Observer가 중단돼도 대화 실행은 계속됩니다. 두 소스는
+정확한 scope와 공개 correlation이 일치할 때만 결합하며 text 또는 발생 시각의
+유사성으로 join하지 않습니다. Observer가 구성되지 않았거나 telemetry scope가
+없는 대화도 Target-only 시간선과 composer를 유지하며 임의의 scope를 만들지
 않습니다.
 
-화면 header의 MODEL·FRAMEWORK·RUNTIME과 환경 상세는 path-free manifest를
-사용하며 Observer console과 같은 DOM-free formatter로 표시합니다. 로그인 만료,
-Observer 장애, 반응형 화면, token·cookie 경계와 수동 실행은
+`이 기록에서 계속`은 과거 Target session에 attach하는 checkpoint resume가
+아닙니다. Operator가 선택한 immutable snapshot에서 완결된 사용자/최종 assistant
+쌍만 추출하고 digest·크기·순서를 검증한 다음, 독립적인 새 Target scope를
+만듭니다. Observer telemetry가 구성된 경우에만 별도의 새 Observer scope도
+생깁니다. tool call/result, reasoning, generation/provider payload,
+filesystem·guardrail·agent state는 가져오거나 재실행하지 않습니다. 새 시간선은
+원본 archive를 읽기 전용 prefix로, lineage 구분선 뒤를 새 live session으로
+표시합니다. 원본 row와 기존 session은 수정하지 않으며, gap/drop이 없다고
+보수적으로 확인된 `best_effort` source만 continuation할 수 있습니다. Target
+transport 결과가 불명확하면 다른 문맥으로 자동 재시도하지 않고, 보존한 동일
+snapshot·seed·request identity로만 명시적 복구를 허용합니다.
+
+클라이언트는 `best_effort` 표시만으로 continuation을 허용하지 않습니다. 선택한
+session의 exact snapshot을 URL에 노출하지 않는 read-only POST preflight로
+검증하고, transcript를 받지 않은 채 안전한 판정만 사용합니다. 실제 생성 시에도
+같은 snapshot을 다시 검증하므로 preflight 이후 삭제·권한 변경을 우회할 수
+없습니다.
+
+클라이언트는 인증 세션, 현재 대화의 authority mutation, archive 선택을 서로 다른
+epoch로 관리합니다. 따라서 이전 상태 조회나 다른 보존 세션의 늦은 실패 응답이
+새 대화·새 선택의 상태를 덮어쓰지 않습니다.
+
+화면 header와 각 message/tool record의 MODEL·FRAMEWORK·RUNTIME, 발생·완료
+시각과 공개 interaction correlation은 path-free manifest와 공유 DOM-free
+telemetry projection을 사용합니다. archive tool도 해당 interaction turn 안에
+유지됩니다. 기본 managed mode와 explicit `--model-profiles` override에서는 같은
+페이지의 handoff rail이 정확한 전환 시각, phase·bounded 단계 이력과 실패/복구
+상태를 표시하며, 기존
+conversation을 종료하고 새 Target이 검증된 뒤에만 atomic binding을 활성화합니다.
+로그인 만료, Observer 장애, 반응형 화면, token·cookie 경계와 수동 실행은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 
 ## 초기화 수준

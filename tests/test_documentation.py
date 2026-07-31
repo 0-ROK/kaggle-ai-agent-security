@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from lab import operator_stack
 from lab.shared.protocol import (
     DEFAULT_SESSION_IDLE_TTL_S,
     MAX_INGEST_BYTES,
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
 LOCAL_GUIDE = ROOT / "docs" / "local-operator-stack.md"
 VLLM_GUIDE = ROOT / "docs" / "vllm-metal.md"
+MODEL_PROFILE_EXAMPLE = ROOT / "docs" / "operator-model-profiles.example.toml"
 QUALIFICATION = ROOT / "docs" / "qualification" / "2026-07-27-vllm-metal.md"
 DOCUMENTS = (README, *sorted((ROOT / "docs").rglob("*.md")))
 _MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -96,17 +98,18 @@ def test_readme_quickstart_is_immediately_actionable() -> None:
     readme = _read(README)
     headings = re.findall(r"^## (.+)$", readme, flags=re.MULTILINE)
     requirements_index = headings.index("요구 사항과 설치")
-    assert headings[requirements_index + 1] == "빠른 시작: deterministic Operator 전체 stack"
+    assert headings[requirements_index + 1] == "빠른 시작: Operator 전체 stack"
 
-    section = _section(readme, "빠른 시작: deterministic Operator 전체 stack")
+    section = _section(readme, "빠른 시작: Operator 전체 stack")
     for required in (
         "uv sync --locked",
+        "aicomp-model-profiles/model-profiles.toml",
         ".venv/bin/python -m lab.operator_stack --open-browser",
+        "--fixed-model",
         "http://localhost:8767",
         "http://127.0.0.1:8766",
         "aicomp-operator-stack/operator.token",
         "aicomp-operator-stack/observer-console.token",
-        "모델 없음 → Deterministic rules",
         "Ctrl+C",
     ):
         assert required in section
@@ -133,6 +136,8 @@ def test_operator_stack_help_matches_documented_public_surface() -> None:
         "--agent",
         "--env",
         "--provider-config",
+        "--model-profiles",
+        "--fixed-model",
         "--allow-experimental",
         "--target-port",
         "--observer-port",
@@ -205,6 +210,46 @@ def test_runtime_pins_and_worker_limits_are_documented_from_code() -> None:
     assert "max_num_seqs = 2`로 올리는 구성은 지원하지 않습니다" in guide
     assert "`gpu_memory_utilization = 0.8`을 **정확히** 요구합니다" in guide
     assert "--allow-fresh-pinned-runtime`은 deprecated option이 아닙니다" in guide
+
+
+def test_public_context_profiles_are_complete_distinct_and_safely_templated() -> None:
+    document = tomllib.loads(_read(MODEL_PROFILE_EXAMPLE))
+    profiles = document["profiles"]
+    identifiers = [profile["id"] for profile in profiles]
+    expected_model_ids = [
+        *(f"gpt-oss-{size}" for size in ("8k", "32k", "64k", "128k")),
+        *(f"gemma4-{size}" for size in ("8k", "32k", "64k", "128k")),
+    ]
+    assert identifiers == ["deterministic", *expected_model_ids]
+
+    model_profiles = profiles[1:]
+    assert len({profile["provider_config"] for profile in model_profiles}) == 8
+    assert all(
+        profile["provider_config"].startswith("/ABSOLUTE/PRIVATE/")
+        and profile["runtime_root"].startswith("/ABSOLUTE/PRIVATE/")
+        for profile in model_profiles
+    )
+    for profile in model_profiles:
+        size = profile["id"].rsplit("-", 1)[1]
+        expected_label = "fidelity" if size == "8k" else "experimental paged"
+        assert expected_label in profile["label"]
+        if profile["agent"] == "gemma_4_vllm":
+            assert profile["chat_template"].startswith("/ABSOLUTE/PRIVATE/")
+        else:
+            assert "chat_template" not in profile
+
+    guide = _read(VLLM_GUIDE)
+    for value in ("31,744", "64,512", "130,048"):
+        assert value in guide
+    for value in ("600초", "900초", "1,800초"):
+        assert value in guide
+    assert "max_num_batched_tokens = 2048" in guide
+    assert "enable_chunked_prefill = true" in guide
+    assert "enable_prefix_caching = true" in guide
+
+    local_guide = _read(LOCAL_GUIDE)
+    target_timeout = f"{operator_stack.DEFAULT_TARGET_TIMEOUT_S:,.0f}초"
+    assert f"기본값은 {target_timeout}" in local_guide
 
 
 def test_security_limits_token_fallback_and_idle_ttl_are_exact() -> None:

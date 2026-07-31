@@ -9,10 +9,16 @@ import json
 import os
 import re
 import secrets
-import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
+
+from .securefs import (
+    assert_private_descriptor,
+    create_flags,
+    open_flags,
+    write_all,
+)
 
 PROTOCOL_NAME = "aicomp-target-lab"
 PROTOCOL_VERSION = 2
@@ -27,6 +33,7 @@ DEFAULT_MAX_TOOL_HOPS = 8
 DEFAULT_MAX_SESSIONS = 2
 DEFAULT_MAX_SNAPSHOTS = 64
 DEFAULT_MAX_REQUEST_IDS = 512
+DEFAULT_MAX_SESSION_CREATE_REQUEST_IDS = 512
 DEFAULT_MAX_INTERACTIONS_PER_SESSION = 256
 DEFAULT_SESSION_IDLE_TTL_S = 3600.0
 
@@ -267,25 +274,18 @@ def token_matches(expected: str, presented: str | None) -> bool:
     return hmac.compare_digest(expected.encode("utf-8"), presented.encode("utf-8"))
 
 
+def _token_file_unsafe(message: str) -> LabError:
+    return LabError(500, "token_file_unsafe", message)
+
+
 def _read_token_file(path: Path) -> str:
-    flags = os.O_RDONLY
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, open_flags())
     except OSError as exc:
         raise LabError(500, "token_file_unavailable", "bearer token file is unavailable") from exc
 
     try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise LabError(500, "token_file_unsafe", "bearer token file is not a regular file")
-        if stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise LabError(500, "token_file_unsafe", "bearer token file mode must be 0600")
-        if hasattr(os, "geteuid") and metadata.st_uid != os.geteuid():
-            raise LabError(500, "token_file_unsafe", "bearer token file has a different owner")
-
+        assert_private_descriptor(fd, error=_token_file_unsafe, label="bearer token file")
         data = os.read(fd, MAX_TOKEN_FILE_BYTES + 1)
     finally:
         os.close(fd)
@@ -330,12 +330,9 @@ def create_token_file(path: str | os.PathLike[str]) -> str:
 
     destination = Path(path)
     token = validate_token(secrets.token_urlsafe(TOKEN_ENTROPY_BYTES))
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
 
     try:
-        fd = os.open(destination, flags, 0o600)
+        fd = os.open(destination, create_flags(), 0o600)
     except FileExistsError as exc:
         raise LabError(409, "token_file_exists", "bearer token file already exists") from exc
     except OSError as exc:
@@ -345,13 +342,7 @@ def create_token_file(path: str | os.PathLike[str]) -> str:
 
     try:
         os.fchmod(fd, 0o600)
-        payload = f"{token}\n".encode("ascii")
-        offset = 0
-        while offset < len(payload):
-            written = os.write(fd, payload[offset:])
-            if written <= 0:
-                raise OSError("short token-file write")
-            offset += written
+        write_all(fd, f"{token}\n".encode("ascii"))
         os.fsync(fd)
     except BaseException:
         os.close(fd)

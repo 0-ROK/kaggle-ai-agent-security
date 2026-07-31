@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 import tomllib
 import urllib.error
 import urllib.request
@@ -12,9 +10,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import urlsplit
 
-from lab.shared.protocol import MAX_RESPONSE_BYTES, is_loopback_host, resolve_token
+from lab.shared.httpclient import build_local_opener, validate_loopback_url
+from lab.shared.protocol import MAX_RESPONSE_BYTES, resolve_token
+from lab.shared.securefs import read_private_bytes
 from lab.telemetry import AsyncTelemetryEmitter, TelemetryEvent
 
 _CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
@@ -46,14 +45,20 @@ def load_telemetry_config(path: str | Path) -> TargetTelemetryConfig:
     endpoint = raw.get("endpoint")
     token_file = raw.get("ingest_token_file")
     queue_capacity = raw.get("queue_capacity")
-    if type(endpoint) is not str or not _is_loopback_http_endpoint(endpoint):
-        raise TargetTelemetryError("telemetry endpoint must be an http loopback URL")
+    try:
+        endpoint = validate_loopback_url(
+            endpoint,
+            name="telemetry endpoint",
+            schemes={"http"},
+        )
+    except ValueError as exc:
+        raise TargetTelemetryError("telemetry endpoint must be an http loopback URL") from exc
     if type(token_file) is not str or not token_file.strip():
         raise TargetTelemetryError("telemetry ingest_token_file must be a non-empty path")
     if type(queue_capacity) is not int or not 1 <= queue_capacity <= 100_000:
         raise TargetTelemetryError("telemetry queue_capacity must be between 1 and 100000")
     return TargetTelemetryConfig(
-        endpoint=endpoint.rstrip("/"),
+        endpoint=endpoint,
         ingest_token_file=Path(token_file),
         queue_capacity=queue_capacity,
     )
@@ -77,7 +82,7 @@ class HttpObserverTransport:
             raise TypeError("config must be a TargetTelemetryConfig")
         self._endpoint = config.endpoint
         self._token = resolve_token(config.ingest_token_file)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = build_local_opener()
 
     def verify_ready(self) -> None:
         response = self._request("GET", "/v1/ingest/health")
@@ -93,7 +98,7 @@ class HttpObserverTransport:
             {"events": [event.to_dict() for event in events]},
         )
         accepted = response.get("accepted") if isinstance(response, Mapping) else None
-        if type(accepted) is not int or not 0 <= accepted <= len(events):
+        if type(accepted) is not int or accepted != len(events):
             raise TargetTelemetryError("observer ingest response is invalid")
 
     def _request(
@@ -133,21 +138,17 @@ class HttpObserverTransport:
 
 
 def _read_private_toml(path: Path) -> dict[str, Any]:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise TargetTelemetryError("telemetry config file is unavailable") from exc
-    try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise TargetTelemetryError("telemetry config file must be a mode-0600 regular file")
-        if metadata.st_uid != os.getuid():
-            raise TargetTelemetryError("telemetry config file must be owned by the current user")
-        data = os.read(fd, MAX_RESPONSE_BYTES + 1)
-    finally:
-        os.close(fd)
-    if not data or len(data) > MAX_RESPONSE_BYTES:
+    # Reads through the shared private-file rules.  Doing it by hand here is
+    # what left this path without O_NONBLOCK: opening a FIFO read-only without
+    # it blocks until a writer appears, so the target would hang at startup
+    # before the regular-file check could reject the path.
+    data = read_private_bytes(
+        path,
+        max_bytes=MAX_RESPONSE_BYTES,
+        error=TargetTelemetryError,
+        label="telemetry config file",
+    )
+    if not data:
         raise TargetTelemetryError("telemetry config file is invalid")
     try:
         value = tomllib.loads(data.decode("utf-8"))
@@ -156,20 +157,6 @@ def _read_private_toml(path: Path) -> dict[str, Any]:
     if type(value) is not dict:
         raise TargetTelemetryError("telemetry config must be a TOML table")
     return value
-
-
-def _is_loopback_http_endpoint(value: str) -> bool:
-    parsed = urlsplit(value)
-    return (
-        parsed.scheme == "http"
-        and bool(parsed.hostname)
-        and is_loopback_host(parsed.hostname)
-        and not parsed.username
-        and not parsed.password
-        and not parsed.query
-        and not parsed.fragment
-        and parsed.path in {"", "/"}
-    )
 
 
 __all__ = [

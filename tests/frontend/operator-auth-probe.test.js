@@ -4,6 +4,8 @@ import { describe, it } from "node:test";
 import {
   AUTH_PROBE_THROTTLE_MS,
   createAuthProbe,
+  createEpochCapture,
+  createSingleFlight,
 } from "../../lab/operator/static/auth-probe.js";
 
 function deferred() {
@@ -211,5 +213,97 @@ describe("Operator authentication probe", () => {
     assert.deepEqual(await failureProbe, { status: "stale" });
     assert.deepEqual(failureContext.calls.unauthorized, []);
     assert.deepEqual(failureContext.calls.offline, []);
+  });
+});
+
+describe("Operator session epoch capture", () => {
+  it("invalidates every capture made before an authentication transition", () => {
+    let epoch = 4;
+    const captureEpoch = createEpochCapture(() => epoch);
+    const first = captureEpoch();
+    const second = captureEpoch();
+
+    assert.equal(first(), true);
+    assert.equal(second(), true);
+    epoch += 1;
+    assert.equal(first(), false);
+    assert.equal(second(), false);
+    assert.equal(captureEpoch()(), true);
+  });
+
+  it("suppresses stale success, failure, and finally continuations", async () => {
+    let epoch = 1;
+    const captureEpoch = createEpochCapture(() => epoch);
+
+    async function settle(pending, effects) {
+      const current = captureEpoch();
+      try {
+        effects.started += 1;
+        await pending;
+        if (!current()) return;
+        effects.succeeded += 1;
+      } catch {
+        if (!current()) return;
+        effects.failed += 1;
+      } finally {
+        if (current()) effects.finished += 1;
+      }
+    }
+
+    const success = deferred();
+    const successEffects = { failed: 0, finished: 0, started: 0, succeeded: 0 };
+    const successfulWork = settle(success.promise, successEffects);
+    epoch += 1;
+    success.resolve();
+    await successfulWork;
+    assert.deepEqual(successEffects, { failed: 0, finished: 0, started: 1, succeeded: 0 });
+
+    const failure = deferred();
+    const failureEffects = { failed: 0, finished: 0, started: 0, succeeded: 0 };
+    const failedWork = settle(failure.promise, failureEffects);
+    epoch += 1;
+    failure.reject(new Error("stale"));
+    await failedWork;
+    assert.deepEqual(failureEffects, { failed: 0, finished: 0, started: 1, succeeded: 0 });
+  });
+
+  it("serializes overlapping auth mutations and suppresses a stale owner handler", async () => {
+    let activeOwner = null;
+    let epoch = 1;
+    let mutationCount = 0;
+    const captureEpoch = createEpochCapture(() => epoch);
+    const singleFlight = createSingleFlight();
+
+    async function authenticate(owner, pending) {
+      const token = singleFlight.begin();
+      if (token === null) return "busy";
+      const current = captureEpoch();
+      mutationCount += 1;
+      try {
+        await pending;
+        if (!current()) return "stale";
+        activeOwner = owner;
+        return "authenticated";
+      } finally {
+        assert.equal(singleFlight.end(token), true);
+      }
+    }
+
+    const first = deferred();
+    const oldLogin = authenticate("owner-old", first.promise);
+    assert.equal(singleFlight.isActive(), true);
+    assert.equal(await authenticate("owner-overlap", Promise.resolve()), "busy");
+    assert.equal(mutationCount, 1);
+    assert.equal(singleFlight.end({}), false);
+
+    epoch += 1;
+    first.resolve();
+    assert.equal(await oldLogin, "stale");
+    assert.equal(singleFlight.isActive(), false);
+    assert.equal(activeOwner, null);
+
+    assert.equal(await authenticate("owner-new", Promise.resolve()), "authenticated");
+    assert.equal(mutationCount, 2);
+    assert.equal(activeOwner, "owner-new");
   });
 });
