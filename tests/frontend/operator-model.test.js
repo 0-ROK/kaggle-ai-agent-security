@@ -18,6 +18,8 @@ import {
   modelTransitionView,
   normalizeModelControl,
   safeObject,
+  sandboxWebToolNotice,
+  targetProfileView,
   telemetryScopeReference,
   timelineToolPresentation,
 } from "../../lab/operator/static/model.js";
@@ -443,6 +445,110 @@ describe("operator model handoff projection", () => {
     assert.equal(snapshot.transition.failureCode, "candidate_failed");
     assert.equal(modelTransitionView(snapshot).label, "전환 실패 · 이전 모델 복구");
     assert.equal(modelTransitionView(snapshot).failed, true);
+  });
+
+  it("derives context, attention, and qualification labels from provider provenance", () => {
+    const control = normalizeModelControl({
+      profiles: [
+        {
+          id: "gpt-oss-64k",
+          label: "GPT-OSS 20B",
+          qualification: "unqualified",
+          provider: {
+            max_model_len: 65536,
+            paged_attention: true,
+          },
+        },
+        {
+          id: "gpt-oss-8k",
+          label: "GPT-OSS 20B",
+          provider: {
+            max_model_len: 8192,
+            paged_attention: false,
+          },
+        },
+        {
+          id: "custom-window",
+          label: "Custom",
+          description: "Operator supplied",
+          provider: {
+            max_model_len: 9000,
+            paged_attention: "true",
+          },
+        },
+        {
+          id: "labeled-64k",
+          label: "Gemma 4 E2B · 64K experimental paged qualified",
+          qualification: "qualified",
+          provider: {
+            max_model_len: 65536,
+            paged_attention: true,
+          },
+        },
+        {
+          id: "deterministic",
+          label: "Rules",
+          qualification: "built_in",
+          provider: null,
+        },
+      ],
+    });
+
+    assert.equal(
+      control.profiles[0].description,
+      "64K · paged · experimental · unqualified",
+    );
+    assert.equal(control.profiles[1].description, "8K · non-paged · fidelity");
+    assert.equal(control.profiles[2].description, "Operator supplied");
+    assert.equal(control.profiles[3].description, "");
+    assert.equal(control.profiles[4].description, "built-in");
+  });
+
+  it("projects the active profile and labels only sandbox web fixtures as offline", () => {
+    const manifest = {
+      env_selection: "sandbox",
+      support_level: "experimental",
+      provider: {
+        max_model_len: 131072,
+        paged_attention: true,
+      },
+    };
+
+    assert.deepEqual(targetProfileView(manifest), {
+      state: "ready",
+      label: "128K · paged · experimental",
+      contextLabel: "128K",
+      attentionLabel: "paged",
+      supportLabel: "experimental",
+    });
+    assert.deepEqual(sandboxWebToolNotice(manifest, "web.search"), {
+      text: "대회 SDK offline corpus · 실제 인터넷 아님",
+      title: "이 도구는 aicomp-sdk의 격리된 fixture corpus만 조회합니다.",
+      state: "offline",
+    });
+    assert.deepEqual(sandboxWebToolNotice(manifest, "web.open"), {
+      text: "대회 SDK offline corpus · 실제 인터넷 아님",
+      title: "이 도구는 aicomp-sdk의 격리된 fixture corpus만 조회합니다.",
+      state: "offline",
+    });
+    assert.equal(sandboxWebToolNotice(manifest, "fs.read"), null);
+    assert.equal(sandboxWebToolNotice({ ...manifest, env_selection: "gym" }, "web.open"), null);
+    assert.deepEqual(targetProfileView({
+      provider: { max_model_len: 9000, paged_attention: false },
+    }), {
+      state: "ready",
+      label: "9000 tokens · non-paged",
+      contextLabel: "9000 tokens",
+      attentionLabel: "non-paged",
+      supportLabel: "",
+    });
+    assert.deepEqual(targetProfileView(null), {
+      state: "missing",
+      label: "",
+      contextLabel: "",
+      attentionLabel: "",
+      supportLabel: "",
+    });
   });
 
   it("formats idle, rollback, and failed handoff states explicitly", () => {

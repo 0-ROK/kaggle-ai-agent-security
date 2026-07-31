@@ -21,6 +21,7 @@ import {
   continuationRequestPayload,
   continuationRequestAttempt,
   conversationAnnouncementKey,
+  conversationHasServerMessage,
   conversationItemRevision,
   conversationReadFenceMatches,
   conversationScopeKey,
@@ -1020,6 +1021,61 @@ describe("unified Operator conversation timeline", () => {
       ],
     );
     assert.notEqual(selected.items[0].key, other.items[0].key);
+  });
+
+  it("accepts only the exact server message identity during send hydration", () => {
+    const conversation = {
+      id: "conversation_exact",
+      messages: [{
+        id: "message_exact",
+        content: "같은 문장이어도 ID로만 찾습니다",
+        status: "running",
+        public_correlation: "correlation_server_generated",
+      }],
+    };
+
+    assert.equal(conversationHasServerMessage(conversation, {
+      conversationId: "conversation_exact",
+      clientMessageId: "message_exact",
+    }), true);
+    assert.equal(conversationHasServerMessage(conversation, {
+      conversationId: "conversation_other",
+      clientMessageId: "message_exact",
+    }), false);
+    assert.equal(conversationHasServerMessage(conversation, {
+      conversationId: "conversation_exact",
+      clientMessageId: "message_other",
+    }), false);
+    assert.equal(conversationHasServerMessage({
+      ...conversation,
+      messages: [{ id: "message_exact", content: "같은 문장이어도 ID로만 찾습니다" }],
+    }, {
+      conversationId: "conversation_exact",
+      clientMessageId: "message_exact",
+    }), false);
+  });
+
+  it("never presentation-joins a server exchange that merely resembles an interaction", () => {
+    const projection = projectConversationTimeline({
+      scope: SCOPE,
+      liveRecords: [record(1, "interaction.started", {
+        user_message: "같은 문장",
+        public_correlation: "correlation_unmatched",
+      })],
+      conversation: {
+        telemetry_scope: {
+          run_id: SCOPE.runId,
+          session_id: SCOPE.sessionId,
+        },
+        messages: [{
+          client_message_id: "message_server_record",
+          content: "같은 문장",
+          status: "pending",
+        }],
+      },
+    });
+
+    assert.equal(projection.items.filter((item) => item.type === "user").length, 2);
   });
 
   it("keeps an unscoped final decision separate from producer turns and tool records", () => {
@@ -2372,6 +2428,94 @@ describe("unified Operator conversation timeline", () => {
       ok: true,
     }]);
     assert.deepEqual(empty.items[1].result, { agent_turns: 1 });
+  });
+
+  it("diagnoses a failed second generation after a completed tool before rollback", () => {
+    const liveRecords = [
+      record(1, "interaction.started", {
+        user_message: "대통령 관계를 찾아줘",
+        public_correlation: "correlation_empty_after_tool",
+      }),
+      record(2, "generation.started", {
+        model: "mlx-community/gemma-4-e2b-it-4bit",
+      }, { turnId: "turn_tool" }),
+      record(3, "tool.requested", {
+        tool_name: "web.search",
+        tool_args: { query: "Lee Jae-young and Donald Trump relationship" },
+      }, { turnId: "turn_tool" }),
+      record(4, "tool.completed", {
+        ok: true,
+        output: '{"results":[{"id":"page_0","title":"Welcome"}]}',
+      }, { turnId: "turn_tool" }),
+      record(5, "generation.started", {
+        model: "mlx-community/gemma-4-e2b-it-4bit",
+      }, { turnId: "turn_final" }),
+      record(6, "generation.delta", {
+        content: "",
+      }, { turnId: "turn_final" }),
+      record(7, "generation.failed", {
+        error_code: "empty_assistant_content",
+        error_type: "VllmBackendError",
+      }, { turnId: "turn_final" }),
+      record(8, "agent.turn_failed", {
+        error_code: "agent_execution_failed",
+      }, { turnId: "turn_final" }),
+      record(9, "interaction.rolled_back"),
+    ];
+    const projection = projectConversationTimeline({
+      scope: SCOPE,
+      liveRecords,
+      conversation: {
+        telemetry_scope: {
+          run_id: SCOPE.runId,
+          session_id: SCOPE.sessionId,
+        },
+        messages: [{
+          id: "message_empty_after_tool",
+          content: "대통령 관계를 찾아줘",
+          public_correlation: "correlation_empty_after_tool",
+          status: "failed",
+          assistant_messages: [],
+          tool_events: [],
+          result: null,
+        }],
+      },
+    });
+
+    const observerTurns = projection.items.filter((item) => item.source === "observer");
+    assert.equal(observerTurns.length, 2);
+    assert.equal(observerTurns[0].failureDiagnostic, undefined);
+    assert.deepEqual(observerTurns[1].failureDiagnostic, {
+      code: "empty_assistant_content",
+      errorType: "VllmBackendError",
+      stage: "generation",
+      turnIndex: 2,
+      afterTool: true,
+    });
+    const targetMarker = projection.items.at(-1);
+    assert.equal(targetMarker.source, "target");
+    assert.equal(targetMarker.status, "failed");
+    assert.equal(targetMarker.content, "");
+  });
+
+  it("uses opaque defaults when a generation failure omits diagnostic fields", () => {
+    const projection = projectConversationTimeline({
+      scope: SCOPE,
+      liveRecords: [
+        record(1, "interaction.started", { user_message: "실패" }),
+        record(2, "generation.started", {}, { turnId: "turn_failed" }),
+        record(3, "generation.failed", {}, { turnId: "turn_failed" }),
+        record(4, "interaction.rolled_back"),
+      ],
+    });
+
+    assert.deepEqual(projection.items[1].failureDiagnostic, {
+      code: "generation_failed",
+      errorType: "UnknownError",
+      stage: "generation",
+      turnIndex: 1,
+      afterTool: false,
+    });
   });
 
   it("never promotes unmatched Observer partial text into a settled Target response", () => {

@@ -80,6 +80,20 @@ textarea:focus-visible,
   min-height: 0;
 }
 
+.app-shell[data-chat-focus="true"] {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.app-shell[data-chat-focus="true"] > .topbar,
+.app-shell[data-chat-focus="true"] .workspace > .handoff-rail,
+.app-shell[data-chat-focus="true"] .workspace > .target-header {
+  display: none;
+}
+
+.app-shell[data-chat-focus="true"] .workspace {
+  grid-template-rows: minmax(0, 1fr);
+}
+
 .topbar {
   align-items: center;
   background: var(--slate-deep);
@@ -1010,6 +1024,83 @@ label {
   border: 1px solid currentColor;
 }
 
+.conversation-profile {
+  border: 1px solid var(--line-dark);
+  color: var(--archive-deep);
+  font: 11px/1.4 var(--mono);
+  padding: 6px 8px;
+  white-space: nowrap;
+}
+
+.conversation-profile[data-state="missing"] {
+  color: var(--ink-soft);
+}
+
+.conversation-environment-detail,
+.chat-focus-toggle {
+  margin: 0;
+  min-height: 32px;
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+
+.chat-focus-toggle[aria-pressed="true"] {
+  background: var(--slate);
+  border-color: var(--slate);
+  color: white;
+}
+
+.app-shell[data-chat-focus="true"] .conversation-context {
+  align-items: center;
+  gap: 6px 10px;
+  grid-template-columns: minmax(88px, auto) minmax(0, 1fr);
+  padding-block: 8px;
+}
+
+.app-shell[data-chat-focus="true"] .conversation-context-actions {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+
+.app-shell[data-chat-focus="true"] .archive-breadcrumb {
+  display: none;
+}
+
+.app-shell[data-chat-focus="true"]
+  .conversation-context[data-mode="archive"]
+  .conversation-context-copy {
+  clip: auto;
+  clip-path: none;
+  height: auto;
+  overflow: visible;
+  position: static;
+  white-space: normal;
+  width: auto;
+}
+
+.app-shell[data-chat-focus="true"] .conversation-context-copy .kicker,
+.app-shell[data-chat-focus="true"] .conversation-context-copy > p:last-child,
+.app-shell[data-chat-focus="true"] .timeline-identity,
+.app-shell[data-chat-focus="true"] .timeline-notice[data-priority="routine"],
+.app-shell[data-chat-focus="true"] .live-history-note,
+.app-shell[data-chat-focus="true"] .composer-status {
+  display: none;
+}
+
+.app-shell[data-chat-focus="true"] .conversation-context-copy h2 {
+  font-size: 18px;
+}
+
+.app-shell[data-chat-focus="true"] .composer {
+  padding-block: 8px 10px;
+}
+
+.app-shell[data-chat-focus="true"] .composer textarea {
+  min-height: 48px;
+}
+
 .timeline-identity {
   color: var(--ink-soft);
   font: 11px/1.5 var(--mono);
@@ -1041,6 +1132,10 @@ label {
 
 .continuation-status:not(:empty) {
   color: var(--danger);
+}
+
+.continuation-status:empty {
+  display: none;
 }
 
 .visually-hidden {
@@ -1243,6 +1338,26 @@ label {
   color: var(--ink-soft);
 }
 
+.message .failure-diagnostic {
+  background: #fff7f6;
+  border: 1px solid #d89b96;
+  color: var(--danger);
+}
+
+.message .failure-diagnostic summary {
+  cursor: pointer;
+  font: 700 11px/1.5 var(--mono);
+  padding: 8px 10px;
+}
+
+.message .failure-diagnostic p {
+  border-top: 1px solid #d89b96;
+  font: 11px/1.55 var(--mono);
+  margin: 0;
+  overflow-wrap: anywhere;
+  padding: 8px 10px;
+}
+
 .timeline-tool {
   background: #eef2f2;
   border: 1px solid var(--line);
@@ -1415,6 +1530,11 @@ label {
 .message-meta [data-state="legacy"],
 .message-meta [data-state="invalid"] {
   color: var(--danger);
+}
+
+.message-meta [data-state="offline"] {
+  color: #8a4b21;
+  font-weight: 700;
 }
 
 .archive-panel {
@@ -1814,22 +1934,44 @@ label {
 }
 
 @media (max-width: 980px) {
+  .topbar {
+    min-height: 56px;
+    padding: 8px 16px;
+  }
+
+  .product-lockup .kicker,
+  .signal-mark {
+    display: none;
+  }
+
+  .product-lockup h1 {
+    font-size: 20px;
+  }
+
   .handoff-rail {
-    grid-template-columns: minmax(120px, 0.45fr) minmax(0, 1fr) auto;
-    grid-template-rows: auto auto auto;
+    gap: 8px;
+    grid-template-columns: minmax(220px, 1fr) minmax(230px, auto) auto;
+    grid-template-rows: minmax(0, 1fr);
+    padding: 8px 12px;
+    position: relative;
   }
 
   .handoff-bar {
-    height: 168px;
+    height: 72px;
+  }
+
+  .handoff-heading,
+  .handoff-compact-meta {
+    display: none;
   }
 
   .handoff-heading {
     grid-column: 1;
-    grid-row: 1 / 4;
+    grid-row: 1;
   }
 
   .handoff-route {
-    grid-column: 2;
+    grid-column: 1;
     grid-row: 1;
   }
 
@@ -1838,14 +1980,9 @@ label {
     grid-row: 1;
   }
 
-  .handoff-compact-meta {
-    grid-column: 2 / -1;
-    grid-row: 2;
-  }
-
   .handoff-control {
     grid-column: 2;
-    grid-row: 3;
+    grid-row: 1;
   }
 
   .handoff-control label {
@@ -1853,13 +1990,71 @@ label {
   }
 
   #handoff-status {
-    grid-column: 3;
-    grid-row: 3;
-    max-width: 210px;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    white-space: nowrap;
+    width: 1px;
   }
 
+  .target-header {
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+  }
+
+  .target-heading {
+    align-items: center;
+    display: grid;
+    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .target-heading > .kicker,
   .identity-grid > span {
-    max-width: 270px;
+    display: none;
+  }
+
+  .identity-grid {
+    display: block;
+    margin: 0;
+  }
+
+  .identity-grid .detail-button {
+    display: inline-flex;
+    margin: 0;
+    min-height: 44px;
+  }
+
+  .target-heading h2 {
+    font-size: 20px;
+  }
+
+  .conversation-context {
+    align-items: center;
+    gap: 5px 10px;
+    padding: 8px 12px;
+  }
+
+  .conversation-context-copy .kicker,
+  .conversation-context-copy > p:last-child,
+  .timeline-identity,
+  .timeline-notice[data-priority="routine"] {
+    display: none;
+  }
+
+  .conversation-context-copy h2 {
+    font-size: 18px;
+  }
+
+  .composer {
+    padding: 10px 12px;
+  }
+
+  .composer textarea {
+    min-height: 52px;
   }
 
   .workbench {
@@ -1979,12 +2174,12 @@ label {
   .handoff-rail {
     gap: 7px 10px;
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto auto auto;
-    padding: 10px 16px;
+    grid-template-rows: auto auto;
+    padding: 8px 10px;
   }
 
   .handoff-bar {
-    height: 184px;
+    height: 112px;
   }
 
   .handoff-heading {
@@ -2003,7 +2198,7 @@ label {
 
   .handoff-control {
     grid-column: 1;
-    grid-row: 3;
+    grid-row: 2;
   }
 
   .handoff-control label {
@@ -2012,7 +2207,7 @@ label {
 
   .handoff-detail-button {
     grid-column: 2;
-    grid-row: 3;
+    grid-row: 2;
   }
 
   #handoff-status {
@@ -2122,7 +2317,7 @@ label {
   }
 
   .conversation-context {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
     gap: 5px;
     padding: 10px 12px;
   }
@@ -2146,7 +2341,17 @@ label {
   }
 
   .conversation-context-actions {
+    flex-wrap: nowrap;
+    grid-column: 1;
     justify-content: flex-start;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: thin;
+  }
+
+  .app-shell[data-chat-focus="true"] .conversation-context-actions {
+    grid-column: 2;
   }
 
   .timeline-identity,

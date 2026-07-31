@@ -16,6 +16,8 @@ import {
   normalizeModelControl,
   normalizeTargetManifest,
   runCompleteness,
+  sandboxWebToolNotice,
+  targetProfileView,
   telemetryScopeReference,
   timelineToolPresentation,
   timestampInfo,
@@ -56,6 +58,7 @@ import {
   continuationRequestPayload,
   continuationRequestAttempt,
   conversationAnnouncementKey,
+  conversationHasServerMessage,
   conversationItemRevision,
   conversationReadFenceMatches,
   conversationScopeKey,
@@ -81,6 +84,16 @@ const MAX_ARCHIVE_RECORDS = 4000;
 const MODEL_BUSY_POLL_MS = 500;
 const MODEL_IDLE_POLL_MS = 5000;
 const CONVERSATION_BOTTOM_THRESHOLD_PX = 12;
+const MESSAGE_HYDRATION_DELAYS_MS = Object.freeze([0, 40, 80, 160, 320]);
+const CHAT_FOCUS_STORAGE_KEY = "aicomp.operator.chat-focus.v1";
+
+function storedChatFocusPreference() {
+  try {
+    return globalThis.localStorage.getItem(CHAT_FOCUS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 class RequestError extends Error {
   constructor(status, code, message, details = {}) {
@@ -140,6 +153,7 @@ const state = {
   capabilities: null,
   conversation: null,
   mode: "active",
+  chatFocus: storedChatFocusPreference(),
   liveConnection: { name: "idle", label: "대기" },
   live: createLiveStore(),
   liveRenderFrame: null,
@@ -205,6 +219,7 @@ const $ = (selector) => document.querySelector(selector);
 // Every id in the document is intentionally wired once.  This is also checked
 // by the frontend module census so a renamed control cannot silently go dead.
 const elements = {
+  appShell: document.querySelector(".app-shell"),
   connection: $("#connection"),
   connectionLabel: $("#connection-label"),
   logout: $("#logout"),
@@ -255,6 +270,9 @@ const elements = {
   timelineTitle: $("#timeline-title"),
   timelineSubtitle: $("#timeline-subtitle"),
   timelineCompleteness: $("#timeline-completeness"),
+  conversationProfile: $("#conversation-profile"),
+  conversationEnvironmentDetail: $("#conversation-environment-detail"),
+  chatFocusToggle: $("#chat-focus-toggle"),
   timelineIdentity: $("#timeline-identity"),
   timelineNotice: $("#timeline-notice"),
   liveHistoryNote: $("#live-history-note"),
@@ -540,6 +558,44 @@ function conversationReadIsCurrent(read) {
   return conversationReadFenceIsCurrent(read?.fence);
 }
 
+function waitForMessageHydration(delayMs) {
+  return new Promise((resolve) => window.setTimeout(resolve, delayMs));
+}
+
+async function hydrateServerMessage({
+  authEpochCurrent,
+  mutationFence,
+  conversationId,
+  clientMessageId,
+}) {
+  for (const delayMs of MESSAGE_HYDRATION_DELAYS_MS) {
+    if (delayMs) await waitForMessageHydration(delayMs);
+    if (!authEpochCurrent() || !conversationReadFenceIsCurrent(mutationFence)) return false;
+    try {
+      const read = await readConversationWithFence();
+      if (
+        !authEpochCurrent()
+        || !conversationReadIsCurrent(read)
+        || !conversationReadFenceIsCurrent(mutationFence)
+      ) return false;
+      const nextConversation = read.response?.conversation || null;
+      if (!conversationHasServerMessage(nextConversation, {
+        conversationId,
+        clientMessageId,
+      })) continue;
+      state.conversation = nextConversation;
+      syncConversationRetry(nextConversation);
+      renderConversation();
+      scrollConversation();
+      return true;
+    } catch {
+      if (!authEpochCurrent() || !conversationReadFenceIsCurrent(mutationFence)) return false;
+      // The blocking POST remains authoritative; retry this bounded read only.
+    }
+  }
+  return false;
+}
+
 function showLogin(message = "") {
   advanceAuthEpoch();
   const authEpochCurrent = captureAuthEpoch();
@@ -591,6 +647,7 @@ function showLogin(message = "") {
   state.continuing = false;
   state.continuationAttempt = null;
   elements.workspace.hidden = true;
+  syncChatFocusPresentation({ layoutActive: false });
   elements.logout.hidden = true;
   elements.loginPanel.hidden = false;
   elements.loginError.textContent = message;
@@ -604,6 +661,7 @@ function showLogin(message = "") {
 function showWorkspace() {
   elements.loginPanel.hidden = true;
   elements.workspace.hidden = false;
+  syncChatFocusPresentation({ layoutActive: true });
   elements.logout.hidden = false;
 }
 
@@ -710,6 +768,17 @@ function identityMetadata(manifest) {
     title: summary.title,
     state: identity.state,
   };
+}
+
+function profileMetadata(manifest) {
+  const profile = targetProfileView(manifest);
+  return profile.state === "ready"
+    ? {
+        text: `프로필 ${profile.label}`,
+        title: "Target manifest에 기록된 context, attention, support profile",
+        state: "ready",
+      }
+    : null;
 }
 
 function correlationMetadata(...sources) {
@@ -856,6 +925,11 @@ function appendToolSummary(
     appendMetadata(card, [
       toolTimestampMetadata(tool),
       identityMetadata(tool.target_manifest || manifest),
+      profileMetadata(tool.target_manifest || manifest),
+      sandboxWebToolNotice(
+        tool.target_manifest || manifest,
+        tool.name || tool.tool_name,
+      ),
       telemetryScopeMetadata(telemetryScope),
       correlationMetadata(tool, correlationSource),
     ]);
@@ -1024,6 +1098,7 @@ function timelineItemMetadata(item) {
     values: [
       timestampMeta(occurredAt, item.type === "assistant" ? "응답" : "발생"),
       identityMetadata(manifest),
+      profileMetadata(manifest),
       telemetryScopeMetadata({
         run_id: scope.runId,
         session_id: scope.sessionId,
@@ -1062,6 +1137,8 @@ function renderTimelineTool(tool, item, index) {
     timestampMeta(tool.requested?.event?.occurred_at, "요청"),
     tool.completed ? timestampMeta(tool.completed.event?.occurred_at, "완료") : null,
     identityMetadata(context.manifest),
+    profileMetadata(context.manifest),
+    sandboxWebToolNotice(context.manifest, tool.name),
     telemetryScopeMetadata(tool.requested, {
       run_id: context.scope.runId,
       session_id: context.scope.sessionId,
@@ -1097,6 +1174,7 @@ function conversationPartKey(element, index) {
   if (element.classList.contains("message-bubble")) return "bubble";
   if (element.classList.contains("message-meta")) return "metadata";
   if (element.classList.contains("reasoning-block")) return "reasoning";
+  if (element.classList.contains("failure-diagnostic")) return "failure-diagnostic";
   if (element.classList.contains("tool-summary")) return "authoritative-tools";
   if (element.classList.contains("message-result")) return "result";
   if (element.classList.contains("timeline-tool")) {
@@ -1159,6 +1237,37 @@ function conversationItemLabel(item, archived) {
   return item.provisional ? "TARGET AGENT · LIVE" : "";
 }
 
+function failureDiagnosticCopy(diagnostic) {
+  const turn = Number.isSafeInteger(diagnostic?.turnIndex)
+    ? `${diagnostic.turnIndex}차 생성 실패`
+    : "생성 실패";
+  const prefix = diagnostic?.afterTool ? `도구 결과 후 ${turn}` : turn;
+  const explanation = diagnostic?.code === "empty_assistant_content"
+    ? "모델이 빈 최종 응답을 반환했습니다."
+    : diagnostic?.code === "reasoning_without_final_content"
+      ? "모델이 최종 답변 없이 추론만 반환했습니다."
+      : "모델 응답을 완료하지 못했습니다.";
+  return `${prefix} · ${explanation}`;
+}
+
+function failureDiagnosticElement(diagnostic) {
+  const details = createElement("details", "failure-diagnostic");
+  details.append(
+    createElement("summary", "", `실패 상세 · ${diagnostic.code}`),
+    createElement(
+      "p",
+      "",
+      [
+        diagnostic.errorType,
+        diagnostic.stage,
+        Number.isSafeInteger(diagnostic.turnIndex) ? `turn ${diagnostic.turnIndex}` : "",
+        diagnostic.afterTool ? "tool result 이후" : "",
+      ].filter(Boolean).join(" · "),
+    ),
+  );
+  return details;
+}
+
 function lineageWindowLabel(item) {
   const labels = {
     idle: "cutoff 인접 기록 창 확인 대기",
@@ -1204,13 +1313,17 @@ function updateConversationRow(row, item) {
   );
   let content = item.content;
   if (item.type === "assistant" && !content) {
-    content = item.streaming
-      ? "응답 생성 중…"
-      : item.status === "failed"
-        ? "요청 실행에 실패했습니다."
-        : item.status === "ambiguous"
-          ? "실행 결과를 확인하지 못했습니다."
-          : "응답 본문 없음";
+    content = item.failureDiagnostic
+      ? failureDiagnosticCopy(item.failureDiagnostic)
+      : item.source === "target" && item.status === "failed"
+        ? "Target이 interaction rollback을 확정했습니다."
+        : item.streaming
+          ? "응답 생성 중…"
+          : item.status === "failed"
+            ? "요청 실행에 실패했습니다."
+            : item.status === "ambiguous"
+              ? "실행 결과를 확인하지 못했습니다."
+              : "응답 본문 없음";
   }
   const stateName = item.status === "failed" || item.status === "ambiguous"
     ? item.status
@@ -1235,6 +1348,12 @@ function updateConversationRow(row, item) {
   else row.removeAttribute("data-state");
   if (item.streaming) row.setAttribute("aria-current", "step");
   else row.removeAttribute("aria-current");
+
+  if (item.type === "assistant" && item.failureDiagnostic) {
+    rendered.querySelector(".message-bubble").after(
+      failureDiagnosticElement(item.failureDiagnostic),
+    );
+  }
 
   if (item.type === "assistant" && item.reasoning) {
     const reasoning = createElement("details", "reasoning-block");
@@ -1323,6 +1442,40 @@ function scheduleConversationResizeRestore() {
   state.conversationResizeFrame = frame;
 }
 
+function syncChatFocusPresentation({ layoutActive = !elements.workspace.hidden } = {}) {
+  const enabled = layoutActive && state.chatFocus;
+  elements.appShell.dataset.chatFocus = String(enabled);
+  elements.workspace.dataset.chatFocus = String(enabled);
+  elements.chatFocusToggle.setAttribute("aria-pressed", String(state.chatFocus));
+  elements.chatFocusToggle.textContent = state.chatFocus ? "헤더 보기" : "대화 집중";
+  elements.chatFocusToggle.title = state.chatFocus
+    ? "숨긴 제어 헤더를 다시 표시합니다. Esc로도 종료할 수 있습니다."
+    : "상단 제어 헤더를 숨기고 대화 영역을 넓힙니다.";
+}
+
+function setChatFocus(enabled, { persist = true, focus = true } = {}) {
+  const next = enabled === true;
+  if (next === state.chatFocus) return;
+  if (conversationViewportIsVisible()) rememberConversationResizeAnchor();
+  state.chatFocus = next;
+  if (persist) {
+    try {
+      globalThis.localStorage.setItem(CHAT_FOCUS_STORAGE_KEY, String(next));
+    } catch {
+      // Focus mode remains usable when browser preference storage is unavailable.
+    }
+  }
+  syncChatFocusPresentation();
+  scheduleConversationResizeRestore();
+  if (!focus) return;
+  const authEpochCurrent = captureAuthEpoch();
+  window.requestAnimationFrame(() => {
+    if (!authEpochCurrent() || elements.workspace.hidden) return;
+    const target = next ? elements.timelineTitle : elements.chatFocusToggle;
+    target.focus({ preventScroll: true });
+  });
+}
+
 function renderConversationLatest() {
   const viewport = state.conversationViewport;
   elements.conversationLatest.hidden = viewport.followLatest || viewport.unseenCount === 0;
@@ -1360,6 +1513,7 @@ function renderTimelineContext(projection) {
   const manifest = archive ? runManifest(run) : currentManifest();
   const identity = normalizeTargetManifest(manifest);
   const summary = formatTargetSummary(identity);
+  const profile = targetProfileView(manifest);
   const conversation = state.conversation;
   const continuationPending = currentContinuationPending();
   const continuationRecovery = currentContinuationRecovery();
@@ -1412,6 +1566,14 @@ function renderTimelineContext(projection) {
   } 모델·프레임워크 · ${summary.text}`;
   elements.timelineIdentity.title = summary.title;
   elements.timelineIdentity.dataset.state = identity.state;
+  elements.conversationProfile.textContent = profile.state === "ready"
+    ? profile.label
+    : "프로필 미기록";
+  elements.conversationProfile.dataset.state = profile.state;
+  elements.conversationProfile.title = profile.state === "ready"
+    ? "Target manifest의 context · attention · support profile"
+    : "Target manifest에 실행 프로필 정보가 없습니다.";
+  elements.conversationEnvironmentDetail.disabled = !manifest;
   elements.timelineNotice.textContent = archive
     ? session
       ? continuationBoundaryReason || projection.capability.reason || (
@@ -1427,6 +1589,11 @@ function renderTimelineContext(projection) {
       || (state.continuationPrefix.loading
         ? "이전 보존 대화를 읽기 전용 prefix로 불러오고 있습니다."
         : "메시지와 실행 신호는 정확한 scope와 공개 상관관계로만 합쳐집니다.");
+  elements.timelineNotice.dataset.priority = (
+    continuationBoundaryReason
+    || projection.capability.reason
+    || state.continuationPrefix.error
+  ) ? "important" : "routine";
   const liveHistory = liveStoreTruncationView(state.live);
   elements.liveHistoryNote.hidden = archive || liveHistory.hidden;
   elements.liveHistoryNote.textContent = archive ? "" : liveHistory.label;
@@ -2647,7 +2814,8 @@ function renderModelControl() {
       const option = createElement(
         "option",
         "",
-        `${profile.label}${profile.available ? "" : " · 사용 불가"}`,
+        `${profile.label}${profile.description ? ` · ${profile.description}` : ""}`
+          + `${profile.available ? "" : " · 사용 불가"}`,
       );
       option.value = profile.id;
       option.disabled = !profile.available;
@@ -3113,19 +3281,11 @@ async function sendCurrentMessage({ retry = false } = {}) {
 
   const authEpochCurrent = captureAuthEpoch();
   const mutationFence = beginConversationAuthorityMutation();
+  const conversationId = state.conversation.id;
   let mutationSettled = false;
   state.sending = true;
   state.retry = null;
   if (!retry) {
-    state.conversation.messages = [
-      ...conversationMessages(state.conversation),
-      {
-        client_message_id: clientMessageId,
-        content,
-        status: "pending",
-        created_at: new Date().toISOString(),
-      },
-    ];
     elements.messageInput.value = "";
     updateCharacterCount();
   }
@@ -3135,8 +3295,16 @@ async function sendCurrentMessage({ retry = false } = {}) {
   setLiveStatus("running", "실행 중");
 
   try {
+    if (!retry) {
+      void hydrateServerMessage({
+        authEpochCurrent,
+        mutationFence,
+        conversationId,
+        clientMessageId,
+      });
+    }
     await request(
-      `/v1/conversations/${encodeURIComponent(state.conversation.id)}/messages`,
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3251,6 +3419,15 @@ function openDrawer(view, invoker) {
       elements.handoffStageList.scrollTop = elements.handoffStageList.scrollHeight;
     }
   });
+}
+
+function openEnvironmentDrawer(invoker) {
+  const manifest = state.mode === "archive"
+    ? runManifest(state.archive.selectedRun)
+    : currentManifest();
+  if (!manifest) return;
+  elements.detailJson.textContent = safeJson(manifest);
+  openDrawer("environment", invoker);
 }
 
 function closeDrawer({ restoreFocus = true } = {}) {
@@ -3464,7 +3641,13 @@ elements.modelDialog.addEventListener("cancel", (event) => {
 });
 
 elements.environmentDetail.addEventListener("click", () => {
-  openDrawer("environment", elements.environmentDetail);
+  openEnvironmentDrawer(elements.environmentDetail);
+});
+elements.conversationEnvironmentDetail.addEventListener("click", () => {
+  openEnvironmentDrawer(elements.conversationEnvironmentDetail);
+});
+elements.chatFocusToggle.addEventListener("click", () => {
+  setChatFocus(!state.chatFocus);
 });
 elements.closeDetail.addEventListener("click", () => closeDrawer());
 elements.detailDrawer.addEventListener("cancel", (event) => {
@@ -3504,6 +3687,16 @@ window.addEventListener("focus", probeAuthentication);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") probeAuthentication();
 });
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key !== "Escape"
+    || !state.chatFocus
+    || elements.workspace.hidden
+    || document.querySelector("dialog[open]")
+  ) return;
+  event.preventDefault();
+  setChatFocus(false);
+});
 
 const conversationResizeObserver = new ResizeObserver(
   scheduleConversationResizeRestore,
@@ -3513,6 +3706,7 @@ conversationResizeObserver.observe(elements.composer);
 const narrowWorkspaceMedia = window.matchMedia("(max-width: 980px)");
 narrowWorkspaceMedia.addEventListener("change", handleWorkspaceBreakpoint);
 
+syncChatFocusPresentation({ layoutActive: false });
 setMode("active");
 updateCharacterCount();
 renderModelControl();

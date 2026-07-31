@@ -285,6 +285,77 @@ describe("console module census", () => {
     assert.doesNotMatch(styles, /\.conversation-latest\s*\{[^}]*bottom:\s*(?:96|105)px/s);
   });
 
+  it("supports compact and persisted conversation focus layouts with precise diagnostics", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const narrowStyles = sourceBetween(
+      styles,
+      "@media (max-width: 980px)",
+      "@media (max-width: 640px)",
+    );
+    const mobileStyles = sourceBetween(
+      styles,
+      "@media (max-width: 640px)",
+      "@media (max-height: 600px)",
+    );
+    const focusController = sourceBetween(
+      controller,
+      "function syncChatFocusPresentation(",
+      "function renderConversationLatest(",
+    );
+
+    assert.match(
+      markup,
+      /id="chat-focus-toggle"[^>]*aria-pressed="false"[^>]*aria-keyshortcuts="Escape"/,
+    );
+    assert.match(markup, /id="conversation-profile"[^>]*data-state="missing"/);
+    assert.match(markup, /id="conversation-environment-detail"/);
+    assert.match(controller, /aicomp\.operator\.chat-focus\.v1/);
+    assert.match(focusController, /globalThis\.localStorage\.setItem\(/);
+    assert.match(focusController, /elements\.appShell\.dataset\.chatFocus = String\(enabled\)/);
+    assert.match(focusController, /setAttribute\("aria-pressed", String\(state\.chatFocus\)\)/);
+    assert.match(focusController, /rememberConversationResizeAnchor\(\)/);
+    assert.match(focusController, /scheduleConversationResizeRestore\(\)/);
+    assert.ok(
+      focusController.indexOf("rememberConversationResizeAnchor()")
+        < focusController.indexOf("state.chatFocus = next"),
+    );
+    assert.ok(
+      focusController.indexOf("state.chatFocus = next")
+        < focusController.indexOf("scheduleConversationResizeRestore()"),
+    );
+    assert.match(
+      controller,
+      /event\.key !== "Escape"[\s\S]*!state\.chatFocus[\s\S]*elements\.workspace\.hidden[\s\S]*setChatFocus\(false\)/,
+    );
+    assert.match(controller, /Target이 interaction rollback을 확정했습니다\./);
+    assert.match(controller, /도구 결과 후 \$\{turn\}/);
+    assert.match(controller, /모델이 빈 최종 응답을 반환했습니다\./);
+    assert.match(controller, /모델 응답을 완료하지 못했습니다\./);
+
+    assert.match(
+      styles,
+      /\.app-shell\[data-chat-focus="true"\][\s\S]*> \.topbar,[\s\S]*\.workspace > \.handoff-rail,[\s\S]*\.workspace > \.target-header\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(
+      styles,
+      /\.app-shell\[data-chat-focus="true"\] \.conversation-context-actions\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/s,
+    );
+    assert.match(styles, /\.failure-diagnostic/);
+    assert.match(styles, /\[data-state="offline"\]/);
+    assert.match(narrowStyles, /\.handoff-bar\s*\{[^}]*height:\s*72px/s);
+    assert.match(narrowStyles, /\.target-heading\s*\{[^}]*display:\s*grid/s);
+    assert.match(
+      narrowStyles,
+      /\.conversation-context-copy \.kicker,[\s\S]*\.timeline-notice\[data-priority="routine"\][\s\S]*display:\s*none/s,
+    );
+    assert.match(mobileStyles, /\.handoff-bar\s*\{[^}]*height:\s*112px/s);
+  });
+
   it("keeps handoff status compact and moves detail into one shared drawer", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const [markup, controller, styles] = await Promise.all([
@@ -473,7 +544,11 @@ describe("console module census", () => {
     );
     assert.match(
       mobileStyles,
-      /\.conversation-context\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/s,
+      /\.conversation-context\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s,
+    );
+    assert.match(
+      mobileStyles,
+      /\.conversation-context-actions\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/s,
     );
     assert.match(
       mobileStyles,

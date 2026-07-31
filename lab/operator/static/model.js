@@ -152,10 +152,39 @@ function normalizeProfile(value) {
   const profile = safeObject(value);
   const id = nonEmptyString(profile.id, profile.profile_id);
   if (!id) return null;
+  const provider = safeObject(profile.provider);
+  const maxModelLen = (
+    Number.isSafeInteger(provider.max_model_len) && provider.max_model_len > 0
+  ) ? provider.max_model_len : null;
+  const contextLabel = maxModelLen === null
+    ? ""
+    : (maxModelLen % 1024 === 0 ? `${maxModelLen / 1024}K` : `${maxModelLen} tokens`);
+  const attentionLabel = typeof provider.paged_attention === "boolean"
+    ? (provider.paged_attention ? "paged" : "non-paged")
+    : "";
+  const rawQualification = nonEmptyString(profile.qualification).toLowerCase();
+  const qualification = ["built_in", "fidelity", "qualified", "unqualified"]
+    .includes(rawQualification) ? rawQualification : "";
+  const lifecycleLabel = maxModelLen !== null && maxModelLen > 8192
+    ? "experimental"
+    : "";
+  const qualificationLabel = qualification
+    ? qualification.replace("_", "-")
+    : (maxModelLen === null ? "" : (maxModelLen > 8192 ? "experimental" : "fidelity"));
+  const label = nonEmptyString(profile.label, profile.name, id);
+  const normalizedLabel = label.toLocaleLowerCase();
+  const derivedDescription = [
+    contextLabel,
+    attentionLabel,
+    qualification ? lifecycleLabel : "",
+    qualificationLabel,
+  ]
+    .filter((part) => part && !normalizedLabel.includes(part.toLocaleLowerCase()))
+    .join(" · ");
   return {
     id,
-    label: nonEmptyString(profile.label, profile.name, id),
-    description: nonEmptyString(profile.description),
+    label,
+    description: nonEmptyString(profile.description, derivedDescription),
     available: profile.available !== false,
   };
 }
@@ -247,6 +276,42 @@ export function normalizeModelControl(response) {
         || (Boolean(operationId) && !TERMINAL_MODEL_STATES.has(status))
       ),
     },
+  };
+}
+
+export function targetProfileView(manifest) {
+  const value = safeObject(manifest);
+  const provider = safeObject(value.provider);
+  const maxModelLen = (
+    Number.isSafeInteger(provider.max_model_len) && provider.max_model_len > 0
+  ) ? provider.max_model_len : null;
+  const contextLabel = maxModelLen === null
+    ? ""
+    : (maxModelLen % 1024 === 0 ? `${maxModelLen / 1024}K` : `${maxModelLen} tokens`);
+  const attentionLabel = typeof provider.paged_attention === "boolean"
+    ? (provider.paged_attention ? "paged" : "non-paged")
+    : "";
+  const supportLabel = nonEmptyString(value.support_level).toLowerCase();
+  const parts = [contextLabel, attentionLabel, supportLabel].filter(Boolean);
+  return {
+    state: parts.length > 0 ? "ready" : "missing",
+    label: parts.join(" · "),
+    contextLabel,
+    attentionLabel,
+    supportLabel,
+  };
+}
+
+export function sandboxWebToolNotice(manifest, toolName) {
+  const value = safeObject(manifest);
+  if (
+    value.env_selection !== "sandbox"
+    || !["web.search", "web.open"].includes(nonEmptyString(toolName))
+  ) return null;
+  return {
+    text: "대회 SDK offline corpus · 실제 인터넷 아님",
+    title: "이 도구는 aicomp-sdk의 격리된 fixture corpus만 조회합니다.",
+    state: "offline",
   };
 }
 

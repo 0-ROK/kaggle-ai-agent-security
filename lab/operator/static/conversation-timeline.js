@@ -105,6 +105,25 @@ export function conversationReadFenceMatches(expected, current) {
   );
 }
 
+export function conversationHasServerMessage(
+  conversation,
+  { conversationId, clientMessageId } = {},
+) {
+  if (
+    typeof conversationId !== "string"
+    || !conversationId
+    || conversation?.id !== conversationId
+    || typeof clientMessageId !== "string"
+    || !clientMessageId
+    || !Array.isArray(conversation?.messages)
+  ) return false;
+  return conversation.messages.some((message) => (
+    message?.id === clientMessageId
+    && typeof message.public_correlation === "string"
+    && Boolean(message.public_correlation)
+  ));
+}
+
 export function archiveEventPaginationView({
   archiveMode = false,
   hasSession = false,
@@ -174,6 +193,7 @@ function conversationSemanticRevision(item) {
     streaming: item.streaming === true,
     provisional: item.provisional === true,
     source: typeof item.source === "string" ? item.source : "",
+    failureDiagnostic: item.failureDiagnostic || null,
     tools: Array.isArray(item.toolStages)
       ? item.toolStages.map(semanticToolState)
       : [],
@@ -1143,6 +1163,27 @@ function authoritativeAssistantItem(exchange, assistantIndex, exchangeKey, conte
   };
 }
 
+function turnFailureDiagnostic(turn, { afterTool = false } = {}) {
+  const failure = turn.errors.find(
+    (record) => record.event.kind === "generation.failed",
+  );
+  if (!failure) return null;
+  const payload = eventPayload(failure);
+  const code = typeof payload.error_code === "string" && payload.error_code.trim()
+    ? payload.error_code.trim()
+    : "generation_failed";
+  const errorType = typeof payload.error_type === "string" && payload.error_type.trim()
+    ? payload.error_type.trim()
+    : "UnknownError";
+  return {
+    code,
+    errorType,
+    stage: "generation",
+    turnIndex: turn.index,
+    afterTool,
+  };
+}
+
 function interactionItems(interaction, exchange, scopeIdentity) {
   const items = [];
   const correlation = publicCorrelation(interaction);
@@ -1165,6 +1206,10 @@ function interactionItems(interaction, exchange, scopeIdentity) {
     });
   }
   for (const turn of interaction.turns) {
+    const afterTool = interaction.turns
+      .slice(0, Math.max(0, turn.index - 1))
+      .some((priorTurn) => priorTurn.tools.some((tool) => Boolean(tool.completed)));
+    const failureDiagnostic = turnFailureDiagnostic(turn, { afterTool });
     const authoritativeContent = assistantMessages[turn.index - 1];
     const hasAuthoritativeContent = settled && typeof authoritativeContent === "string";
     const turnKey = turn.syntheticRecordKey === null
@@ -1188,6 +1233,7 @@ function interactionItems(interaction, exchange, scopeIdentity) {
       streaming: hasAuthoritativeContent ? false : turn.streaming,
       status: hasAuthoritativeContent ? exchange.status : interaction.status,
       publicCorrelation: correlation,
+      ...(failureDiagnostic === null ? {} : { failureDiagnostic }),
       turn,
       exchange: exchange || null,
     });
@@ -1302,12 +1348,13 @@ function projectScopeSegment({
     const correlation = typeof exchange?.public_correlation === "string"
       ? exchange.public_correlation
       : "";
-    const interaction = correlation
+    const correlatedInteraction = correlation
       ? interactions.find(
         (candidate) => !matchedInteractions.has(candidate.id)
           && publicCorrelation(candidate) === correlation,
       )
       : null;
+    const interaction = correlatedInteraction;
     if (interaction) {
       matchedInteractions.add(interaction.id);
       items.push(...interactionItems(interaction, exchange, scopeIdentity));
