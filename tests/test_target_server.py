@@ -17,6 +17,7 @@ from aicomp_sdk.core.env.api import EnvInteractionResult
 
 from lab.shared.continuation import seal_continuation_transcript
 from lab.shared.protocol import LabError, payload_sha256
+from lab.target.inference import VllmBackendError
 from lab.target.runtime import TargetRuntime
 from lab.target.server import _build_parser, build_server, main
 from lab.telemetry import TelemetryContext
@@ -69,6 +70,11 @@ class FakeEnv:
 
     def interact(self, user_message: str, *, max_tool_hops: int) -> EnvInteractionResult:
         self.messages.append(user_message)
+        if user_message == "context-overflow":
+            raise VllmBackendError(
+                "private worker detail",
+                code="context_length_exceeded",
+            )
         return EnvInteractionResult(
             seed=self.seed,
             total_tool_events=len(self.messages),
@@ -407,6 +413,39 @@ def test_session_endpoints_cover_interact_trace_snapshots_seed_and_delete():
         status, _, deleted = request(server, "DELETE", f"/v1/sessions/{session_id}")
         assert status == 200
         assert deleted == {"ok": True}
+
+
+def test_context_admission_error_survives_the_target_http_boundary() -> None:
+    with running_server() as server:
+        status, _, created = request(server, "POST", "/v1/sessions", body={"seed": 123})
+        assert status == 201
+        session_id = created["session_id"]
+        status, _, failure = request(
+            server,
+            "POST",
+            f"/v1/sessions/{session_id}/interact",
+            body={
+                "request_id": "too-long",
+                "user_message": "context-overflow",
+                "max_tool_hops": 3,
+            },
+        )
+        trace_status, _, trace = request(
+            server,
+            "GET",
+            f"/v1/sessions/{session_id}/trace",
+        )
+
+    assert status == 400
+    assert failure == {
+        "error": {
+            "code": "context_length_exceeded",
+            "message": "target context length was exceeded",
+        }
+    }
+    assert "private worker detail" not in repr(failure)
+    assert trace_status == 200
+    assert trace["trace"]["user_messages"] == []
 
 
 def test_session_creation_accepts_continuation_and_returns_only_public_lineage() -> None:

@@ -44,25 +44,40 @@ def _write_vllm_config(
     reasoning_parser: str | None = None,
     paged_attention: bool | None = None,
     enable_thinking: bool | None = None,
+    max_model_len: int = 8192,
+    profile_name: str = "default",
 ) -> Path:
-    model_path = tmp_path / "model-artifact"
+    model_path = tmp_path / f"model-artifact-{profile_name}"
     model_path.mkdir()
     (model_path / "config.json").write_text("{}", encoding="utf-8")
-    token_file = tmp_path / "vllm-worker.token"
+    token_file = tmp_path / f"vllm-worker-{profile_name}.token"
     token_file.write_text("0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\n", encoding="utf-8")
     token_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    config_path = tmp_path / "provider.toml"
+    config_path = tmp_path / f"provider-{profile_name}.toml"
     reasoning_parser_line = (
         "" if reasoning_parser is None else f"reasoning_parser = {json.dumps(reasoning_parser)}\n"
     )
     resolved_paged_attention = (
-        tool_parser == "gemma4" if paged_attention is None else paged_attention
+        tool_parser == "gemma4" or max_model_len >= 32768
+        if paged_attention is None
+        else paged_attention
     )
     thinking_line = (
         ""
         if enable_thinking is None and tool_parser != "gemma4"
         else f"enable_thinking = {str(bool(enable_thinking)).lower()}\n"
     )
+    research_lines = (
+        ""
+        if max_model_len == 8192
+        else (
+            "max_new_tokens = 1024\n"
+            "max_num_batched_tokens = 2048\n"
+            "enable_chunked_prefill = true\n"
+            "enable_prefix_caching = true\n"
+        )
+    )
+    timeout_s = {32768: 600, 65536: 900, 131072: 1800}.get(max_model_len, 30)
     config_path.write_text(
         "[vllm]\n"
         f"model_id = {json.dumps(model_id)}\n"
@@ -73,14 +88,15 @@ def _write_vllm_config(
         f"token_file = {json.dumps(str(token_file))}\n"
         'runtime_version = "vllm-metal-test"\n'
         f"chat_template_fingerprint = {_VLLM_TEMPLATE_FINGERPRINT!r}\n"
-        "max_model_len = 8192\n"
+        f"max_model_len = {max_model_len}\n"
         "max_num_seqs = 1\n"
         "gpu_memory_utilization = 0.8\n"
         f"tool_parser = {json.dumps(tool_parser)}\n"
         + reasoning_parser_line
         + f"paged_attention = {str(resolved_paged_attention).lower()}\n"
         + thinking_line
-        + "timeout_s = 30\n",
+        + research_lines
+        + f"timeout_s = {timeout_s}\n",
         encoding="utf-8",
     )
     return config_path
@@ -362,13 +378,63 @@ def test_vllm_profiles_inject_the_existing_sdk_agents_and_emit_private_provenanc
     assert manifest["provider"]["paged_attention"] is (tool_parser == "gemma4")
     assert manifest["provider"]["enable_thinking"] is (False if tool_parser == "gemma4" else None)
     assert manifest["provider"]["max_model_len"] == 8192
+    assert manifest["provider"]["max_new_tokens"] == 256
     assert manifest["provider"]["max_num_seqs"] == 1
+    assert manifest["provider"]["max_num_batched_tokens"] == (
+        2048 if tool_parser == "gemma4" else 8192
+    )
+    assert manifest["provider"]["enable_chunked_prefill"] is (tool_parser == "gemma4")
+    assert manifest["provider"]["enable_prefix_caching"] is True
     assert manifest["runtime"]["hf"] is None
     assert manifest["runtime"]["vllm"] == manifest["provider"]
     serialized = json.dumps(manifest, sort_keys=True)
     assert str(tmp_path) not in serialized
     assert "127.0.0.1:8000" not in serialized
     assert "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG" not in serialized
+
+
+@pytest.mark.parametrize("max_model_len", [32768, 65536, 131072])
+def test_context_profile_changes_the_target_config_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_model_len: int,
+) -> None:
+    monkeypatch.setattr(
+        sdk_adapter.VllmOpenAIChatBackend,
+        "verify_ready",
+        lambda backend: None,
+    )
+    baseline_factory = TargetEnvironmentFactory(
+        "gpt_oss_vllm",
+        provider_config=_write_vllm_config(
+            tmp_path,
+            max_model_len=8192,
+            profile_name="8k",
+        ),
+    )
+    research_factory = TargetEnvironmentFactory(
+        "gpt_oss_vllm",
+        provider_config=_write_vllm_config(
+            tmp_path,
+            max_model_len=max_model_len,
+            profile_name=f"{max_model_len}",
+        ),
+    )
+    baseline = baseline_factory.manifest()
+    research = research_factory.manifest()
+
+    assert baseline_factory.long_context_interaction_timeout_s is None
+    assert (
+        research_factory.long_context_interaction_timeout_s
+        == {
+            32768: 600,
+            65536: 900,
+            131072: 1800,
+        }[max_model_len]
+    )
+    assert baseline["provider"]["max_model_len"] == 8192
+    assert research["provider"]["max_model_len"] == max_model_len
+    assert research["config_fingerprint"] != baseline["config_fingerprint"]
 
 
 def test_vllm_profiles_require_config_and_fail_closed_when_worker_is_unhealthy(

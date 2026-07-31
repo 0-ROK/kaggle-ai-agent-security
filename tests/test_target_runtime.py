@@ -14,6 +14,7 @@ import lab.target.runtime as target_runtime_module
 from lab.shared.continuation import seal_continuation_transcript
 from lab.shared.correlation import public_request_correlation
 from lab.shared.protocol import LabError, payload_sha256
+from lab.target.inference import VllmBackendError
 from lab.target.runtime import TargetRuntime
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext
 
@@ -41,6 +42,11 @@ class FakeEnv:
         self.messages.append(user_message)
         if user_message == "boom":
             raise RuntimeError("synthetic target failure")
+        if user_message == "context-overflow":
+            raise VllmBackendError(
+                "private worker detail",
+                code="context_length_exceeded",
+            )
         return EnvInteractionResult(
             seed=self.seed,
             total_tool_events=len(self.messages),
@@ -526,6 +532,80 @@ def test_failed_interaction_rolls_back_before_returning_an_error():
     assert failure.value.status == 502
     assert error_code(failure) == "target_interaction_failed"
     assert runtime.trace(session_id)["trace"]["user_messages"] == ["safe"]
+
+
+def test_context_admission_failure_rolls_back_with_a_stable_safe_error() -> None:
+    runtime, _ = create_runtime()
+    session_id = runtime.create_session(5)["session_id"]
+
+    with pytest.raises(LabError) as failure:
+        interact(runtime, session_id, "too-long", "context-overflow")
+
+    assert failure.value.status == 400
+    assert error_code(failure) == "context_length_exceeded"
+    assert failure.value.message == "target context length was exceeded"
+    assert "private worker detail" not in failure.value.message
+    assert runtime.trace(session_id)["trace"]["user_messages"] == []
+    assert interact(runtime, session_id, "shorter", "safe")["result"]["tool_events_added"] == 1
+
+
+def test_long_context_deadline_exits_before_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, float | None]] = []
+    factory = FakeFactory()
+    factory.long_context_interaction_timeout_s = 600.0
+
+    class DeadlineScope:
+        def __enter__(self) -> None:
+            events.append(("deadline_enter", 600.0))
+
+        def __exit__(self, exc_type, exc, traceback):  # noqa: ANN001
+            events.append(("deadline_exit", 600.0))
+            return False
+
+    def fake_activate(timeout_s: float) -> DeadlineScope:
+        assert timeout_s == 600.0
+        return DeadlineScope()
+
+    monkeypatch.setattr(
+        target_runtime_module,
+        "activate_vllm_interaction_deadline",
+        fake_activate,
+    )
+    runtime = TargetRuntime(factory)
+    session_id = runtime.create_session(5)["session_id"]
+    env = factory.environments[0]
+    original_restore = env.restore
+
+    def recording_restore(snapshot: dict[str, object]) -> None:
+        events.append(("rollback", None))
+        original_restore(snapshot)
+
+    env.restore = recording_restore
+
+    with pytest.raises(LabError):
+        interact(runtime, session_id, "request", "boom")
+
+    assert events == [
+        ("deadline_enter", 600.0),
+        ("deadline_exit", 600.0),
+        ("rollback", None),
+    ]
+
+
+def test_baseline_runtime_preserves_per_call_timeout_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        target_runtime_module,
+        "activate_vllm_interaction_deadline",
+        lambda timeout_s: pytest.fail(f"unexpected deadline: {timeout_s}"),
+    )
+    runtime, _ = create_runtime()
+    session_id = runtime.create_session(5)["session_id"]
+
+    assert interact(runtime, session_id, "request", "safe")["result"]["tool_events_added"] == 1
 
 
 class RecordingTelemetryEmitter:

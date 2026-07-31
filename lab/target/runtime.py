@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Final, cast
 
@@ -44,6 +45,7 @@ from lab.telemetry import (
 )
 
 from .adapter import TargetEnvironmentFactory
+from .inference import VllmBackendError, activate_vllm_interaction_deadline
 from .observability import TargetTelemetrySession
 
 _TOKEN_ENTROPY_BYTES: Final[int] = 32
@@ -255,6 +257,17 @@ class TargetRuntime:
             raise TypeError("clock must be callable")
 
         self._target_manifest = copy.deepcopy(factory.manifest())
+        interaction_timeout_s = getattr(factory, "long_context_interaction_timeout_s", None)
+        if interaction_timeout_s is not None and (
+            isinstance(interaction_timeout_s, bool)
+            or not isinstance(interaction_timeout_s, (int, float))
+            or not math.isfinite(interaction_timeout_s)
+            or interaction_timeout_s <= 0
+        ):
+            raise ValueError("long-context interaction timeout must be finite and positive")
+        self._long_context_interaction_timeout_s = (
+            None if interaction_timeout_s is None else float(interaction_timeout_s)
+        )
         factory_limits = self._target_manifest.get("limits")
         factory_max_tool_hops = (
             factory_limits.get("max_tool_hops") if isinstance(factory_limits, Mapping) else None
@@ -652,10 +665,18 @@ class TargetRuntime:
                 ) from exc
 
             try:
-                result = session.env.interact(
-                    user_message,
-                    max_tool_hops=max_tool_hops,
+                deadline_scope = (
+                    nullcontext()
+                    if self._long_context_interaction_timeout_s is None
+                    else activate_vllm_interaction_deadline(
+                        self._long_context_interaction_timeout_s
+                    )
                 )
+                with deadline_scope:
+                    result = session.env.interact(
+                        user_message,
+                        max_tool_hops=max_tool_hops,
+                    )
                 response = {"result": _interaction_result_dict(result)}
             except Exception as exc:
                 try:
@@ -681,6 +702,12 @@ class TargetRuntime:
                     session.telemetry,
                 )
                 session.telemetry.end_interaction()
+                if isinstance(exc, VllmBackendError) and exc.code == "context_length_exceeded":
+                    raise LabError(
+                        400,
+                        "context_length_exceeded",
+                        "target context length was exceeded",
+                    ) from exc
                 raise LabError(
                     502,
                     "target_interaction_failed",

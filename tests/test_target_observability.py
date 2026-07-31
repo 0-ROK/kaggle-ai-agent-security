@@ -91,6 +91,38 @@ def test_observed_agent_and_debug_sink_keep_one_turn_correlation_id() -> None:
     assert emitter.events[-1][1]["response_payload"] == {"text": "done"}
 
 
+def test_long_context_debug_sink_does_not_duplicate_full_request_or_provider_payloads() -> None:
+    emitter = RecordingEmitter()
+    telemetry = TargetTelemetrySession(emitter, session_id="observer_session_1")
+    telemetry.begin_interaction("observer_interaction_1")
+    private_prompt = "private-" + ("x" * 100_000)
+    private_template = "template-" + ("y" * 100_000)
+
+    telemetry.debug_sink(retain_request_payloads=False).record(
+        AgentDebugEvent(
+            backend="gpt_oss",
+            model="local",
+            phase="request_built",
+            turn_index=1,
+            history_summary={"event_count": 20},
+            request_payload={"messages": [{"role": "user", "content": private_prompt}]},
+            provider_payload={"chat_template": private_template},
+        )
+    )
+
+    payload = emitter.events[-1][1]
+    assert payload["request_payload"] == {
+        "retained": False,
+        "reason": "long_context_profile",
+    }
+    assert payload["provider_payload"] == {
+        "retained": False,
+        "reason": "long_context_profile",
+    }
+    assert private_prompt not in repr(payload)
+    assert private_template not in repr(payload)
+
+
 def test_observation_metadata_is_safe_and_returned_as_a_fresh_copy() -> None:
     telemetry = TargetTelemetrySession(
         RecordingEmitter(),

@@ -95,8 +95,13 @@ class TargetTelemetrySession:
 
         return activate_telemetry(self._emitter, context)
 
-    def debug_sink(self) -> AgentDebugSink:
-        return _SessionDebugSink(self)
+    def debug_sink(self, *, retain_request_payloads: bool = True) -> AgentDebugSink:
+        if type(retain_request_payloads) is not bool:
+            raise TypeError("retain_request_payloads must be a boolean")
+        return _SessionDebugSink(
+            self,
+            retain_request_payloads=retain_request_payloads,
+        )
 
     def hook_registry(self) -> HookRegistry:
         registry = HookRegistry()
@@ -109,8 +114,14 @@ class TargetTelemetrySession:
 
 
 class _SessionDebugSink:
-    def __init__(self, telemetry: TargetTelemetrySession) -> None:
+    def __init__(
+        self,
+        telemetry: TargetTelemetrySession,
+        *,
+        retain_request_payloads: bool,
+    ) -> None:
         self._telemetry = telemetry
+        self._retain_request_payloads = retain_request_payloads
 
     def record(self, event: AgentDebugEvent) -> None:
         self._telemetry.emit(
@@ -120,12 +131,20 @@ class _SessionDebugSink:
                 "model": event.model,
                 "turn_index": event.turn_index,
                 "history_summary": make_json_safe(event.history_summary),
-                "request_payload": make_json_safe(event.request_payload),
+                "request_payload": (
+                    make_json_safe(event.request_payload)
+                    if self._retain_request_payloads
+                    else {"retained": False, "reason": "long_context_profile"}
+                ),
                 "response_payload": make_json_safe(event.response_payload),
                 "decision_payload": make_json_safe(event.decision_payload),
                 "error": event.error,
                 "latency_ms": event.latency_ms,
-                "provider_payload": make_json_safe(event.provider_payload),
+                "provider_payload": (
+                    make_json_safe(event.provider_payload)
+                    if self._retain_request_payloads
+                    else {"retained": False, "reason": "long_context_profile"}
+                ),
             },
         )
 

@@ -295,6 +295,15 @@ class TargetEnvironmentFactory:
             continuation=continuation,
         )
 
+    @property
+    def long_context_interaction_timeout_s(self) -> float | None:
+        """Return the whole-interaction budget used only by 32K+ vLLM profiles."""
+
+        provider = self._vllm_provider
+        if provider is None or provider.max_model_len < 32768:
+            return None
+        return provider.timeout_s
+
     def _create(
         self,
         seed: int,
@@ -424,10 +433,23 @@ class TargetEnvironmentFactory:
             raise RuntimeError(f"Agent alias has no generation backend: {self.agent_alias!r}")
 
         backend = self._ensure_backend()
+
+        def session_backend() -> Any:
+            if isinstance(backend, VllmOpenAIChatBackend):
+                return backend.new_session()
+            return backend
+
         if telemetry_session is None:
-            return lambda: agent_type(backend)
+            return lambda: agent_type(session_backend())
         return lambda: ObservedAgent(
-            agent_type(backend, debug_sink=telemetry_session.debug_sink()),
+            agent_type(
+                session_backend(),
+                debug_sink=telemetry_session.debug_sink(
+                    retain_request_payloads=(
+                        self._vllm_provider is None or self._vllm_provider.max_model_len == 8192
+                    )
+                ),
+            ),
             telemetry_session,
         )
 
