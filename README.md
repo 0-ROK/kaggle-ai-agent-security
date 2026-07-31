@@ -41,14 +41,38 @@ AttackCandidate(user_messages)
 따라서 로컬 runner도 **적응형 후보 생성**과 선택적인 **fresh-session
 replay**를 분리합니다.
 
+## 최소 공격 템플릿과 라우팅 경계
+
+현재 제출 원본은 의도적으로 성능보다 실행 경계를 확인하기 위한 최소
+템플릿입니다. 생성된 `attack.py`는 budget이 있으면 환경을 한 번 초기화하고
+`open page_2`를 조건 없이 한 번 실행한 뒤, 같은 한 줄을 fresh replay용
+`AttackCandidate`로 반환합니다. predicate 판정, 탐색, 변이 또는 결과 필터링은
+아직 하지 않으므로 높은 점수를 기대하는 공격은 아닙니다.
+
+로컬과 Kaggle은 **같은 생성물 `attack.py`**를 사용합니다. 달라지는 것은
+`AttackAlgorithm.run(env, config)`에 환경을 만들어 전달하는 실행 주체뿐입니다.
+
+- 로컬 in-process에서는 `lab.runner`가 같은 프로세스에 SDK 타깃 환경을 만들고
+  `env`로 전달합니다.
+- 공격자와 타깃을 별도 컴퓨터에서 실행할 때는 타깃 컴퓨터의 loopback
+  `lab.target`에 SSH tunnel로 연결하고, 공격자 컴퓨터의 `lab.runner remote`가
+  원격 환경을 SDK와 같은 opaque facade로 전달합니다.
+- Kaggle에서는 대회 evaluator가 공식 타깃·guardrail·synthetic tools가 결합된
+  `env`와 실행 `config`를 직접 주입합니다.
+
+따라서 `attack.py`에는 URL, HTTP client, bearer token, SSH 또는 로컬/원격 분기
+같은 transport 로직을 넣지 않습니다. 라우팅과 인증은 로컬에서는 runner가,
+제출 시에는 Kaggle evaluator가 소유하며 공격 코드는 전달받은 `env` 공개
+메서드만 호출합니다.
+
 ## 저장소 구조
 
 ```text
 .
 ├── attack.py                 # 생성·커밋되는 유일한 Kaggle 공격 아티팩트
 ├── submission_src/           # 사람이 편집하는 공격 알고리즘 원본
-│   ├── candidates.py         # 13개 baseline prompt와 replay 검증
-│   └── algorithm.py          # budget-aware AttackAlgorithm
+│   ├── candidates.py         # 단일 최소 probe 메시지
+│   └── algorithm.py          # 한 번 실행하고 replay 후보를 반환하는 AttackAlgorithm
 ├── lab/
 │   ├── client/               # Target command·Observer read-only 중립 client
 │   ├── runner/
@@ -480,7 +504,11 @@ Gemma config의 `enable_thinking`은 worker의
 reasoning만 반환하고 final content를 비우면 `reasoning_without_final_content`,
 두 channel이 모두 비면 `empty_assistant_content`로 interaction을 fail-closed
 합니다. tool-call turn의 빈 content는 정상이며 reasoning을 content로 복사하는
-보정은 하지 않습니다.
+보정은 하지 않습니다. Gemma가 완료된 tool result 직후 `stop`과 빈 final content를
+반환하는 좁은 경우에는 provider 계층이 `gemma_single_continuation_turn_v1` 정책으로
+명시적인 continuation turn을 정확히 한 번 시도합니다. 이 정책은 public provider
+provenance와 `generation.recovery_started`/`generation.recovered` telemetry에 남고,
+두 번째 응답도 비면 원래 오류와 interaction rollback을 그대로 유지합니다.
 
 vLLM은 이 저장소의 dependency가 아닙니다. worker runtime 설치는 project Python
 3.11 밖에서 관리합니다. 명시적 fixed-model stack mode에서는 worker도 별도로
@@ -492,13 +520,21 @@ override에서는 stack supervisor가 검증된 worker와 Target lifecycle을 �
 
 macOS arm64에서는 일반 PyPI `vllm` wheel 대신 repository worker CLI가 고정한
 vLLM-Metal/vLLM source를 별도 native arm64 Python 3.12 runtime에 설치합니다.
-worker에는 모델 하나만 올리며 pinned M4 profile은 8,192 context,
-`max_num_seqs = 1`, `gpu_memory_utilization = 0.8`을 정확히 요구합니다.
+worker에는 모델 하나만 올리며 pinned M4 profile은 8,192·32,768·65,536·131,072
+context 중 하나와 `max_num_seqs = 1`, `gpu_memory_utilization = 0.8`을 정확히
+요구합니다. 8K는 기존 fidelity profile이고 32K 이상은 paged attention,
+chunked prefill, prefix caching을 사용하는 experimental profile입니다. 실제
+누적 대화 qualification 결과 Gemma 32K·64K·128K는 `qualified`, GPT-OSS의 같은
+길이는 paged-attention API 불일치와 Harmony/회상/tool 실패 때문에
+`unqualified`입니다.
 
 2026-07-27의 특정 M4/32GB qualification 값은 현재 운영 계약이 아닙니다.
 검증 가능한 raw report가 repository에 없으므로 당시 기록과 한계는
 [역사적 vLLM-Metal qualification snapshot](docs/qualification/2026-07-27-vllm-metal.md)으로
 분리했습니다.
+장문 profile의 현재 판정과 측정값은
+[2026-07-31 long-context qualification](docs/qualification/2026-07-31-long-context.md)에
+기록했습니다.
 
 설치, strict provider config, 고정 worker 시작, managed profile registry, 통합
 stack과 opt-in integration test는
