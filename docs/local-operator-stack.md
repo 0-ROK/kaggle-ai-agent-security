@@ -131,7 +131,7 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
   --observer-port 8766 \
   --operator-port 8767 \
   --startup-timeout-s 300 \
-  --target-timeout-s 600 \
+  --target-timeout-s 1860 \
   --open-browser
 ```
 
@@ -146,8 +146,13 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
   `--provider-config` 또는 `--allow-experimental` selector도 fixed mode를
   선택합니다.
 - `--agent`는 `deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`만 받습니다.
-- `--target-timeout-s`는 Operator가 한 Target 상호작용을 기다리는 최대
-  시간이며 기본값은 600초입니다.
+- `--target-timeout-s`는 Operator가 한 Target 상호작용을 기다리는 상위
+  제한이며 기본값은 1,860초입니다. 공개 research profile의 `timeout_s`는
+  32K 600초, 64K 900초, 128K 1,800초이며, 한 SDK 상호작용 안의 모든
+  model 호출과 tool 실행이 이 단일 monotonic budget을 공유합니다. 각 model
+  HTTP 호출은 남은 시간까지만 기다립니다. 8K fidelity profile은 기존
+  호출별 timeout 계약을 유지합니다. 128K의 추가 60초는 SDK 후처리·rollback·
+  HTTP 직렬화를 위한 바깥쪽 여유이며 model 생성 budget으로 사용하지 않습니다.
 - 고정 vLLM alias에는 `--allow-experimental`과 `--provider-config`가 모두
   필요합니다. 이 호환 모드에서는 worker를 launcher가 관리하지 않으므로 먼저
   별도 terminal에서 healthy 상태로 실행해야 합니다.
@@ -275,12 +280,23 @@ model switching을 켭니다. 저장소의
 
 registry의 exact top-level schema는 `schema_version`, `default_profile`,
 `profiles`이고 profile ID는 browser가 보낼 수 있는 유일한 선택 값입니다.
-지원 profile은 `deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`입니다.
+지원 agent 종류는 `deterministic`, `gpt_oss_vllm`, `gemma_4_vllm`입니다.
 deterministic에는 `id`, `label`, `agent`, `environment`만 둡니다. 두 vLLM
 profile은 `provider_config`, `runtime_root`가 추가되고 Gemma에는
 `chat_template`도 필요합니다. launcher는 public socket을 열기 전에 registry,
 모든 provider config, runtime attestation, worker command와 template을
 preflight합니다.
+
+예시 registry가 제공하는 공개 model profile ID는
+`gpt-oss-{8k,32k,64k,128k}`와 `gemma4-{8k,32k,64k,128k}`입니다. 8K는 기존
+competition-fidelity 설정이고 32K·64K·128K는 paged-attention experimental
+설정입니다. 2026-07-31 qualification 기준으로 Gemma 장문 profile은
+`qualified`, GPT-OSS 장문 profile은 `unqualified`로 public model metadata와
+browser selector에 표시됩니다. GPT-OSS 항목은 비교·진단용으로 남아 있지만
+기본 profile이나 실제 공격 run에 사용하지 않습니다. 각 context 길이는 별도
+provider config와 config fingerprint를 사용하며 독립적으로 qualification해야
+합니다. 결과와 재승인 조건은
+[장문 qualification 기록](qualification/2026-07-31-long-context.md)에 있습니다.
 
 registry와 provider/template 파일은 current-user `0600` regular file, 그 parent와
 runtime root는 `0700` directory여야 합니다. 각 provider config의 worker token은

@@ -69,6 +69,7 @@ def _state(
                 "agent": "deterministic",
                 "environment": "sandbox",
                 "managed_worker": False,
+                "qualification": "built_in",
                 "provider": None,
             },
             {
@@ -77,6 +78,7 @@ def _state(
                 "agent": "gpt_oss_vllm",
                 "environment": "sandbox",
                 "managed_worker": True,
+                "qualification": "fidelity",
                 "provider": {"framework": "vllm"},
             },
         ],

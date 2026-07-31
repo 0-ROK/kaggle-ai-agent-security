@@ -48,6 +48,9 @@ _CONFIG_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64
 _SAFE_CODE_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _PUBLIC_AGENTS: Final[frozenset[str]] = frozenset({"deterministic", "gpt_oss_vllm", "gemma_4_vllm"})
 _PUBLIC_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"sandbox", "gym"})
+_PUBLIC_QUALIFICATIONS: Final[frozenset[str]] = frozenset(
+    {"built_in", "fidelity", "qualified", "unqualified"}
+)
 
 CONTROL_METHODS: Final[frozenset[str]] = frozenset(
     {
@@ -1624,6 +1627,7 @@ def _public_profiles(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
             "agent",
             "environment",
             "managed_worker",
+            "qualification",
             "provider",
         }:
             raise ValueError("public profile shape is invalid")
@@ -1650,12 +1654,19 @@ def _public_profiles(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
             raise ValueError("public profile environment is invalid")
         if type(profile["managed_worker"]) is not bool:
             raise ValueError("managed_worker must be a boolean")
+        qualification = profile["qualification"]
+        if type(qualification) is not str or qualification not in _PUBLIC_QUALIFICATIONS:
+            raise ValueError("profile qualification is invalid")
         if profile["provider"] is not None and type(profile["provider"]) is not dict:
             raise ValueError("profile provider must be an object or null")
         if profile["agent"] == "deterministic" and (
-            profile["managed_worker"] or profile["provider"] is not None
+            profile["managed_worker"]
+            or profile["provider"] is not None
+            or qualification != "built_in"
         ):
             raise ValueError("deterministic public profile cannot manage a worker")
+        if profile["agent"] != "deterministic" and qualification == "built_in":
+            raise ValueError("vLLM public profile qualification is invalid")
         if profile["managed_worker"] and (
             not profile["agent"].endswith("_vllm") or profile["provider"] is None
         ):

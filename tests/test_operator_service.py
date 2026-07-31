@@ -1390,6 +1390,41 @@ def test_definite_target_failure_is_not_retried_and_next_message_can_run() -> No
     assert session.requests[-1] == ("continue", "b" * 64)
 
 
+def test_context_admission_error_remains_actionable_through_operator_service() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+    session = client.sessions[0]
+    session.next_error = RemoteTargetError(
+        400,
+        "context_length_exceeded",
+        "private target detail",
+    )
+
+    with pytest.raises(OperatorError) as failure:
+        service.send_message(
+            "owner-a",
+            conversation["id"],
+            client_message_id="too-long",
+            content="oversized context",
+        )
+
+    assert_error(failure, status=400, code="context_length_exceeded")
+    assert failure.value.message == "target context length was exceeded"
+    assert "private target detail" not in failure.value.message
+    current = service.current_conversation("owner-a")
+    assert current["status"] == "idle"
+    assert current["messages"][0]["status"] == "failed"
+
+    response = service.send_message(
+        "owner-a",
+        conversation["id"],
+        client_message_id="shorter",
+        content="short context",
+    )
+    assert response["assistant_messages"] == ["default reply"]
+
+
 def test_oversized_public_projection_fails_before_it_can_be_cached() -> None:
     client = FakeTargetClient()
     service = make_service(client)

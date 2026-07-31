@@ -43,6 +43,7 @@ _PROFILE = {
     "agent": "deterministic",
     "environment": "sandbox",
     "managed_worker": False,
+    "qualification": "built_in",
     "provider": None,
 }
 
@@ -792,6 +793,7 @@ def test_revision_wait_and_public_timestamp_validation_are_bounded() -> None:
         ("agent", "arbitrary_agent"),
         ("environment", "production"),
         ("managed_worker", True),
+        ("qualification", "unqualified"),
     ],
 )
 def test_public_profile_contract_is_strict(field: str, value: Any) -> None:

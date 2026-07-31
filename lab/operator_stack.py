@@ -77,7 +77,7 @@ DEFAULT_TARGET_PORT: Final[int] = 8765
 DEFAULT_OBSERVER_PORT: Final[int] = 8766
 DEFAULT_OPERATOR_PORT: Final[int] = 8767
 DEFAULT_STARTUP_TIMEOUT_S: Final[float] = 300.0
-DEFAULT_TARGET_TIMEOUT_S: Final[float] = 600.0
+DEFAULT_TARGET_TIMEOUT_S: Final[float] = 1860.0
 _MANAGED_CONFIG_MARKER: Final[str] = (
     "# Managed by lab.operator_stack. Manual edits will be replaced."
 )
@@ -445,7 +445,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--target-timeout-s",
         type=_positive_timeout_argument,
         default=DEFAULT_TARGET_TIMEOUT_S,
-        help="per-interaction target timeout in seconds (default: 600)",
+        help="per-interaction target timeout in seconds (default: 1860)",
     )
     parser.add_argument(
         "--open-browser",

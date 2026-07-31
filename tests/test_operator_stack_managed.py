@@ -74,6 +74,7 @@ def _profile(
         agent="deterministic" if command is None else "gpt_oss_vllm",
         environment=environment,
         managed_worker=command is not None,
+        qualification="built_in" if command is None else "fidelity",
         provider=(
             None
             if command is None

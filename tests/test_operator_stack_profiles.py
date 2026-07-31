@@ -24,6 +24,7 @@ class _Provider:
     tool_parser: str = "openai"
     endpoint: str = "http://127.0.0.1:8000"
     served_model_name: str = "served-model"
+    max_model_len: int = 8192
 
     def public_provenance(self) -> dict[str, Any]:
         return {
@@ -122,6 +123,7 @@ environment = "sandbox"
             "agent": "deterministic",
             "environment": "sandbox",
             "managed_worker": False,
+            "qualification": "built_in",
             "provider": None,
         }
     ]
@@ -177,6 +179,7 @@ runtime_root = "{runtime}"
         (provider, runtime, None),
     ]
     assert all(profile.worker_endpoint == "http://127.0.0.1:8000" for profile in registry.profiles)
+    assert all(profile.qualification == "fidelity" for profile in registry.profiles)
     assert registry.default.worker_command == _WorkerCommand()
     assert str(first_config) not in repr(registry.profiles[0])
     assert str(runtime) not in str(registry.public_summaries())
@@ -216,6 +219,53 @@ chat_template = "{template}"
 
     assert registry.default.chat_template == template
     assert calls == [(provider, runtime, template)]
+
+
+def test_long_context_qualification_is_model_specific(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    gpt_config = _private_file(tmp_path / "gpt.toml")
+    gemma_config = _private_file(tmp_path / "gemma.toml")
+    template = _private_file(tmp_path / "gemma4.jinja", "{{ messages }}")
+    gpt = _Provider(max_model_len=32_768)
+    gemma = _Provider(
+        model_id="mlx-community/gemma-4-E2B-it",
+        tool_parser="gemma4",
+        max_model_len=131_072,
+    )
+    path = _registry(
+        tmp_path,
+        f"""
+schema_version = 1
+default_profile = "gpt-long"
+
+[[profiles]]
+id = "gpt-long"
+label = "GPT long"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "{gpt_config}"
+runtime_root = "{runtime}"
+
+[[profiles]]
+id = "gemma-long"
+label = "Gemma long"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "{gemma_config}"
+runtime_root = "{runtime}"
+chat_template = "{template}"
+""".strip(),
+    )
+
+    registry = load_model_profile_registry(
+        path,
+        service_ports=(),
+        hooks=_hooks({gpt_config: gpt, gemma_config: gemma}),
+    )
+
+    summaries = {item["id"]: item for item in registry.public_summaries()}
+    assert summaries["gpt-long"]["qualification"] == "unqualified"
+    assert summaries["gemma-long"]["qualification"] == "qualified"
 
 
 def test_worker_endpoint_must_be_loopback_and_not_collide_with_services(
@@ -382,13 +432,15 @@ def test_static_registry_preserves_external_worker_mode_without_enabling_switche
         environment="sandbox",
         provider_config=tmp_path / "provider.toml",
         allow_experimental=True,
+        provider_loader=lambda path: _Provider(),
     )
 
     assert registry.switching_enabled is False
     assert registry.default.id == "static"
     assert registry.default.managed_worker is False
+    assert registry.default.qualification == "fidelity"
     assert registry.default.provider_config == tmp_path / "provider.toml"
-    assert registry.public_summaries()[0]["provider"] is None
+    assert registry.public_summaries()[0]["provider"] == _Provider().public_provenance()
     assert str(tmp_path) not in repr(registry.default)
 
     with pytest.raises(ProfileConfigurationError, match="require allow_experimental"):
@@ -397,4 +449,16 @@ def test_static_registry_preserves_external_worker_mode_without_enabling_switche
             environment="sandbox",
             provider_config=tmp_path / "provider.toml",
             allow_experimental=False,
+            provider_loader=lambda path: _Provider(),
+        )
+
+
+def test_static_registry_rejects_long_context_external_workers(tmp_path: Path) -> None:
+    with pytest.raises(ProfileConfigurationError, match="require managed"):
+        static_model_profile_registry(
+            agent="gpt_oss_vllm",
+            environment="sandbox",
+            provider_config=tmp_path / "provider.toml",
+            allow_experimental=True,
+            provider_loader=lambda path: _Provider(max_model_len=32768),
         )

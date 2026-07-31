@@ -36,6 +36,7 @@ _ALLOWED_AGENTS: Final[frozenset[str]] = frozenset(
     {"deterministic", "gpt_oss_vllm", "gemma_4_vllm"}
 )
 _ALLOWED_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"sandbox", "gym"})
+_LONG_CONTEXT_LENGTHS: Final[frozenset[int]] = frozenset({32_768, 65_536, 131_072})
 _TOP_LEVEL_FIELDS: Final[frozenset[str]] = frozenset(
     {"schema_version", "default_profile", "profiles"}
 )
@@ -79,6 +80,7 @@ class ModelProfile:
     agent: str
     environment: str
     managed_worker: bool
+    qualification: str
     provider: dict[str, Any] | None
     provider_config: Path | None = field(default=None, repr=False)
     runtime_root: Path | None = field(default=None, repr=False)
@@ -96,6 +98,7 @@ class ModelProfile:
             "agent": self.agent,
             "environment": self.environment,
             "managed_worker": self.managed_worker,
+            "qualification": self.qualification,
             "provider": copy.deepcopy(self.provider),
         }
 
@@ -207,8 +210,9 @@ def static_model_profile_registry(
     environment: str,
     provider_config: str | os.PathLike[str] | None,
     allow_experimental: bool,
+    provider_loader: ProviderLoader | None = None,
 ) -> ModelProfileRegistry:
-    """Represent the legacy fixed Target/external-worker mode without changing it."""
+    """Represent the legacy fixed Target/external-worker mode for 8K diagnostics."""
 
     resolved_agent = _enum_string(agent, name="agent", allowed=_ALLOWED_AGENTS)
     resolved_environment = _enum_string(
@@ -230,13 +234,34 @@ def static_model_profile_registry(
         if provider_config is None
         else Path(os.path.abspath(os.path.expanduser(os.fspath(provider_config))))
     )
+    provider = None
+    public_provider = None
+    if config_path is not None:
+        loader = _default_provider_loader if provider_loader is None else provider_loader
+        try:
+            provider = loader(config_path)
+        except Exception as exc:
+            raise ProfileConfigurationError(
+                "fixed vLLM provider config could not be validated"
+            ) from exc
+        if getattr(provider, "max_model_len", None) != 8192:
+            raise ProfileConfigurationError(
+                "32K, 64K, and 128K profiles require managed model-profile mode"
+            )
+        provenance = getattr(provider, "public_provenance", None)
+        if not callable(provenance):
+            raise ProfileConfigurationError("fixed vLLM provider provenance is unavailable")
+        public_provider = provenance()
+        if type(public_provider) is not dict:
+            raise ProfileConfigurationError("fixed vLLM provider provenance is invalid")
     profile = ModelProfile(
         id="static",
         label=resolved_agent,
         agent=resolved_agent,
         environment=resolved_environment,
         managed_worker=False,
-        provider=None,
+        qualification=_profile_qualification(resolved_agent, provider),
+        provider=public_provider,
         provider_config=config_path,
     )
     return ModelProfileRegistry(
@@ -278,6 +303,7 @@ def _managed_profile(
             agent=agent,
             environment=environment,
             managed_worker=False,
+            qualification="built_in",
             provider=None,
         )
 
@@ -327,6 +353,7 @@ def _managed_profile(
         agent=agent,
         environment=environment,
         managed_worker=True,
+        qualification=_profile_qualification(agent, provider),
         provider=copy.deepcopy(public_provider),
         provider_config=provider_path,
         runtime_root=runtime_root,
@@ -348,6 +375,23 @@ def _validate_alias_provider(agent: str, provider: Any) -> None:
     allowed_models = target_adapter._VLLM_MODEL_IDS.get(agent)  # type: ignore[attr-defined]
     if allowed_models is None or getattr(provider, "model_id", None) not in allowed_models:
         raise ProfileConfigurationError(f"{agent} does not accept this vLLM model ID")
+
+
+def _profile_qualification(agent: str, provider: Any | None) -> str:
+    """Return the public qualification state for the pinned runtime contract."""
+
+    if agent == "deterministic":
+        return "built_in"
+    max_model_len = getattr(provider, "max_model_len", None)
+    if max_model_len == 8192:
+        return "fidelity"
+    if max_model_len not in _LONG_CONTEXT_LENGTHS:
+        raise ProfileConfigurationError("vLLM profile context length is unsupported")
+    if agent == "gemma_4_vllm":
+        return "qualified"
+    if agent == "gpt_oss_vllm":
+        return "unqualified"
+    raise ProfileConfigurationError("profile qualification is unavailable")
 
 
 def _managed_worker_endpoint(provider: Any) -> tuple[str, int]:

@@ -381,6 +381,7 @@ class FakeModelController:
                     "agent": "deterministic",
                     "environment": "sandbox",
                     "managed_worker": False,
+                    "qualification": "built_in",
                     "provider": None,
                 }
             ],

@@ -37,7 +37,7 @@ def _config(
     provider_config: Path | None = None,
     allow_experimental: bool = False,
     timeout_s: float = 1.0,
-    target_timeout_s: float = 600.0,
+    target_timeout_s: float = 1860.0,
     open_browser: bool = False,
 ) -> stack.StackConfig:
     return stack.StackConfig(
@@ -180,7 +180,7 @@ def test_cli_defaults_and_valid_vllm_configuration(tmp_path: Path) -> None:
     assert defaults.observer_port == 8766
     assert defaults.operator_port == 8767
     assert defaults.startup_timeout_s == 300
-    assert defaults.target_timeout_s == 600
+    assert defaults.target_timeout_s == 1860
     assert defaults.open_browser is False
     assert defaults.model_profiles == stack.DEFAULT_MODEL_PROFILES_PATH
 
@@ -779,7 +779,7 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
     assert str(paths.observer_archive_reader_token) in specs[2].argv
     assert "--create-token-file" not in specs[1].argv
     assert "--create-operator-token-file" not in specs[2].argv
-    assert specs[2].argv[specs[2].argv.index("--target-timeout-s") + 1] == "600.0"
+    assert specs[2].argv[specs[2].argv.index("--target-timeout-s") + 1] == "1860.0"
     stack._assert_argv_has_no_credentials(specs, credentials)
     command_text = "\n".join(argument for spec in specs for argument in spec.argv)
     assert all(token not in command_text for token in credentials.values())
@@ -793,6 +793,16 @@ def test_child_commands_are_ordered_and_contain_paths_but_not_tokens(
             allow_experimental=True,
         ),
         _paths(tmp_path / "vllm"),
+        profile=stack.ModelProfile(
+            id="static",
+            label="gemma_4_vllm",
+            agent="gemma_4_vllm",
+            environment="sandbox",
+            managed_worker=False,
+            qualification="fidelity",
+            provider=None,
+            provider_config=provider,
+        ),
     )[1].argv
     assert vllm[vllm.index("--provider-config") + 1] == str(provider)
     assert "--allow-experimental" in vllm

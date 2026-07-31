@@ -1204,6 +1204,12 @@ class OperatorService:
                 ) from exc
             if isinstance(exc, OperatorError):
                 raise
+            if isinstance(exc, LabError) and exc.code == "context_length_exceeded":
+                raise OperatorError(
+                    400,
+                    "context_length_exceeded",
+                    "target context length was exceeded",
+                ) from exc
             raise OperatorError(
                 502,
                 "target_interaction_failed",

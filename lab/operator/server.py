@@ -93,7 +93,7 @@ _CLEANUP_TIMEOUT_S: Final[float] = 1.0
 # blocks a worker thread and pins the conversation's in-flight flag for the
 # whole window, so the interactive gateway needs a far smaller ceiling to let
 # the service's ambiguous-retry path actually be reachable.
-DEFAULT_TARGET_TIMEOUT_S: Final[float] = 600.0
+DEFAULT_TARGET_TIMEOUT_S: Final[float] = 1860.0
 
 
 class _StreamSessionEnded(Exception):

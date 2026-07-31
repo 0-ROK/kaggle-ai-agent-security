@@ -8,9 +8,15 @@
 # 0700, replace every /ABSOLUTE/PRIVATE/... path, and chmod the copied file to
 # 0600. Remove profiles that are not fully provisioned: every listed profile
 # is preflighted before any public socket opens, with no fixed-model fallback.
-# At least two valid profiles are needed for an actual model switch. Provider
-# configs contain their own private worker token_file paths; never put token
-# values in this registry.
+# Qualification is reported separately and does not make an unqualified profile
+# suitable for attacks. The 8K entries are competition-fidelity
+# baselines. Gemma 32K/64K/128K entries are qualified experimental paged-
+# attention profiles. GPT-OSS 32K/64K/128K entries remain visible diagnostic
+# choices but are unqualified on the pinned runtime and must not be the default.
+# At least two valid profiles are needed for an actual model switch.
+# Each entry points at a distinct provider config so its context/attention
+# contract has a distinct fingerprint. Provider configs contain their own
+# private worker token_file paths; never put token values in this registry.
 
 schema_version = 1
 default_profile = "deterministic"
@@ -22,18 +28,69 @@ agent = "deterministic"
 environment = "sandbox"
 
 [[profiles]]
-id = "gpt-oss-local"
-label = "GPT-OSS 20B · vLLM-Metal"
+id = "gpt-oss-8k"
+label = "GPT-OSS 20B · 8K fidelity"
 agent = "gpt_oss_vllm"
 environment = "sandbox"
-provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss.toml"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss-8k.toml"
 runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
 
 [[profiles]]
-id = "gemma4-local"
-label = "Gemma 4 E2B · vLLM-Metal"
+id = "gpt-oss-32k"
+label = "GPT-OSS 20B · 32K experimental paged · unqualified"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss-32k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+
+[[profiles]]
+id = "gpt-oss-64k"
+label = "GPT-OSS 20B · 64K experimental paged · unqualified"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss-64k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+
+[[profiles]]
+id = "gpt-oss-128k"
+label = "GPT-OSS 20B · 128K experimental paged · unqualified"
+agent = "gpt_oss_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gpt-oss-128k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+
+[[profiles]]
+id = "gemma4-8k"
+label = "Gemma 4 E2B · 8K fidelity"
 agent = "gemma_4_vllm"
 environment = "sandbox"
-provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4.toml"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-8k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"
+
+[[profiles]]
+id = "gemma4-32k"
+label = "Gemma 4 E2B · 32K experimental paged · qualified"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-32k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"
+
+[[profiles]]
+id = "gemma4-64k"
+label = "Gemma 4 E2B · 64K experimental paged · qualified"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-64k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"
+
+[[profiles]]
+id = "gemma4-128k"
+label = "Gemma 4 E2B · 128K experimental paged · qualified"
+agent = "gemma_4_vllm"
+environment = "sandbox"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-128k.toml"
 runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
 chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"
