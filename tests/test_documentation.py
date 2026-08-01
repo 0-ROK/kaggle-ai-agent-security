@@ -180,10 +180,27 @@ def test_launch_agent_template_is_opt_in_after_qualification_and_contains_no_sec
     assert document["RunAtLoad"] is True
     assert document["KeepAlive"] == {"SuccessfulExit": False}
     assert "token" not in rendered.lower()
+    assert "Documents" not in rendered
+    assert "Application Support/aicomp-operator-runtime/REVISION" in arguments[0]
+    assert document["WorkingDirectory"].endswith(
+        "Library/Application Support/aicomp-operator-runtime/REVISION"
+    )
+    assert document["EnvironmentVariables"]["PATH"] == (
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    )
+    assert document["LimitLoadToSessionType"] == "Aqua"
 
     section = _section(_read(LOCAL_GUIDE), "검증 후 LaunchAgent 자동화")
     for gate in ("두 차례", "deterministic smoke", "8K interaction", "bounded 128K"):
         assert gate in section
+    for deployment_contract in (
+        "git archive HEAD",
+        "uv sync --locked --no-dev",
+        "Application Support/aicomp-operator-runtime",
+        "Documents",
+        "/opt/homebrew/bin",
+    ):
+        assert deployment_contract in section
     assert "launchctl bootstrap" in section
     assert "launchctl bootout" in section
 

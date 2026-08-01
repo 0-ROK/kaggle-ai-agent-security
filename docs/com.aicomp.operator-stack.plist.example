@@ -7,7 +7,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/ABSOLUTE/PRIVATE/REPOSITORY/.venv/bin/python</string>
+    <string>/ABSOLUTE/PRIVATE/Library/Application Support/aicomp-operator-runtime/REVISION/.venv/bin/python</string>
     <string>-m</string>
     <string>lab.operator_stack</string>
     <string>--model-profiles</string>
@@ -17,7 +17,14 @@
   </array>
 
   <key>WorkingDirectory</key>
-  <string>/ABSOLUTE/PRIVATE/REPOSITORY</string>
+  <string>/ABSOLUTE/PRIVATE/Library/Application Support/aicomp-operator-runtime/REVISION</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

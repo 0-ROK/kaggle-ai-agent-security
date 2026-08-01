@@ -266,9 +266,31 @@ profile을 전환합니다.
 통과한 뒤에만 user LaunchAgent를 설치합니다. 128K model이 아직 준비되지 않았다면
 그 gate를 건너뛰는 대신 자동화를 보류합니다.
 
+launchd는 사용자의 Terminal과 같은 파일 접근 권한이나 `PATH`를 자동으로 물려받지
+않습니다. 특히 repository가 Desktop, Documents 또는 Downloads 같은 macOS 보호
+폴더 아래 있으면 LaunchAgent가 `.venv`를 읽지 못할 수 있습니다. qualification에
+사용한 **커밋된 HEAD**를 `~/Library/Application Support` 아래의 immutable한 버전별
+runtime으로 복사하고, 그 위치에 production dependency만 동기화합니다.
+
+```bash
+runtime_revision="$(git rev-parse --short=12 HEAD)"
+runtime_root="$HOME/Library/Application Support/aicomp-operator-runtime/$runtime_revision"
+mkdir -p "$HOME/Library/Application Support/aicomp-operator-runtime"
+mkdir "$runtime_root"
+git archive HEAD | tar -x -C "$runtime_root"
+cd "$runtime_root"
+/opt/homebrew/bin/uv sync --locked --no-dev
+```
+
+`mkdir "$runtime_root"`가 이미 존재한다며 실패하면 기존 배포본을 덮어쓰지 않습니다.
+새 커밋을 qualification한 뒤 새 revision directory를 만들고 plist의 `REVISION`만
+교체합니다. `/opt/homebrew/bin`을 포함한 plist의 제한된 `PATH`는 runtime
+attestation에서 사용하는 `uv`를 찾기 위한 계약입니다. token이나 provider secret을
+환경 변수로 추가하지 않습니다.
+
 예시 plist에는 secret 값이나 token path를 넣지 않으며, stack은 기존 protected
-state directory의 credential 파일을 사용합니다. 먼저 모든
-`/ABSOLUTE/PRIVATE/...` placeholder를 실제 absolute path로 바꾸고 검사합니다.
+state directory의 credential 파일을 사용합니다. 모든 `/ABSOLUTE/PRIVATE/...`와
+`REVISION` placeholder를 실제 absolute path로 바꾸고 검사합니다.
 
 ```bash
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
