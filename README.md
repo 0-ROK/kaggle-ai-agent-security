@@ -203,7 +203,7 @@ git commit
 - Python 3.11
 - uv 0.10.9
 - `aicomp-sdk==3.1.2`
-- Node.js 22.12+와 npm (두 console의 lint·pure-module test용)
+- Node.js 22.12+와 npm (Operator UI의 lint·pure-module test용)
 
 ```bash
 uv sync --locked
@@ -257,10 +257,17 @@ registry는
   [http://localhost:8767](http://localhost:8767)
 - Operator 로그인:
   `~/Library/Application Support/aicomp-operator-stack/operator.token`
-- 별도 Observer 유지보수 화면:
-  [http://127.0.0.1:8766](http://127.0.0.1:8766)
-- Observer 유지보수 로그인:
-  `~/Library/Application Support/aicomp-operator-stack/observer-console.token`
+
+Mac mini에서 stack을 서빙하고 MacBook에서 접속할 때는 Tailscale 위의 일반
+macOS Remote Login/SSH local forwarding만 사용합니다. Target 8765와 Operator
+8767만 포워딩하고 headless Observer 8766은 포워딩하지 않습니다. 별도
+`remote-model-profiles.toml`, 정확한 tunnel 명령과 LaunchAgent qualification gate는
+[Local Operator stack 운영 가이드](docs/local-operator-stack.md)에 있습니다.
+runner 기본 `--budget-s 60`은 deterministic smoke 전용입니다. 8K baseline은
+1,800초, 128K research는 Target의 1,800초 deadline보다 긴 runner 2,100초와
+HTTP 3,600초를 사용해 session 생성·reset 오버헤드의 경계 경쟁을 피합니다.
+`--parity-budget-s 1800`을 함께 주면 timeout과 경계 초과 성공을 각각
+`inconclusive_timeout`, `non_parity_success`로 JSON report에 남깁니다.
 
 브라우저는 자동 인증하지 않습니다. 통합 화면에 `operator.token`의 한 줄 값을
 입력하면 왼쪽 archive navigator와 중앙의 단일 대화 시간선이 열립니다. 현재
@@ -578,9 +585,9 @@ timestamp·manifest를 현재 값으로 추측하지 않습니다. 안전한 con
 화면에 표시된 event page의 서버 인증 opaque snapshot에 결속하고, 그 상한까지
 완료된 사용자/최종 assistant text만 bounded transcript로 검증해 새 Target
 session에 주입합니다. tool 결과·reasoning·filesystem·guardrail 또는 agent 실행
-상태를 복원하거나 재실행하지 않으며 원본 archive row도 변경하지 않습니다. 통합
-view에는 삭제 endpoint가 없으며 별도 Observer 화면만 명시적 archive 유지보수를
-담당합니다. credential 역할, 수동 시작과 재시작, 보존·삭제·재개 동작은
+상태를 복원하거나 재실행하지 않으며 원본 archive row도 변경하지 않습니다.
+Observer는 UI와 삭제 endpoint가 없는 headless append-only audit/data plane입니다.
+credential 역할, 수동 시작과 재시작, 보존·재개 동작은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 
 [Kaggle의 공개 Data 설명](https://www.kaggle.com/competitions/ai-agent-security-multi-step-tool-attacks/data)에
@@ -750,7 +757,7 @@ npm test
 git status --short
 ```
 
-두 console의 순수 재구성 로직과 공용 provenance formatter는 Node 22.12+ 내장 test
+Operator의 순수 재구성 로직과 공용 provenance formatter는 Node 22.12+ 내장 test
 runner로 검증하며, line·branch·function 커버리지 100%를 넘지 못하면 실패합니다.
 V8은 test process가 실제로 load한 file만 리포트에 넣으므로,
 `tests/frontend/modules.test.js`가 `static/`의 모든 순수 module을 import해

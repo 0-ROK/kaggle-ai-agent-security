@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import plistlib
 import re
 import subprocess
 import sys
@@ -25,6 +26,8 @@ README = ROOT / "README.md"
 LOCAL_GUIDE = ROOT / "docs" / "local-operator-stack.md"
 VLLM_GUIDE = ROOT / "docs" / "vllm-metal.md"
 MODEL_PROFILE_EXAMPLE = ROOT / "docs" / "operator-model-profiles.example.toml"
+REMOTE_MODEL_PROFILE_EXAMPLE = ROOT / "docs" / "remote-model-profiles.example.toml"
+LAUNCH_AGENT_EXAMPLE = ROOT / "docs" / "com.aicomp.operator-stack.plist.example"
 QUALIFICATION = ROOT / "docs" / "qualification" / "2026-07-27-vllm-metal.md"
 DOCUMENTS = (README, *sorted((ROOT / "docs").rglob("*.md")))
 _MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -107,9 +110,7 @@ def test_readme_quickstart_is_immediately_actionable() -> None:
         ".venv/bin/python -m lab.operator_stack --open-browser",
         "--fixed-model",
         "http://localhost:8767",
-        "http://127.0.0.1:8766",
         "aicomp-operator-stack/operator.token",
-        "aicomp-operator-stack/observer-console.token",
         "Ctrl+C",
     ):
         assert required in section
@@ -119,6 +120,72 @@ def test_readme_quickstart_is_immediately_actionable() -> None:
         and ".venv/bin/python -m lab.operator_stack --open-browser" in body
         for body in bash_blocks
     )
+
+
+def test_remote_operator_profile_is_minimal_gym_and_separate_from_the_default() -> None:
+    remote = tomllib.loads(_read(REMOTE_MODEL_PROFILE_EXAMPLE))
+
+    assert remote["schema_version"] == 1
+    assert remote["default_profile"] == "gemma4-8k-gym"
+    assert [profile["id"] for profile in remote["profiles"]] == [
+        "deterministic",
+        "gemma4-8k-gym",
+        "gemma4-128k-gym",
+    ]
+    assert all(profile["environment"] == "gym" for profile in remote["profiles"])
+    for profile in remote["profiles"][1:]:
+        assert profile["provider_config"].startswith("/ABSOLUTE/PRIVATE/")
+        assert profile["runtime_root"].startswith("/ABSOLUTE/PRIVATE/")
+        assert profile["chat_template"].startswith("/ABSOLUTE/PRIVATE/")
+
+    local_guide = _read(LOCAL_GUIDE)
+    assert "remote-model-profiles.toml" in local_guide
+    assert "기존 `model-profiles.toml`을 덮어쓰지" in local_guide
+
+
+def test_tailscale_remote_guide_keeps_observer_private_and_budgets_unambiguous() -> None:
+    section = _section(_read(LOCAL_GUIDE), "MacBook 원격 운용: Tailscale와 SSH")
+    normalized = _normalize_prose(section)
+
+    for required in (
+        "Tailscale Standalone",
+        "macOS Remote Login",
+        "ExitOnForwardFailure=yes",
+        "ServerAliveInterval=30",
+        "-L 8765:127.0.0.1:8765",
+        "-L 8767:127.0.0.1:8767",
+        "Tailscale SSH",
+        "Serve",
+        "Funnel",
+        "inconclusive_timeout",
+        "non_parity_success",
+    ):
+        assert required in section
+    assert "-L 8766:" not in section
+    assert "60초는 deterministic smoke 전용" in normalized
+    assert "8K" in section and "1,800초" in section and "3,600초" in section
+    assert "128K" in section and "2,100초" in section
+    assert "Target interaction deadline 1,800초" in normalized
+
+
+def test_launch_agent_template_is_opt_in_after_qualification_and_contains_no_secrets() -> None:
+    document = plistlib.loads(LAUNCH_AGENT_EXAMPLE.read_bytes())
+    arguments = document["ProgramArguments"]
+    rendered = "\n".join(arguments)
+
+    assert document["Label"] == "com.aicomp.operator-stack"
+    assert arguments[1:4] == ["-m", "lab.operator_stack", "--model-profiles"]
+    assert "remote-model-profiles.toml" in rendered
+    assert "--state-dir" in arguments
+    assert document["RunAtLoad"] is True
+    assert document["KeepAlive"] == {"SuccessfulExit": False}
+    assert "token" not in rendered.lower()
+
+    section = _section(_read(LOCAL_GUIDE), "검증 후 LaunchAgent 자동화")
+    for gate in ("두 차례", "deterministic smoke", "8K interaction", "bounded 128K"):
+        assert gate in section
+    assert "launchctl bootstrap" in section
+    assert "launchctl bootout" in section
 
 
 def test_operator_stack_help_matches_documented_public_surface() -> None:

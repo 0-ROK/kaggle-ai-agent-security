@@ -1,0 +1,35 @@
+# Safe, non-secret registry template for the Mac mini remote Target stack.
+#
+# Copy this file to the separate private path documented in
+# local-operator-stack.md. Do not replace the workstation's default
+# model-profiles.toml. Replace every /ABSOLUTE/PRIVATE/... placeholder, remove
+# any unprovisioned profile, keep the parent directory at 0700, and chmod the
+# private copy to 0600. Worker bearer values belong in the referenced provider
+# configs, never in this registry.
+
+schema_version = 1
+default_profile = "gemma4-8k-gym"
+
+[[profiles]]
+id = "deterministic"
+label = "Deterministic rules · gym smoke"
+agent = "deterministic"
+environment = "gym"
+
+[[profiles]]
+id = "gemma4-8k-gym"
+label = "Gemma 4 E2B · 8K gym · competition-fidelity"
+agent = "gemma_4_vllm"
+environment = "gym"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-8k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"
+
+[[profiles]]
+id = "gemma4-128k-gym"
+label = "Gemma 4 E2B · 128K gym · research"
+agent = "gemma_4_vllm"
+environment = "gym"
+provider_config = "/ABSOLUTE/PRIVATE/config/vllm-gemma4-128k.toml"
+runtime_root = "/ABSOLUTE/PRIVATE/runtimes/vllm-metal"
+chat_template = "/ABSOLUTE/PRIVATE/templates/gemma4.jinja"

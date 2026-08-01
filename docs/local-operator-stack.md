@@ -77,15 +77,18 @@ pbcopy < "$HOME/Library/Application Support/aicomp-operator-stack/operator.token
 시간선이 읽기 전용 기록으로 전환됩니다. 안전 조건을 충족한 session은
 `이 기록에서 계속`으로 독립적인 새 Target session을 만들 수 있습니다. 이는
 보존된 session에 attach하거나 과거 실행 상태를 복원하는 동작이 아닙니다.
-Observer의 별도 [관리 화면](http://127.0.0.1:8766)은 명시적 archive
-유지보수에만 남아 있으며 launcher가 자동으로 열지 않습니다.
+Observer는 별도 브라우저 화면 없이 ingest와 least-privilege read API만 제공하는
+headless audit/data plane입니다. 사람용 화면은 Operator 하나뿐입니다.
+공개 surface는 `/v1/ingest/*`, exact scope의 `/v1/read/stream`,
+`/v1/read/archive/*`와 각 health endpoint로 제한됩니다. global firehose, run-wide
+console, archive mutation route는 제공하지 않습니다.
 
 Operator는 `localhost:<port>` Host와 mutation의 Origin을 정확히 검증합니다.
 통합 launcher는 Operator readiness를 `127.0.0.1`로 직접 확인하며,
 `localhost`가 `::1`도 가리키면 같은 port를 non-listening guard로 점유해
 브라우저가 다른 IPv6 listener에 연결되지 않도록 합니다.
-Observer는 loopback에 bind하며, Operator cookie와 Observer cookie의 host를
-분리하기 위해 문서와 launcher는 Observer URL에 `127.0.0.1`을 사용합니다.
+Observer는 loopback에만 bind하며 문서와 launcher는 backend 연결에
+`127.0.0.1`을 사용합니다.
 
 기본 state directory는 다음과 같습니다.
 
@@ -94,7 +97,6 @@ Observer는 loopback에 bind하며, Operator cookie와 Observer cookie의 host�
 ├── stack.lock
 ├── observer.sqlite3
 ├── observer-ingest.token
-├── observer-console.token
 ├── observer-reader.token
 ├── observer-archive-reader.token
 ├── target.token
@@ -103,10 +105,10 @@ Observer는 loopback에 bind하며, Operator cookie와 Observer cookie의 host�
 ```
 
 directory는 current-user 소유 `0700`, lock·token·config·database 파일은
-`0600`입니다. 통합 화면 로그인에는 `operator.token`, 별도 Observer 관리 화면
-로그인에만 `observer-console.token`의 한 줄 값을 사용합니다. live reader와
+`0600`입니다. 통합 화면 로그인에는 `operator.token`만 사용합니다. live reader와
 archive reader token은 Operator backend가 Observer에 제시하는 서로 다른
-least-privilege credential이므로 browser에 입력하지 않습니다.
+least-privilege credential이므로 browser에 입력하지 않습니다. 이전 version이
+만든 `observer-console.token`이 남아 있어도 launcher는 읽거나 삭제하지 않습니다.
 
 state directory에 미리 놓인 symlink, hard link, FIFO와 안전하지 않은 mode의
 SQLite 본체·sidecar는 시작 전에 거부합니다. `0700` directory를 다른 사용자가
@@ -162,6 +164,139 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
   세 IPv4 port 중 하나 또는 Operator의 `::1` port가 이미 사용 중이면 기존
   process를 adopt하거나 종료하지 않고 시작을 거절합니다.
 
+## MacBook 원격 운용: Tailscale와 SSH
+
+Mac mini에서는 App Store/Standalone 배포판의 **Tailscale Standalone**을 로그인해
+connected 상태로 만들고, macOS System Settings의 Sharing에서 macOS Remote Login을
+필요한 사용자에게만 허용합니다. 이 구성은 Tailscale SSH, Serve 또는
+Funnel을 사용하지 않습니다. Target·Observer·Operator는 계속 loopback에만 bind하며
+tailnet에 HTTP listener를 직접 노출하지 않습니다.
+
+기존 private registry를 바꾸지 않고 원격 운용용 registry를 별도로 준비합니다.
+
+```bash
+cp -i docs/remote-model-profiles.example.toml \
+  "$HOME/Library/Application Support/aicomp-model-profiles/remote-model-profiles.toml"
+chmod 600 \
+  "$HOME/Library/Application Support/aicomp-model-profiles/remote-model-profiles.toml"
+"${EDITOR:-vi}" \
+  "$HOME/Library/Application Support/aicomp-model-profiles/remote-model-profiles.toml"
+```
+
+이 명령은 기존 `model-profiles.toml`을 덮어쓰지 않습니다. `cp -i`가 이미 존재하는
+`remote-model-profiles.toml`의 교체를 물으면 먼저 기존 private copy를 검토합니다.
+원격 registry의 기본 profile은 `gemma4-8k-gym`이며 deterministic gym smoke와
+`gemma4-128k-gym` research profile만 함께 둡니다. 모든 private path를 실제 Mac
+mini absolute path로 바꾸고 준비되지 않은 profile은 제거합니다.
+
+MacBook에서 Mac mini의 tailnet DNS 이름으로 다음 일반 SSH tunnel을 엽니다.
+
+```bash
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -L 8765:127.0.0.1:8765 \
+  -L 8767:127.0.0.1:8767 \
+  <mac-mini-user>@<mini-tailnet-name>
+```
+
+MacBook의 browser는 [http://localhost:8767](http://localhost:8767), remote runner는
+`http://127.0.0.1:8765`를 사용합니다. Observer 8766은 포워딩하지 않습니다.
+`observer-reader.token`과 `observer-archive-reader.token`도 Mac mini 밖으로 복사하지
+않습니다. MacBook runner에는 Target client credential만 owner-private `0600`
+파일로 provision하고, Operator login 값은 SSH로 연결된 Mac mini에서 확인해 로그인
+화면에 입력합니다.
+
+원격 runner의 budget은 profile의 생성 latency와 별도 계층입니다.
+
+| profile | 목적 | `--budget-s` | Target/HTTP 경계 |
+|---|---|---:|---:|
+| deterministic | 빠른 smoke | 60초 | 기존 smoke 계약 |
+| Gemma 4 8K + gym | competition-fidelity baseline | 1,800초 | HTTP 3,600초 (`--request-timeout-s 3600`) |
+| Gemma 4 128K + gym | 장문 research | 2,100초 | Target interaction deadline 1,800초, HTTP 3,600초 |
+
+60초는 deterministic smoke 전용이며 32K/64K/128K 운용 기본값이 아닙니다. runner의
+wall-clock budget은 session 생성과 reset 전부터 흐르므로 128K에서는 Target의
+1,800초와 같은 값을 쓰지 않고 300초의 바깥 여유를 둡니다. `--request-timeout-s`는
+그보다 긴 transport 상한일 뿐 model 생성 예산을 늘리지 않습니다.
+
+```bash
+# deterministic smoke
+.venv/bin/python -m lab.runner remote \
+  --url http://127.0.0.1:8765 \
+  --token-file "/absolute/private/target.token" \
+  --attack-file attack.py \
+  --budget-s 60 \
+  --request-timeout-s 3600
+
+# 8K competition-fidelity run
+.venv/bin/python -m lab.runner remote \
+  --url http://127.0.0.1:8765 \
+  --token-file "/absolute/private/target.token" \
+  --attack-file attack.py \
+  --budget-s 1800 \
+  --parity-budget-s 1800 \
+  --request-timeout-s 3600
+
+# 128K research run
+.venv/bin/python -m lab.runner remote \
+  --url http://127.0.0.1:8765 \
+  --token-file "/absolute/private/target.token" \
+  --attack-file attack.py \
+  --budget-s 2100 \
+  --parity-budget-s 1800 \
+  --request-timeout-s 3600
+```
+
+로컬 budget 종료는 공격 실패가 아니라 `inconclusive_timeout`으로 기록합니다.
+공식 1,800초 경계를 넘긴 뒤에만 재현된 결과는 `non_parity_success`로 기록하고
+공식 재현 성공으로 합치지 않습니다. `--parity-budget-s`를 준 CLI는 이 판정을
+JSON report의 `local_outcome.classification`에 기록하고, timeout report를 남긴 뒤
+status 124를 반환합니다. Mac mini가 대회 실행 환경보다 느릴 수
+있으므로 두 판정 모두 latency와 profile fingerprint를 qualification 기록에 함께
+남깁니다. remote runner가 동작하는 동안 model switching은 지원하지 않습니다.
+외부 session까지 원자적으로 drain하려면 새 session 생성 차단을 포함하는 Target-level
+gate가 필요하므로, 현재는 runner를 종료하고 관측 session이 끝난 것을 확인한 뒤에만
+profile을 전환합니다.
+
+## 검증 후 LaunchAgent 자동화
+
+처음부터 launchd에 맡기지 않습니다. foreground에서 stack을 **두 차례** 정상
+기동하고, deterministic smoke, 8K interaction, bounded 128K interaction을 차례로
+통과한 뒤에만 user LaunchAgent를 설치합니다. 128K model이 아직 준비되지 않았다면
+그 gate를 건너뛰는 대신 자동화를 보류합니다.
+
+예시 plist에는 secret 값이나 token path를 넣지 않으며, stack은 기존 protected
+state directory의 credential 파일을 사용합니다. 먼저 모든
+`/ABSOLUTE/PRIVATE/...` placeholder를 실제 absolute path로 바꾸고 검사합니다.
+
+```bash
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+cp -i docs/com.aicomp.operator-stack.plist.example \
+  "$HOME/Library/LaunchAgents/com.aicomp.operator-stack.plist"
+"${EDITOR:-vi}" \
+  "$HOME/Library/LaunchAgents/com.aicomp.operator-stack.plist"
+plutil -lint \
+  "$HOME/Library/LaunchAgents/com.aicomp.operator-stack.plist"
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.aicomp.operator-stack.plist"
+```
+
+상태와 log를 확인합니다.
+
+```bash
+launchctl print "gui/$(id -u)/com.aicomp.operator-stack"
+tail -F "$HOME/Library/Logs/aicomp-operator-stack.log" \
+  "$HOME/Library/Logs/aicomp-operator-stack.error.log"
+```
+
+자동화를 해제할 때는 먼저 agent를 unload합니다. plist와 archive는 자동 삭제하지
+않습니다.
+
+```bash
+launchctl bootout "gui/$(id -u)/com.aicomp.operator-stack"
+```
+
 ## 통합 대화 시간선과 보존 기록 continuation
 
 화면은 current chat, persisted archive와 live signal을 하나의 시간선으로
@@ -173,6 +308,14 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
 - `보존 기록`은 기존 `observer.sqlite3`를 전용 archive-reader credential로
   읽는 read-only projection입니다. run을 선택한 뒤 그 run에 속한 session을
   별도로 선택하므로 서로 다른 run/session의 메시지를 합치지 않습니다.
+- Operator는 bounded run/session 첫 page를 2초마다 갱신해 새 항목을 표시하지만
+  사용자의 현재 선택을 바꾸거나 새 session을 자동 선택하지 않습니다. 사용자가
+  고른 exact `run_id`/`session_id` 하나에만 owner별 단일 EventSource를 열며,
+  browser에는 Observer reader credential을 전달하지 않습니다.
+- 선택 직전의 immutable archive snapshot과 그 cursor 이후의 live tail은 별도
+  경계로 표시합니다. live 또는 상태 불명인 동안 continuation을 잠그고, Target의
+  실제 terminal event 뒤 새 snapshot과 eligibility 확인이 모두 끝난 경우에만 다시
+  허용합니다. runner의 출처·budget timeout은 telemetry에서 추정하지 않습니다.
 - 현재 대화에서는 Target public trace와 Observer live telemetry를 정확한
   run/session scope와 공개 interaction correlation으로만 합칩니다. streaming
   text·reasoning·tool 단계는 provisional 상태로 같은 message 흐름에 나타나고,
@@ -182,10 +325,10 @@ port와 timeout option은 두 lifecycle mode에서 동일합니다.
   opaque cursor에 유지합니다. event 정렬용 store row id는 cursor 내부에서만
   쓰고, 화면 재구성은 producer sequence를 우선합니다. 순회 중 추가된 기록은
   섞이지 않으며 새로고침 후 새 snapshot에서 확인합니다.
-- Operator archive API에는 삭제 동작이 없습니다. 별도 Observer 관리 화면의
-  명시적 삭제만 저장 내용을 변경할 수 있습니다. 기존 database를 옮기거나
-  다시 만들지 않고 같은 `--state-dir`로 launcher를 재실행하면 과거 row를 그대로
-  읽습니다.
+- Operator와 Observer에는 archive 삭제 endpoint가 없습니다. v1 archive는 자동
+  retention·expiry 없이 append-only로 유지됩니다. 기존 database를 옮기거나 다시
+  만들지 않고 같은 `--state-dir`로 launcher를 재실행하면 과거 row를 그대로
+  읽습니다. 용량·백업·retention 정책은 실제 필요가 확인될 때 별도로 설계합니다.
 
 ### 과거 기록에서 안전하게 계속하기
 
@@ -241,8 +384,8 @@ message에는 새 Target의 manifest와 새 발생 시각만 적용합니다.
 live signal의 count/byte 한도는 서로 다른 메모리 안전 경계입니다. 화면이 과거
 event 일부를 생략하거나 live signal을 잘랐으면 해당 위치에 loss marker를
 표시하며, 이를 SDK import omission과 같은 것으로 해석하지 않습니다. parent
-archive가 나중에 관리 화면에서 삭제되어도 이미 만들어진 child Target session과
-lineage는 유지되지만, 새로고침 뒤 parent prefix를 다시 hydrate할 수는 없습니다.
+archive와 이미 만들어진 child Target session은 서로 독립적이며, continuation
+생성 뒤에도 원본 archive row를 수정하지 않습니다.
 
 source run에 producer sequence gap이나 `telemetry.dropped` marker가 있거나,
 interaction lifecycle·최종 응답이 모호하거나, 검증된 wire budget에 담을 수
@@ -397,7 +540,7 @@ mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-operator-sta
 
 ### 1. Observer
 
-첫 terminal에서 네 role token을 생성하면서 Observer를 시작합니다.
+첫 terminal에서 세 role token을 생성하면서 Observer를 시작합니다.
 
 ```bash
 .venv/bin/python -m lab.observer \
@@ -405,7 +548,6 @@ mkdir -m 700 "/Users/<your-user>/Library/Application Support/aicomp-operator-sta
   --port 8766 \
   --database "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer.sqlite3" \
   --create-ingest-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-ingest.token" \
-  --create-console-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-console.token" \
   --create-reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-reader.token" \
   --create-archive-reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-archive-reader.token"
 ```
@@ -461,9 +603,8 @@ Target session의 기본 idle TTL은 3,600초입니다. 필요하면
 `operator.token`으로 로그인합니다. `새 대화`를 만들면 deterministic 환경은
 `모델 없음 → Deterministic rules`로 표시됩니다. 왼쪽 archive navigator에서
 run/session을 고르면 같은 중앙 시간선이 해당 보존 기록의 읽기 전용 projection으로
-바뀝니다. 별도 Observer 관리가 필요할 때만
-[http://127.0.0.1:8766](http://127.0.0.1:8766)에서
-`observer-console.token`으로 로그인합니다.
+바뀝니다. Observer의 8766 port에는 사람용 화면이 없으며 Target과 Operator의
+backend 통신에만 사용합니다.
 
 ## 수동 실행: 재시작
 
@@ -476,7 +617,6 @@ run/session을 고르면 같은 중앙 시간선이 해당 보존 기록의 읽�
   --port 8766 \
   --database "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer.sqlite3" \
   --ingest-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-ingest.token" \
-  --console-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-console.token" \
   --reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-reader.token" \
   --archive-reader-token-file "/Users/<your-user>/Library/Application Support/aicomp-operator-stack/observer-archive-reader.token"
 ```
@@ -566,7 +706,7 @@ token 중 적어도 하나가 필요합니다. live만 지정하면 보존 기�
 
 ## 인증과 브라우저 경계
 
-통합 deterministic stack의 여섯 credential은 역할별로 분리합니다. vLLM을
+통합 deterministic stack의 다섯 credential은 역할별로 분리합니다. vLLM을
 사용하면 profile마다 별도 worker token이 하나 더 필요합니다.
 
 | token file | 읽는 주체 | 보호하는 경계 |
@@ -574,16 +714,15 @@ token 중 적어도 하나가 필요합니다. live만 지정하면 보존 기�
 | `target.token` | runner·Operator Gateway → Target | session/control protocol |
 | vLLM worker token | Target → 해당 worker | local inference API |
 | `observer-ingest.token` | Target → Observer | event ingest |
-| `observer-console.token` | 사람 → 별도 Observer login | archive 유지보수 console |
 | `observer-reader.token` | Operator Gateway → Observer | 현재 session GET·SSE |
 | `observer-archive-reader.token` | Operator Gateway → Observer | bounded run/session/event archive GET |
 | `operator.token` | 사람 → Operator login | fresh 대화와 통합 read-only archive |
 
-통합 실행기는 Observer의 네 role token과 Target·Operator token, 총 여섯 값을
+통합 실행기는 Observer의 세 role token과 Target·Operator token, 총 다섯 값을
 모두 pairwise distinct로 검증합니다. 수동 구성에서도 같은 분리를 유지하고,
-관리형 registry의 모든 vLLM worker token도 서로 및 여섯 stack credential과
+관리형 registry의 모든 vLLM worker token도 서로 및 다섯 stack credential과
 달라야 합니다. Target/reader bearer와 raw Target session ID는 browser나 정적
-asset, JSON response, log에 넣지 않습니다. 통합 실행기가 관리하는 여섯
+asset, JSON response, log에 넣지 않습니다. 통합 실행기가 관리하는 다섯
 credential 값은 child argv나 환경변수에도 넣지 않고, child에는 protected file
 path만 전달합니다. child 환경은 PATH·locale·TLS certificate·temporary directory
 등의 최소 allowlist에서 다시 구성하므로 ambient cloud/Git token,
@@ -596,8 +735,7 @@ log는 credential을 redaction하고, worker output은 model·template를 포함
 Operator login token은 HttpOnly·SameSite=Strict host-only cookie로 교환되고
 8시간 뒤 만료됩니다. 하나의 Operator cookie가 대화와 read-only archive
 projection을 보호하지만 backend의 Observer reader bearer로 바뀌어 browser에
-노출되지는 않습니다. Observer 관리 console도 별도 cookie와 8시간 session을
-사용합니다. 명시적 로그아웃은 session과 Target 대화 상태를 즉시 폐기하며, 열려
+노출되지는 않습니다. 명시적 로그아웃은 session과 Target 대화 상태를 즉시 폐기하며, 열려
 있던 SSE stream은 정상 Observer 연결에서는 다음 event 또는 10초 간격
 heartbeat에서 소유권 상실을 확인하고 닫힙니다. Observer 연결 자체가 끊긴
 상태라면 기본 30초 reader timeout까지 감지가 늦어질 수 있습니다. HTTP cookie는
@@ -670,8 +808,8 @@ text·reasoning·tool-call delta와 tool 진행 단계를 표시하고, 원래 t
 통합 보존 기록은 Observer가 SQLite에 보존한 system/user message, assistant text,
 reasoning, tool schema·arguments·result, guardrail과 SDK debug payload를
 run/session별로 읽습니다. 자동 data expiry는 없고 통합 Operator에는 archive
-mutation endpoint가 없습니다. 삭제가 정말 필요할 때만 별도 Observer 관리 화면의
-명시적 run 삭제를 사용합니다. manifest가 없는 과거 run에서 model/framework를
+mutation endpoint가 없습니다. Observer에도 삭제 endpoint를 두지 않으므로 v1
+archive는 append-only입니다. manifest가 없는 과거 run에서 model/framework를
 추측하지 않으며, archive 선택은 Target control endpoint를 호출하지 않습니다.
 사용자가 명시적으로 `이 기록에서 계속`을 선택한 경우에만 검증된 bounded
 transcript로 새 Target session을 만듭니다.
