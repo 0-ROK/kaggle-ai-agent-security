@@ -637,6 +637,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     assert isinstance(first["next_cursor"], str)
     assert isinstance(first["snapshot"], str)
     assert first["snapshot"]
+    assert first["snapshot_cursor"] == 3
 
     appended = TelemetryEvent.create(
         run_id=run_id,
@@ -671,6 +672,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     assert [record["event"]["sequence"] for record in second["events"]] == [3]
     assert second["next_cursor"] is None
     assert second["snapshot"] == first["snapshot"]
+    assert second["snapshot_cursor"] == first["snapshot_cursor"]
 
     other_scope_query = urllib.parse.urlencode(
         {
@@ -744,6 +746,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     ) as response:
         refreshed = json.load(response)
     assert [record["event"]["sequence"] for record in refreshed["events"]] == [1, 2, 3, 4]
+    assert refreshed["snapshot_cursor"] == 4
 
 
 def test_archive_snapshot_rejects_scope_confusion_tampering_and_malformed_tokens(
@@ -953,7 +956,13 @@ def test_archive_events_head_uses_the_snapshot_page_shape_without_storage_querie
     ) as get_response:
         get_body = get_response.read()
     assert len(get_body) == head_length
-    assert set(json.loads(get_body)) == {"events", "next_cursor", "snapshot"}
+    assert json.loads(get_body)["snapshot_cursor"] == 0
+    assert set(json.loads(get_body)) == {
+        "events",
+        "next_cursor",
+        "snapshot",
+        "snapshot_cursor",
+    }
 
 
 def test_archive_head_validates_without_querying_sqlite(observer) -> None:
@@ -1407,10 +1416,7 @@ def test_observer_bodyless_methods_reject_smuggling_and_close(
     smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n\r\n"
     raw = _raw_exchange_until_close(
         url,
-        method.encode("ascii")
-        + b" "
-        + path.encode("ascii")
-        + b" HTTP/1.1\r\nHost: x\r\n"
+        method.encode("ascii") + b" " + path.encode("ascii") + b" HTTP/1.1\r\nHost: x\r\n"
         b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
     )
 
@@ -1438,10 +1444,7 @@ def test_malformed_parsed_headers_cannot_smuggle_a_second_observer_request(
     smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
     raw = _raw_exchange_until_close(
         url,
-        b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n"
-        + malformed_header
-        + b"\r\n"
-        + smuggled,
+        b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n" + malformed_header + b"\r\n" + smuggled,
     )
 
     assert len(_status_lines(raw)) == 1
@@ -1520,6 +1523,9 @@ def test_reader_stream_requeries_only_after_append_changes_the_revision(observer
 
     assert wait_count == 4
     assert query_count == 2
+    assert body.count(b"event: caught-up\n") == 1
+    assert b'data: {"cursor":0}\n' in body
+    assert body.index(b"event: caught-up\n") < body.index(appended.event_id.encode("ascii"))
     assert appended.event_id.encode("ascii") in body
 
 

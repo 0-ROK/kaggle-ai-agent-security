@@ -106,6 +106,43 @@ def test_reader_heartbeat_keeps_quiet_stream_observable(
         assert streamed[0]["event"] == event.to_dict()
 
 
+def test_reader_caught_up_callback_precedes_new_live_events(
+    tmp_path: Path,
+) -> None:
+    with running_observer(tmp_path / "observer.sqlite3") as (url, store):
+        caught_up_seen = threading.Event()
+        caught_up_cursors: list[int] = []
+        streamed: list[dict] = []
+        client = ObserverReaderClient(url, READER_TOKEN, timeout_s=2)
+
+        def mark_caught_up(cursor: int) -> None:
+            caught_up_cursors.append(cursor)
+            caught_up_seen.set()
+
+        stream = client.stream(
+            "run_123",
+            "session_123",
+            caught_up=mark_caught_up,
+        )
+        worker = threading.Thread(target=lambda: streamed.append(next(stream)), daemon=True)
+        worker.start()
+        assert caught_up_seen.wait(timeout=2)
+        event = _event(1, "after-caught-up")
+        store.append([event])
+        worker.join(timeout=2)
+        stream.close()
+
+        assert not worker.is_alive()
+        assert caught_up_cursors == [0]
+        assert streamed[0]["event"] == event.to_dict()
+
+
+def test_reader_rejects_non_callable_caught_up_callback() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+    with pytest.raises(TypeError, match="caught_up must be callable"):
+        client.stream("run_123", "session_123", caught_up=False)  # type: ignore[arg-type]
+
+
 def test_reader_client_preserves_structured_observer_errors(tmp_path: Path) -> None:
     with running_observer(tmp_path / "observer.sqlite3") as (url, _):
         client = ObserverReaderClient(url, CONSOLE_TOKEN)
@@ -251,6 +288,7 @@ def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> N
                 "events": [],
                 "next_cursor": None,
                 "snapshot": ARCHIVE_SNAPSHOT,
+                "snapshot_cursor": 23,
             },
         )
     )
@@ -269,6 +307,7 @@ def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> N
         "events": [],
         "next_cursor": None,
         "snapshot": ARCHIVE_SNAPSHOT,
+        "snapshot_cursor": 23,
     }
     assert "run_id=run%2Flegacy%3Fvalue" in requested[1]
     assert "session_id=session%2Flegacy" in requested[2]
@@ -284,11 +323,13 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
                 "events": [{"id": 7, "event": event.to_dict()}],
                 "next_cursor": "opaque-snapshot-next",
                 "snapshot": ARCHIVE_SNAPSHOT,
+                "snapshot_cursor": 20,
             },
             {
                 "events": [{"id": 8, "event": _event(3, "legacy").to_dict()}],
                 "next_cursor": 8,
                 "snapshot": ARCHIVE_SNAPSHOT,
+                "snapshot_cursor": 20,
             },
         )
     )
@@ -306,6 +347,7 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
     )
     assert opaque_page["next_cursor"] == "opaque-snapshot-next"
     assert opaque_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert opaque_page["snapshot_cursor"] == 20
     assert "after=opaque-snapshot-current" in requested[0]
 
     legacy_page = client.archive_events(
@@ -316,6 +358,7 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
     )
     assert legacy_page["next_cursor"] == 8
     assert legacy_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert legacy_page["snapshot_cursor"] == 20
     assert "after=7" in requested[1]
 
 
@@ -336,6 +379,36 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
         {"events": [], "next_cursor": None, "snapshot": "v1.e30.short"},
         {"events": [], "next_cursor": None, "snapshot": "v1.é." + ("A" * 43)},
         {"events": [], "next_cursor": None, "snapshot": "A" * 2_049},
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "snapshot_cursor": None,
+        },
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "snapshot_cursor": True,
+        },
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "snapshot_cursor": -1,
+        },
+        {
+            "events": [],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "snapshot_cursor": 2**63,
+        },
+        {
+            "events": [{"id": 2, "event": _event(1, "outside-snapshot").to_dict()}],
+            "next_cursor": None,
+            "snapshot": ARCHIVE_SNAPSHOT,
+            "snapshot_cursor": 1,
+        },
     ],
 )
 def test_archive_client_strictly_rejects_invalid_snapshot_responses(response: dict) -> None:

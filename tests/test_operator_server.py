@@ -184,9 +184,13 @@ class FakeReader:
         records: list[dict[str, Any]] | None = None,
         *,
         error: Exception | None = None,
+        heartbeat_count: int = 0,
+        caught_up_cursor: int | None = None,
     ) -> None:
         self.records = [] if records is None else copy.deepcopy(records)
         self.error = error
+        self.heartbeat_count = heartbeat_count
+        self.caught_up_cursor = caught_up_cursor
         self.calls: list[dict[str, Any]] = []
 
     def stream(
@@ -197,6 +201,7 @@ class FakeReader:
         after: int = 0,
         last_event_id: int | None = None,
         heartbeat=None,
+        caught_up=None,
     ) -> Iterator[dict[str, Any]]:
         self.calls.append(
             {
@@ -205,11 +210,16 @@ class FakeReader:
                 "after": after,
                 "last_event_id": last_event_id,
                 "heartbeat": heartbeat,
+                "caught_up": caught_up,
             }
         )
         if self.error is not None:
             raise self.error
         yield from copy.deepcopy(self.records)
+        if self.caught_up_cursor is not None:
+            caught_up(self.caught_up_cursor)
+        for _ in range(self.heartbeat_count):
+            heartbeat()
 
 
 def continuation_transcript(
@@ -310,6 +320,7 @@ class FakeArchive:
             "events": [],
             "next_cursor": None,
             "snapshot": SNAPSHOT_TOKEN,
+            "snapshot_cursor": 12,
         }
 
     def runs(self, *, cursor: str | None, limit: int) -> dict[str, Any]:
@@ -946,9 +957,199 @@ def test_sse_uses_private_scope_and_forwards_record_and_cursor_unchanged() -> No
                 "after": 4,
                 "last_event_id": 9,
                 "heartbeat": reader.calls[0]["heartbeat"],
+                "caught_up": reader.calls[0]["caught_up"],
             }
         ]
         assert callable(reader.calls[0]["heartbeat"])
+        assert callable(reader.calls[0]["caught_up"])
+
+
+def test_sse_marks_replay_caught_up_only_from_typed_reader_signal() -> None:
+    reader = FakeReader(heartbeat_count=1, caught_up_cursor=0)
+    with running_operator(reader=reader) as (url, server, _):
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        with _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/stream",
+        ) as response:
+            assert response.readline().decode() == "event: live-caught-up\n"
+            status = json.loads(response.readline().decode().removeprefix("data: "))
+            assert response.readline().decode() == "\n"
+            assert response.readline().decode() == ": keepalive\n"
+            assert response.readline().decode() == "\n"
+        assert status == {"state": "live", "label": "연결됨", "cursor": 0}
+
+
+def test_observation_sse_proxies_one_explicit_scope_without_a_conversation() -> None:
+    record = {
+        "id": 17,
+        "event": {
+            "schema_version": 1,
+            "event_id": "event_safe",
+            "run_id": OBSERVATION_RUN,
+            "sequence": 3,
+            "occurred_at": "2026-07-28T00:00:00+00:00",
+            "kind": "generation.delta",
+            "context": {
+                "session_id": OBSERVATION_SESSION,
+                "interaction_id": "interaction-safe",
+                "turn_id": "turn-safe",
+            },
+            "payload": {"content": "hello"},
+        },
+    }
+    reader = FakeReader([record], caught_up_cursor=17)
+    with running_operator(reader=reader) as (url, server, target):
+        opener, _ = _login(url, server)
+
+        with _request(
+            opener,
+            url,
+            server,
+            (
+                "/v1/observations/stream"
+                f"?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}&after=4"
+            ),
+            headers={"Last-Event-ID": "9"},
+        ) as response:
+            assert response.headers["Content-Type"].startswith("text/event-stream")
+            assert response.readline().decode() == "id: 17\n"
+            assert response.readline().decode() == "event: telemetry\n"
+            streamed = json.loads(response.readline().decode().removeprefix("data: "))
+            assert response.readline().decode() == "\n"
+            assert response.readline().decode() == "event: live-caught-up\n"
+            caught_up = json.loads(response.readline().decode().removeprefix("data: "))
+
+        assert streamed == record
+        assert caught_up == {"state": "live", "label": "연결됨", "cursor": 17}
+        assert target.sessions == []
+        assert reader.calls == [
+            {
+                "run_id": OBSERVATION_RUN,
+                "session_id": OBSERVATION_SESSION,
+                "after": 4,
+                "last_event_id": 9,
+                "heartbeat": reader.calls[0]["heartbeat"],
+                "caught_up": reader.calls[0]["caught_up"],
+            }
+        ]
+
+
+def test_observation_sse_requires_auth_and_an_exact_scope_query() -> None:
+    reader = FakeReader()
+    valid_path = (
+        f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"
+    )
+    invalid_paths = (
+        "/v1/observations/stream",
+        f"/v1/observations/stream?run_id={OBSERVATION_RUN}",
+        f"/v1/observations/stream?session_id={OBSERVATION_SESSION}",
+        valid_path + "&extra=true",
+        valid_path + "&run_id=duplicate",
+        f"/v1/observations/stream?run_id=&session_id={OBSERVATION_SESSION}",
+        f"/v1/observations/stream?run_id={'r' * 129}&session_id={OBSERVATION_SESSION}",
+        valid_path + "&after=-1",
+    )
+    with running_operator(reader=reader) as (url, server, _target):
+        anonymous = urllib.request.build_opener()
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _request(anonymous, url, server, valid_path)
+        assert denied.value.code == 401
+
+        opener, _ = _login(url, server)
+        for path in invalid_paths:
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                _request(opener, url, server, path)
+            assert rejected.value.code == 400
+            assert _error(rejected.value)["code"] in {
+                "invalid_stream_cursor",
+                "invalid_stream_query",
+            }
+
+    assert reader.calls == []
+
+
+def test_observation_stream_supersedes_the_same_owner_s_conversation_stream() -> None:
+    class CoordinatedReader:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self.first_entered = threading.Event()
+            self.second_entered = threading.Event()
+
+        def stream(
+            self,
+            run_id: str,
+            session_id: str,
+            *,
+            after: int = 0,
+            last_event_id: int | None = None,
+            heartbeat=None,
+            caught_up=None,
+        ) -> Iterator[dict[str, Any]]:
+            del last_event_id
+            call_index = len(self.calls)
+            self.calls.append((run_id, session_id))
+            if call_index == 0:
+                self.first_entered.set()
+                if not self.second_entered.wait(timeout=3):
+                    raise RuntimeError("second test stream did not start")
+                heartbeat()
+                raise AssertionError("superseded stream heartbeat must stop the stream")
+            self.second_entered.set()
+            caught_up(after)
+            return
+            yield  # pragma: no cover - preserve the iterator protocol
+
+    reader = CoordinatedReader()
+    with running_operator(reader=reader) as (url, server, _target):  # type: ignore[arg-type]
+        opener, _ = _login(url, server)
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/conversations",
+            method="POST",
+            body={},
+        ) as response:
+            conversation_id = json.load(response)["conversation"]["id"]
+
+        current = _request(
+            opener,
+            url,
+            server,
+            f"/v1/conversations/{conversation_id}/stream",
+        )
+        try:
+            assert reader.first_entered.wait(timeout=3)
+            with _request(
+                opener,
+                url,
+                server,
+                ("/v1/observations/stream?run_id=selected-run&session_id=selected-session&after=7"),
+            ) as selected:
+                assert selected.readline().decode() == "event: live-caught-up\n"
+                caught_up = json.loads(selected.readline().decode().removeprefix("data: "))
+            assert current.readline() == b""
+        finally:
+            current.close()
+
+    assert caught_up == {"state": "live", "label": "연결됨", "cursor": 7}
+    assert reader.calls == [
+        (OBSERVATION_RUN, OBSERVATION_SESSION),
+        ("selected-run", "selected-session"),
+    ]
 
 
 def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> None:
@@ -1012,11 +1213,13 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
             "events": [],
             "next_cursor": None,
             "snapshot": SNAPSHOT_TOKEN,
+            "snapshot_cursor": 12,
         }
         assert opaque_events == {
             "events": [],
             "next_cursor": None,
             "snapshot": SNAPSHOT_TOKEN,
+            "snapshot_cursor": 12,
         }
         assert archive.calls == [
             ("runs", {"cursor": "opaque-in", "limit": 3}),
@@ -2483,6 +2686,11 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
             "/v1/archive/continuation-eligibility",
             "GET",
             "POST",
+        ),
+        (
+            (f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"),
+            "POST",
+            "GET, HEAD",
         ),
         ("/v1/conversation", "POST", "GET, HEAD"),
         ("/v1/conversation-continuations", "GET", "POST"),

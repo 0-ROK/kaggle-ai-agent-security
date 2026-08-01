@@ -429,6 +429,11 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 parsed,
             )
             return
+        if parsed.path == "/v1/observations/stream":
+            if method not in {"GET", "HEAD"}:
+                raise MethodNotAllowed(["GET", "HEAD"])
+            self._observation_stream(owner_id, parsed)
+            return
         if parsed.path == "/v1/conversation":
             self._require_get(method, parsed)
             payload = {"conversation": self.operator.service.current_conversation(owner_id)}
@@ -941,29 +946,15 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         self._json(200, response)
 
     def _stream(self, owner_id: str, conversation_id: str, parsed: Any) -> None:
-        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=False)
-        if not set(query) <= {"after"} or any(len(values) != 1 for values in query.values()):
-            raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
-        after_text = query.get("after", ["0"])[0]
-        if not after_text.isascii() or not after_text.isdecimal():
-            raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
-        after = int(after_text)
-        last_event_ids = self.headers.get_all("Last-Event-ID", failobj=[])
-        if len(last_event_ids) > 1:
-            raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
-        last_event_id: int | None = None
-        if last_event_ids:
-            value = last_event_ids[0]
-            if not value.isascii() or not value.isdecimal():
-                raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
-            last_event_id = int(value)
+        query = _stream_query(parsed.query)
+        after = _stream_cursor(query)
+        last_event_id = self._last_event_id()
         observation = self.operator.service.observation(owner_id, conversation_id)
         if self.command == "HEAD":
             self._start_sse(keep_alive=False)
             self.close_connection = True
             return
 
-        session = self._presented_session()
         if self.operator.reader_client is None or observation is None:
             self._start_sse(keep_alive=False)
             self._sse(
@@ -973,6 +964,70 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
+        self._serve_scoped_stream(
+            owner_id,
+            run_id=observation["run_id"],
+            session_id=observation["session_id"],
+            after=after,
+            last_event_id=last_event_id,
+        )
+
+    def _observation_stream(self, owner_id: str, parsed: Any) -> None:
+        query = _stream_query(
+            parsed.query,
+            required={"run_id", "session_id"},
+        )
+        run_id = _stream_scope(query["run_id"], name="run_id")
+        session_id = _stream_scope(query["session_id"], name="session_id")
+        after = _stream_cursor(query)
+        last_event_id = self._last_event_id()
+
+        if self.command == "HEAD":
+            self._start_sse(keep_alive=False)
+            self.close_connection = True
+            return
+        if self.operator.reader_client is None:
+            self._start_sse(keep_alive=False)
+            self._sse(
+                "live-status",
+                {"state": "unavailable", "label": "관측 미설정"},
+            )
+            self.close_connection = True
+            return
+
+        self._serve_scoped_stream(
+            owner_id,
+            run_id=run_id,
+            session_id=session_id,
+            after=after,
+            last_event_id=last_event_id,
+        )
+
+    def _last_event_id(self) -> int | None:
+        values = self.headers.get_all("Last-Event-ID", failobj=[])
+        if len(values) > 1:
+            raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
+        if not values:
+            return None
+        value = values[0]
+        if not value.isascii() or not value.isdecimal():
+            raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
+        return int(value)
+
+    def _serve_scoped_stream(
+        self,
+        owner_id: str,
+        *,
+        run_id: str,
+        session_id: str,
+        after: int,
+        last_event_id: int | None,
+    ) -> None:
+        reader = self.operator.reader_client
+        if reader is None:
+            raise RuntimeError("observation reader is unavailable")
+
+        session = self._presented_session()
         stream_token = self.operator.acquire_stream(owner_id)
         stream: Iterator[dict[str, Any]] | None = None
 
@@ -981,14 +1036,23 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 raise _StreamSessionEnded
             self._sse_comment("keepalive")
 
+        def caught_up(cursor: int) -> None:
+            if not self._stream_is_live(session, owner_id, stream_token):
+                raise _StreamSessionEnded
+            self._sse(
+                "live-caught-up",
+                {"state": "live", "label": "연결됨", "cursor": cursor},
+            )
+
         try:
             self._start_sse(keep_alive=True)
-            stream = self.operator.reader_client.stream(
-                observation["run_id"],
-                observation["session_id"],
+            stream = reader.stream(
+                run_id,
+                session_id,
                 after=after,
                 last_event_id=last_event_id,
                 heartbeat=heartbeat,
+                caught_up=caught_up,
             )
             for record in stream:
                 if not self._stream_is_live(session, owner_id, stream_token):
@@ -1264,6 +1328,38 @@ def _operator_exact_query(
     if any(len(values) != 1 or values[0] == "" for values in query.values()):
         raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
     return {name: values[0] for name, values in query.items()}
+
+
+def _stream_query(
+    raw_query: str,
+    *,
+    required: set[str] | None = None,
+) -> dict[str, str]:
+    observation_query = required is not None
+    required = set() if required is None else required
+    query = parse_qs(raw_query, keep_blank_values=True, strict_parsing=False)
+    if (
+        not required <= set(query)
+        or not set(query) <= required | {"after"}
+        or any(len(values) != 1 for values in query.values())
+    ):
+        if observation_query:
+            raise OperatorError(400, "invalid_stream_query", "stream query is invalid")
+        raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
+    return {name: values[0] for name, values in query.items()}
+
+
+def _stream_cursor(query: dict[str, str]) -> int:
+    value = query.get("after", "0")
+    if not value.isascii() or not value.isdecimal():
+        raise OperatorError(400, "invalid_stream_cursor", "stream cursor is invalid")
+    return int(value)
+
+
+def _stream_scope(value: Any, *, name: str) -> str:
+    if type(value) is not str or not value or len(value) > 128 or value != value.strip():
+        raise OperatorError(400, "invalid_stream_query", f"{name} is invalid")
+    return value
 
 
 def _operator_query_int(

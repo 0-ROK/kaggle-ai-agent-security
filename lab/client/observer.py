@@ -123,6 +123,7 @@ class ObserverReaderClient:
         after: int = 0,
         last_event_id: int | None = None,
         heartbeat: Callable[[], None] | None = None,
+        caught_up: Callable[[int], None] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Iterate raw SSE records, using either cursor form for reconnects."""
 
@@ -133,12 +134,15 @@ class ObserverReaderClient:
             last_event_id = _cursor(last_event_id, name="last_event_id")
         if heartbeat is not None and not callable(heartbeat):
             raise TypeError("heartbeat must be callable")
+        if caught_up is not None and not callable(caught_up):
+            raise TypeError("caught_up must be callable")
         return self._stream(
             run_id,
             session_id,
             after=after,
             last_event_id=last_event_id,
             heartbeat=heartbeat,
+            caught_up=caught_up,
         )
 
     def _stream(
@@ -149,6 +153,7 @@ class ObserverReaderClient:
         after: int,
         last_event_id: int | None,
         heartbeat: Callable[[], None] | None,
+        caught_up: Callable[[int], None] | None,
     ) -> Iterator[dict[str, Any]]:
         query = urllib.parse.urlencode(
             {
@@ -176,6 +181,8 @@ class ObserverReaderClient:
                     )
                 fields: dict[str, str] = {}
                 frame_bytes = 0
+                expected_cursor = max(after, last_event_id or 0)
+                caught_up_seen = False
                 while True:
                     line = response.readline(self._max_response_bytes + 1)
                     if not line:
@@ -209,11 +216,25 @@ class ObserverReaderClient:
                         ) from exc
                     if not text:
                         if fields:
-                            yield self._record_from_sse(
-                                fields,
-                                run_id=run_id,
-                                session_id=session_id,
-                            )
+                            if fields.get("event") == "caught-up":
+                                cursor = self._caught_up_cursor_from_sse(fields)
+                                if caught_up_seen or cursor != expected_cursor:
+                                    raise _reader_error(
+                                        502,
+                                        "invalid_observer_response",
+                                        "observer reader stream contains an invalid caught-up cursor",
+                                    )
+                                caught_up_seen = True
+                                if caught_up is not None:
+                                    caught_up(cursor)
+                            else:
+                                record = self._record_from_sse(
+                                    fields,
+                                    run_id=run_id,
+                                    session_id=session_id,
+                                )
+                                expected_cursor = record["id"]
+                                yield record
                             fields = {}
                         frame_bytes = 0
                         continue
@@ -248,6 +269,39 @@ class ObserverReaderClient:
                 504,
                 "observer_timeout",
                 "observer reader request timed out",
+            ) from exc
+
+    def _caught_up_cursor_from_sse(self, fields: dict[str, str]) -> int:
+        if set(fields) != {"event", "data"} or fields["event"] != "caught-up":
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer reader stream contains an invalid caught-up event",
+            )
+        try:
+            payload = decode_json_object(
+                fields["data"].encode("utf-8"),
+                max_bytes=self._max_response_bytes,
+            )
+        except LabError as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer reader stream contains invalid caught-up data",
+            ) from exc
+        if set(payload) != {"cursor"}:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer reader stream contains invalid caught-up data",
+            )
+        try:
+            return _cursor(payload["cursor"], name="caught_up cursor")
+        except ValueError as exc:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer reader stream contains invalid caught-up data",
             ) from exc
 
     def _record_from_sse(
@@ -542,7 +596,7 @@ class ObserverArchiveClient(ObserverReaderClient):
         query = urllib.parse.urlencode(values)
         response = self._request_json(f"/v1/read/archive/events?{query}")
         if (
-            set(response) != {"events", "next_cursor", "snapshot"}
+            set(response) != {"events", "next_cursor", "snapshot", "snapshot_cursor"}
             or type(response["events"]) is not list
         ):
             raise _reader_error(
@@ -559,6 +613,17 @@ class ObserverArchiveClient(ObserverReaderClient):
                 502,
                 "invalid_observer_response",
                 "observer archive returned too many events",
+            )
+        snapshot_cursor = response["snapshot_cursor"]
+        if (
+            type(snapshot_cursor) is not int
+            or not 0 <= snapshot_cursor <= 2**63 - 1
+            or any(record["id"] > snapshot_cursor for record in events)
+        ):
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive returned an invalid snapshot cursor",
             )
         next_cursor = response["next_cursor"]
         valid_legacy_cursor = (
@@ -594,6 +659,7 @@ class ObserverArchiveClient(ObserverReaderClient):
             "events": events,
             "next_cursor": next_cursor,
             "snapshot": snapshot,
+            "snapshot_cursor": snapshot_cursor,
         }
 
     @staticmethod

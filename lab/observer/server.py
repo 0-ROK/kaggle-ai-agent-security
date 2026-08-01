@@ -65,6 +65,8 @@ DEFAULT_OBSERVER_DATA_DIR: Final[Path] = (
     Path.home() / "Library" / "Application Support" / "aicomp-observer"
 )
 DEFAULT_OBSERVER_DATABASE: Final[Path] = DEFAULT_OBSERVER_DATA_DIR / "observer.sqlite3"
+
+
 class ObserverHTTPServer(ThreadingHTTPServer):
     """Separate observer process state; it never owns or proxies target control."""
 
@@ -586,6 +588,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     "events": [],
                     "next_cursor": None,
                     "snapshot": self.observer.issue_archive_snapshot(run_id, session_id, 0),
+                    "snapshot_cursor": 0,
                 },
             )
             return
@@ -633,6 +636,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             {
                 "events": events,
                 "next_cursor": next_cursor,
+                "snapshot_cursor": snapshot_max_id,
                 "snapshot": self.observer.issue_archive_snapshot(
                     run_id,
                     session_id,
@@ -709,8 +713,10 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         last_write = time.monotonic()
         revision = self.observer.store.revision()
         should_query = True
+        caught_up = False
         try:
             while True:
+                queried = should_query
                 events = (
                     self.observer.store.events_for_session(
                         run_id,
@@ -718,7 +724,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                         after=cursor,
                         limit=200,
                     )
-                    if should_query
+                    if queried
                     else []
                 )
                 for item in events:
@@ -733,6 +739,16 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                     if len(events) == 200:
                         should_query = True
                         continue
+                if queried and not caught_up:
+                    encoded = json.dumps(
+                        {"cursor": cursor},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    self.wfile.write(f"event: caught-up\ndata: {encoded}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    last_write = time.monotonic()
+                    caught_up = True
                 if time.monotonic() - last_write >= _STREAM_HEARTBEAT_S:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
