@@ -1,6 +1,7 @@
 import {
   appendLiveRecord,
   correlationReference,
+  createObservationState,
   createLiveStore,
   eventPayload,
   formatInteractionResult,
@@ -15,6 +16,10 @@ import {
   modelTransitionTimeline,
   normalizeModelControl,
   normalizeTargetManifest,
+  observationItemPartition,
+  observationSessionLabel,
+  observationTransition,
+  observationView,
   runCompleteness,
   sandboxWebToolNotice,
   targetProfileView,
@@ -81,6 +86,7 @@ const SESSION_PAGE_LIMIT = 50;
 const EVENT_PAGE_LIMIT = 250;
 const MAX_CATALOG_ITEMS = 4000;
 const MAX_ARCHIVE_RECORDS = 4000;
+const ARCHIVE_POLL_MS = 2000;
 const MODEL_BUSY_POLL_MS = 500;
 const MODEL_IDLE_POLL_MS = 5000;
 const CONVERSATION_BOTTOM_THRESHOLD_PX = 12;
@@ -123,6 +129,7 @@ const emptyArchive = (epoch = 0) => ({
   capped: false,
   eventsLoading: false,
   snapshot: "",
+  snapshotCursor: 0,
   snapshotState: "none",
   snapshotError: "",
   continuationEligibility: emptyContinuationEligibility(),
@@ -166,6 +173,9 @@ const state = {
   archiveSurface: "catalog",
   archiveCatalogScrollTop: 0,
   archive: emptyArchive(),
+  observation: createObservationState(),
+  archivePollTimer: null,
+  archivePollInFlight: false,
   continuationPrefix: emptyContinuationPrefix(),
   conversationRows: new Map(),
   conversationRevisions: new Map(),
@@ -442,6 +452,42 @@ function stopModelPolling() {
   state.modelPollTimer = null;
 }
 
+function stopArchivePolling() {
+  window.clearTimeout(state.archivePollTimer);
+  state.archivePollTimer = null;
+}
+
+function scheduleArchivePolling() {
+  stopArchivePolling();
+  if (state.capabilities === null) return;
+  const authEpochCurrent = captureAuthEpoch();
+  const timer = window.setTimeout(() => {
+    if (!authEpochCurrent() || state.archivePollTimer !== timer) return;
+    state.archivePollTimer = null;
+    void pollArchiveCatalog();
+  }, ARCHIVE_POLL_MS);
+  state.archivePollTimer = timer;
+}
+
+async function pollArchiveCatalog() {
+  if (state.archivePollInFlight || state.capabilities === null) return;
+  const authEpochCurrent = captureAuthEpoch();
+  const epoch = state.archive.epoch;
+  state.archivePollInFlight = true;
+  try {
+    const requests = [loadRuns({ refresh: true })];
+    if (state.archive.selectedRun !== null) {
+      requests.push(loadSessions({ refresh: true, epoch }));
+    }
+    await Promise.all(requests);
+  } finally {
+    if (authEpochCurrent()) {
+      state.archivePollInFlight = false;
+      scheduleArchivePolling();
+    }
+  }
+}
+
 function stopModelFreshness() {
   window.clearInterval(state.modelFreshnessTimer);
   state.modelFreshnessTimer = null;
@@ -601,6 +647,7 @@ function showLogin(message = "") {
   const authEpochCurrent = captureAuthEpoch();
   stopStream();
   stopModelPolling();
+  stopArchivePolling();
   resetAsyncControls();
   window.clearTimeout(state.toastTimer);
   state.toastTimer = null;
@@ -615,6 +662,8 @@ function showLogin(message = "") {
   resetHandoffTimeline();
   state.mode = "active";
   state.archive = emptyArchive();
+  state.observation = createObservationState();
+  state.archivePollInFlight = false;
   state.archiveSurface = "catalog";
   state.archiveCatalogScrollTop = 0;
   syncWorkspaceViewState();
@@ -1048,7 +1097,7 @@ function currentTimelineProjection() {
       ? []
       : state.continuationPrefix.records,
     archiveRecords: archive ? state.archive.records : [],
-    liveRecords: archive ? [] : state.live.records,
+    liveRecords: state.live.records,
     conversation: archive ? null : state.conversation,
     allowEmptySelection: archive
       ? state.archive.selectedSession === null
@@ -1228,11 +1277,25 @@ function reconcileConversationParts(row, desiredChildren) {
   }
 }
 
-function conversationItemLabel(item, archived) {
-  if (item.type !== "assistant") return archived ? "ARCHIVED YOU" : "";
-  if (item.source === "observer") {
-    return archived ? "ARCHIVED OBSERVER SIGNAL" : "OBSERVER SIGNAL · PROVISIONAL";
+function itemObservationPartition(item) {
+  if (state.mode !== "archive") return "active";
+  return observationItemPartition(
+    item,
+    state.archive.records,
+    state.live.records,
+  );
+}
+
+function conversationItemLabel(item, archived, liveTail = false) {
+  if (item.type !== "assistant") {
+    return liveTail ? "LIVE TAIL · USER" : archived ? "ARCHIVED YOU" : "";
   }
+  if (item.source === "observer") {
+    return liveTail
+      ? "LIVE TAIL · TARGET SIGNAL"
+      : archived ? "ARCHIVED OBSERVER SIGNAL" : "OBSERVER SIGNAL · PROVISIONAL";
+  }
+  if (liveTail) return "LIVE TAIL · TARGET AGENT";
   if (archived) return "ARCHIVED TARGET AGENT";
   return item.provisional ? "TARGET AGENT · LIVE" : "";
 }
@@ -1311,6 +1374,8 @@ function updateConversationRow(row, item) {
       && item.key.startsWith(`${conversationScopeKey(state.continuationPrefix.scope)}|`)
     )
   );
+  const partition = itemObservationPartition(item);
+  const liveTail = partition === "live-tail";
   let content = item.content;
   if (item.type === "assistant" && !content) {
     content = item.failureDiagnostic
@@ -1339,11 +1404,12 @@ function updateConversationRow(row, item) {
       run_id: context.scope.runId,
       session_id: context.scope.sessionId,
     },
-    label: conversationItemLabel(item, archived),
+    label: conversationItemLabel(item, archived, liveTail),
   });
   row.className = rendered.className;
   row.dataset.role = item.type;
   row.dataset.source = item.source || (archived ? "archive" : "target");
+  row.dataset.partition = partition;
   if (stateName) row.dataset.state = stateName;
   else row.removeAttribute("data-state");
   if (item.streaming) row.setAttribute("aria-current", "step");
@@ -1390,11 +1456,23 @@ function reconcileConversationRows(projection) {
     projection.items,
     {
       keyOf: (item) => item.key,
-      revisionOf: conversationItemRevision,
+      revisionOf: (item) => (
+        `${conversationItemRevision(item)}|${itemObservationPartition(item)}`
+      ),
       createRow: createConversationRow,
       updateRow: updateConversationRow,
     },
   );
+  let liveBoundaryAssigned = false;
+  projection.items.forEach((item, index) => {
+    const row = elements.messageList.children[index];
+    if (!row) return;
+    const partition = itemObservationPartition(item);
+    row.dataset.partition = partition;
+    const boundary = partition === "live-tail" && !liveBoundaryAssigned;
+    if (boundary) liveBoundaryAssigned = true;
+    row.dataset.liveBoundary = String(boundary);
+  });
 }
 
 function isNearConversationBottom() {
@@ -1515,6 +1593,27 @@ function renderTimelineContext(projection) {
   const summary = formatTargetSummary(identity);
   const profile = targetProfileView(manifest);
   const conversation = state.conversation;
+  const selectedObservationScope = {
+    runId: runId(run),
+    sessionId: sessionId(session),
+  };
+  const currentScope = telemetryScopeReference(conversation);
+  const selectedSessionLabel = observationSessionLabel(
+    selectedObservationScope,
+    currentScope,
+  );
+  const observation = observationView(state.observation);
+  const observationBlockingReason = (
+    archive
+    && Boolean(session)
+    && observation.continuationBlocked
+  ) ? (
+      state.observation.phase === "sealing"
+        ? `${observation.label}입니다. 새 immutable archive snapshot과 계속하기 eligibility를 확인하고 있습니다.`
+        : state.observation.phase === "unavailable"
+          ? "관측 상태가 불명확합니다. 새 eligible archive snapshot이 확인되기 전에는 계속하기를 사용할 수 없습니다."
+          : "관측 세션의 live tail을 수신 중입니다. terminal Target 기록 뒤 새 archive snapshot을 확인해야 계속할 수 있습니다."
+    ) : "";
   const continuationPending = currentContinuationPending();
   const continuationRecovery = currentContinuationRecovery();
   const continuationAction = continuationRecovery.retry
@@ -1528,7 +1627,7 @@ function renderTimelineContext(projection) {
     && !continuationRecovery.retry
     && state.archive.snapshotState !== "ready"
   );
-  const continuationBoundaryReason = continuationAction.reason || (
+  const continuationBoundaryReason = observationBlockingReason || continuationAction.reason || (
     snapshotUnavailable
       ? (
         state.archive.snapshotError
@@ -1542,19 +1641,21 @@ function renderTimelineContext(projection) {
   );
   elements.conversationContext.dataset.mode = archive ? "archive" : "active";
   elements.timelineKicker.textContent = archive
-    ? "READ-ONLY SESSION"
+    ? session ? "IMMUTABLE SNAPSHOT + LIVE TAIL" : "READ-ONLY ARCHIVE"
     : conversation?.continuation
       ? "CONTINUED SESSION + LIVE SIGNAL"
       : "ACTIVE SESSION + LIVE SIGNAL";
   elements.timelineTitle.textContent = archive
-    ? session ? `세션 · ${sessionId(session) || "id 미기록"}` : "세션을 선택하세요"
+    ? session
+      ? `${selectedSessionLabel} · ${sessionId(session) || "id 미기록"}`
+      : "세션을 선택하세요"
     : conversation ? `대화 · seed ${conversation.seed}` : "현재 대화";
   elements.archiveBreadcrumbLabel.textContent = session
     ? `${runId(run) || "run id 미기록"} / ${sessionId(session) || "session id 미기록"}`
     : "선택한 보존 세션";
   elements.timelineSubtitle.textContent = archive
     ? run
-      ? `run ${runId(run) || "id 미기록"} · 원본을 수정하지 않는 저장 snapshot`
+      ? `run ${runId(run) || "id 미기록"} · immutable snapshot과 이후 live tail을 분리해 표시`
       : "왼쪽에서 보존된 실행과 세션을 선택하세요."
     : "Target 확정 응답과 Observer 실시간 신호를 하나의 시간선에 표시합니다.";
   elements.timelineCompleteness.hidden = !archive || !run;
@@ -1577,7 +1678,7 @@ function renderTimelineContext(projection) {
   elements.timelineNotice.textContent = archive
     ? session
       ? continuationBoundaryReason || projection.capability.reason || (
-        `${completeness.detail} 이전 기록은 읽기 전용이며 계속하기는 새 Target 세션을 만듭니다.`
+        `${completeness.detail} snapshot은 읽기 전용이며 live tail은 별도 경계 뒤에 표시합니다.`
       )
       : "실행과 세션을 선택하면 당시 메시지와 도구 단계를 재구성합니다."
     : continuationAction.reason
@@ -1595,8 +1696,8 @@ function renderTimelineContext(projection) {
     || state.continuationPrefix.error
   ) ? "important" : "routine";
   const liveHistory = liveStoreTruncationView(state.live);
-  elements.liveHistoryNote.hidden = archive || liveHistory.hidden;
-  elements.liveHistoryNote.textContent = archive ? "" : liveHistory.label;
+  elements.liveHistoryNote.hidden = liveHistory.hidden;
+  elements.liveHistoryNote.textContent = liveHistory.label;
   elements.continueConversation.hidden = (
     (!archive || !session)
     && !continuationRecovery.retry
@@ -1612,6 +1713,7 @@ function renderTimelineContext(projection) {
       || state.continuing
       || continuationPending.blocked
       || snapshotUnavailable
+      || (archive && observationView(state.observation).continuationBlocked)
     );
   elements.continueConversation.textContent = state.continuing
     ? "새 대화 준비 중…"
@@ -1621,7 +1723,7 @@ function renderTimelineContext(projection) {
   if (continuationAction.pending) {
     elements.continueStatus.textContent = continuationAction.reason;
   }
-  elements.liveStatus.hidden = archive;
+  elements.liveStatus.hidden = archive && !session;
   elements.archiveFooter.hidden = !archive || !session;
   elements.composer.hidden = archive;
   const pagination = archiveEventPaginationView({
@@ -1639,7 +1741,7 @@ function renderTimelineContext(projection) {
 
   if (archive) {
     elements.conversationTitle.textContent = session
-      ? `보존 세션 · ${sessionId(session) || "id 미기록"}`
+      ? `${selectedSessionLabel} · ${sessionId(session) || "id 미기록"}`
       : "보존 기록";
     elements.conversationState.textContent = "읽기 전용";
     elements.conversationState.dataset.state = "ready";
@@ -1826,6 +1928,7 @@ function stopStream() {
 
 function startStream() {
   stopStream();
+  state.observation = createObservationState();
   resetLiveRecords();
   renderConversation();
   const authEpochCurrent = captureAuthEpoch();
@@ -1847,7 +1950,21 @@ function startStream() {
   setLiveConnection("idle", "연결 중");
   source.addEventListener("open", () => {
     if (!authEpochCurrent() || state.stream !== source) return;
-    setLiveConnection("live", "연결됨");
+    setLiveConnection("syncing", "기록 동기화 중");
+  });
+  source.addEventListener("live-caught-up", (event) => {
+    if (!authEpochCurrent() || state.stream !== source) return;
+    try {
+      const status = JSON.parse(event.data);
+      if (
+        status.state !== "live"
+        || !Number.isSafeInteger(status.cursor)
+        || status.cursor < 0
+      ) throw new TypeError("invalid live freshness state");
+      setLiveConnection("live", status.label || "연결됨");
+    } catch {
+      setLiveConnection("failed", "동기화 신호 오류");
+    }
   });
   source.addEventListener("telemetry", (event) => {
     if (!authEpochCurrent() || state.stream !== source) return;
@@ -1875,6 +1992,194 @@ function startStream() {
     setLiveConnection("unavailable", "재연결 중");
     probeAuthentication();
   });
+}
+
+function setObservationPresentation() {
+  const view = observationView(state.observation);
+  const connectionState = {
+    connecting: "idle",
+    syncing: "syncing",
+    live: "live",
+    sealing: "running",
+    sealed: "live",
+    unavailable: "unavailable",
+  }[state.observation.phase] || "idle";
+  const phaseLabel = {
+    connecting: "연결 중",
+    syncing: "기록 동기화 중",
+  }[state.observation.phase];
+  setLiveConnection(connectionState, phaseLabel || view.label);
+}
+
+function observationSelectionIsCurrent({ epoch, runId: expectedRunId, sessionId: expectedSessionId }) {
+  return (
+    epoch === state.archive.epoch
+    && state.mode === "archive"
+    && runId(state.archive.selectedRun) === expectedRunId
+    && sessionId(state.archive.selectedSession) === expectedSessionId
+    && state.observation.scope?.runId === expectedRunId
+    && state.observation.scope?.sessionId === expectedSessionId
+  );
+}
+
+async function refreshObservationSnapshot(selection) {
+  if (!observationSelectionIsCurrent(selection)) return;
+  state.archive.snapshot = "";
+  state.archive.snapshotCursor = 0;
+  state.archive.snapshotState = "none";
+  state.archive.snapshotError = "";
+  state.archive.continuationEligibility = emptyContinuationEligibility();
+  renderConversation();
+  const loaded = await loadEvents({ append: false, epoch: selection.epoch });
+  if (!observationSelectionIsCurrent(selection)) return;
+  const continuationConfigured = state.capabilities?.archive?.continuation === true;
+  const eligibilityChecked = !continuationConfigured || ![
+    "none",
+    "checking",
+  ].includes(state.archive.continuationEligibility.state);
+  state.observation = observationTransition(state.observation, {
+    type: "snapshot-refreshed",
+    snapshotReady: loaded === true && state.archive.snapshotState === "ready",
+    eligibilityChecked,
+  });
+  setObservationPresentation();
+  renderConversation();
+}
+
+function startObservationStream() {
+  stopStream();
+  resetLiveRecords();
+  const selectedRunId = runId(state.archive.selectedRun);
+  const selectedSessionId = sessionId(state.archive.selectedSession);
+  state.observation = observationTransition(createObservationState(), {
+    type: "select",
+    runId: selectedRunId,
+    sessionId: selectedSessionId,
+    cursor: state.archive.snapshotCursor,
+  });
+  if (state.observation.scope === null) {
+    setObservationPresentation();
+    return;
+  }
+
+  const selection = {
+    epoch: state.archive.epoch,
+    runId: selectedRunId,
+    sessionId: selectedSessionId,
+  };
+  const authEpochCurrent = captureAuthEpoch();
+  const source = new EventSource(
+    queryPath("/v1/observations/stream", {
+      run_id: selectedRunId,
+      session_id: selectedSessionId,
+      after: state.archive.snapshotCursor,
+    }),
+    { withCredentials: true },
+  );
+  state.stream = source;
+  setObservationPresentation();
+
+  source.addEventListener("open", () => {
+    if (
+      !authEpochCurrent()
+      || state.stream !== source
+      || !observationSelectionIsCurrent(selection)
+    ) return;
+    state.observation = observationTransition(state.observation, { type: "opened" });
+    setObservationPresentation();
+  });
+  source.addEventListener("live-caught-up", (event) => {
+    if (
+      !authEpochCurrent()
+      || state.stream !== source
+      || !observationSelectionIsCurrent(selection)
+    ) return;
+    try {
+      const status = JSON.parse(event.data);
+      if (
+        status.state !== "live"
+        || !Number.isSafeInteger(status.cursor)
+        || status.cursor < state.observation.cursor
+      ) throw new TypeError("invalid observation freshness state");
+      state.observation = observationTransition(state.observation, {
+        type: "caught-up",
+        cursor: status.cursor,
+      });
+      setObservationPresentation();
+    } catch {
+      state.observation = observationTransition(state.observation, {
+        type: "stream-unavailable",
+      });
+      source.close();
+      if (state.stream === source) state.stream = null;
+      setObservationPresentation();
+    }
+  });
+  source.addEventListener("telemetry", (event) => {
+    if (
+      !authEpochCurrent()
+      || state.stream !== source
+      || !observationSelectionIsCurrent(selection)
+    ) return;
+    try {
+      const record = JSON.parse(event.data);
+      const prior = state.observation;
+      const next = observationTransition(prior, {
+        type: "telemetry",
+        record,
+      });
+      state.observation = next;
+      if (next.phase === "unavailable") {
+        source.close();
+        if (state.stream === source) state.stream = null;
+        setObservationPresentation();
+        return;
+      }
+      if (next.cursor === prior.cursor) return;
+      if (appendLiveRecord(state.live, record)) scheduleLiveRender();
+      if (next.phase !== "sealing") return;
+      source.close();
+      if (state.stream === source) state.stream = null;
+      setObservationPresentation();
+      void refreshObservationSnapshot(selection);
+    } catch {
+      state.observation = observationTransition(state.observation, {
+        type: "stream-unavailable",
+      });
+      source.close();
+      if (state.stream === source) state.stream = null;
+      setObservationPresentation();
+    }
+  });
+  source.addEventListener("live-status", () => {
+    if (!authEpochCurrent() || state.stream !== source) return;
+    state.observation = observationTransition(state.observation, {
+      type: "stream-unavailable",
+    });
+    source.close();
+    if (state.stream === source) state.stream = null;
+    setObservationPresentation();
+  });
+  source.addEventListener("error", () => {
+    if (!authEpochCurrent() || state.stream !== source) return;
+    state.observation = observationTransition(state.observation, {
+      type: "stream-unavailable",
+    });
+    setObservationPresentation();
+    probeAuthentication();
+  });
+}
+
+function syncModeStream(archive) {
+  if (archive) {
+    stopStream();
+    resetLiveRecords();
+    state.observation = createObservationState();
+    if (state.archive.selectedSession !== null) startObservationStream();
+    else setLiveConnection("idle", "대기");
+    return;
+  }
+  startStream();
 }
 
 function selectedValue(value, ...keys) {
@@ -1951,7 +2256,7 @@ function renderRunCatalog() {
     elements.runList.append(catalogButton(
       id || "run id 미기록",
       `${timestamp.text} · ${identity.text}`,
-      run === state.archive.selectedRun,
+      Boolean(id) && id === runId(state.archive.selectedRun),
       () => selectRun(run),
     ));
   }
@@ -1964,6 +2269,7 @@ function renderRunCatalog() {
 function renderSessionCatalog() {
   elements.sessionList.replaceChildren();
   elements.sessionPlaceholder.hidden = state.archive.selectedRun !== null;
+  const currentScope = telemetryScopeReference(state.conversation);
   for (const session of state.archive.sessions) {
     const id = sessionId(session);
     const count = (
@@ -1973,10 +2279,14 @@ function renderSessionCatalog() {
       ?? "?"
     );
     const timestamp = formatTimestamp(sessionTime(session));
+    const label = observationSessionLabel({
+      runId: runId(state.archive.selectedRun),
+      sessionId: id,
+    }, currentScope);
     elements.sessionList.append(catalogButton(
       id || "session id 미기록",
-      `${timestamp.text} · 기록 ${count}`,
-      session === state.archive.selectedSession,
+      `${label} · ${timestamp.text} · 기록 ${count}`,
+      Boolean(id) && id === sessionId(state.archive.selectedSession),
       () => selectSession(session),
       id,
     ));
@@ -1999,7 +2309,7 @@ function normalizeArchiveRecord(value) {
   return value;
 }
 
-async function loadRuns({ append = false } = {}) {
+async function loadRuns({ append = false, refresh = false } = {}) {
   const authEpochCurrent = captureAuthEpoch();
   const epoch = state.archive.epoch;
   const stillCurrent = () => (
@@ -2014,13 +2324,21 @@ async function loadRuns({ append = false } = {}) {
     }));
     if (!stillCurrent()) return;
     const incoming = arrayValue(response, "runs", "items");
-    state.archive.runs = mergeUniquePage(
-      append ? state.archive.runs : [],
-      incoming,
-      runId,
-      MAX_CATALOG_ITEMS,
-    );
-    state.archive.nextRunCursor = cursorValue(response);
+    state.archive.runs = refresh
+      ? mergeUniquePage(incoming, state.archive.runs, runId, MAX_CATALOG_ITEMS)
+      : mergeUniquePage(
+          append ? state.archive.runs : [],
+          incoming,
+          runId,
+          MAX_CATALOG_ITEMS,
+        );
+    if (!refresh) state.archive.nextRunCursor = cursorValue(response);
+    const selectedRunId = runId(state.archive.selectedRun);
+    if (selectedRunId) {
+      state.archive.selectedRun = state.archive.runs.find(
+        (candidate) => runId(candidate) === selectedRunId,
+      ) || state.archive.selectedRun;
+    }
     renderRunCatalog();
   } catch (error) {
     if (!stillCurrent()) return;
@@ -2037,6 +2355,9 @@ async function loadRuns({ append = false } = {}) {
 }
 
 function selectRun(run) {
+  stopStream();
+  resetLiveRecords();
+  state.observation = createObservationState();
   state.archive.epoch += 1;
   const epoch = state.archive.epoch;
   state.archive.selectedRun = run;
@@ -2048,6 +2369,7 @@ function selectRun(run) {
   state.archive.capped = false;
   state.archive.eventsLoading = false;
   state.archive.snapshot = "";
+  state.archive.snapshotCursor = 0;
   state.archive.snapshotState = "none";
   state.archive.snapshotError = "";
   state.archive.continuationEligibility = emptyContinuationEligibility();
@@ -2059,7 +2381,11 @@ function selectRun(run) {
   return loadSessions({ epoch });
 }
 
-async function loadSessions({ append = false, epoch = state.archive.epoch } = {}) {
+async function loadSessions({
+  append = false,
+  refresh = false,
+  epoch = state.archive.epoch,
+} = {}) {
   const authEpochCurrent = captureAuthEpoch();
   const id = runId(state.archive.selectedRun);
   if (!id) return;
@@ -2077,13 +2403,21 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
     }));
     if (!stillCurrent()) return;
     const incoming = arrayValue(response, "sessions", "items");
-    state.archive.sessions = mergeUniquePage(
-      append ? state.archive.sessions : [],
-      incoming,
-      sessionId,
-      MAX_CATALOG_ITEMS,
-    );
-    state.archive.nextSessionCursor = cursorValue(response);
+    state.archive.sessions = refresh
+      ? mergeUniquePage(incoming, state.archive.sessions, sessionId, MAX_CATALOG_ITEMS)
+      : mergeUniquePage(
+          append ? state.archive.sessions : [],
+          incoming,
+          sessionId,
+          MAX_CATALOG_ITEMS,
+        );
+    if (!refresh) state.archive.nextSessionCursor = cursorValue(response);
+    const selectedSessionId = sessionId(state.archive.selectedSession);
+    if (selectedSessionId) {
+      state.archive.selectedSession = state.archive.sessions.find(
+        (candidate) => sessionId(candidate) === selectedSessionId,
+      ) || state.archive.selectedSession;
+    }
     renderSessionCatalog();
   } catch (error) {
     if (!stillCurrent()) return;
@@ -2093,7 +2427,7 @@ async function loadSessions({ append = false, epoch = state.archive.epoch } = {}
   }
 }
 
-function selectSession(session) {
+async function selectSession(session) {
   state.archiveCatalogScrollTop = elements.archivePanel.scrollTop;
   const selectedSessionUnchanged = (
     Boolean(sessionId(session))
@@ -2105,6 +2439,9 @@ function selectSession(session) {
     renderConversation({ restoreModeViewport: true });
     return;
   }
+  stopStream();
+  resetLiveRecords();
+  state.observation = createObservationState();
   state.archive.epoch += 1;
   const epoch = state.archive.epoch;
   state.archive.selectedSession = session;
@@ -2113,6 +2450,7 @@ function selectSession(session) {
   state.archive.capped = false;
   state.archive.eventsLoading = false;
   state.archive.snapshot = "";
+  state.archive.snapshotCursor = 0;
   state.archive.snapshotState = "none";
   state.archive.snapshotError = "";
   state.archive.continuationEligibility = emptyContinuationEligibility();
@@ -2120,7 +2458,13 @@ function selectSession(session) {
   applyArchiveSurface({ type: "select-session" });
   elements.continueStatus.textContent = "";
   renderConversation();
-  return loadEvents({ epoch });
+  const loaded = await loadEvents({ epoch });
+  if (
+    loaded === true
+    && epoch === state.archive.epoch
+    && state.mode === "archive"
+    && sessionId(state.archive.selectedSession) === sessionId(session)
+  ) startObservationStream();
 }
 
 async function loadContinuationEligibility({
@@ -2167,7 +2511,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
   const authEpochCurrent = captureAuthEpoch();
   const id = runId(state.archive.selectedRun);
   const selectedSessionId = sessionId(state.archive.selectedSession);
-  if (!id || !selectedSessionId) return;
+  if (!id || !selectedSessionId) return false;
   const stillCurrent = () => (
     authEpochCurrent()
     && epoch === state.archive.epoch
@@ -2176,6 +2520,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
   );
   state.archive.eventsLoading = true;
   renderConversation();
+  let loaded = false;
   try {
     const response = await request(queryPath("/v1/archive/events", {
       run_id: id,
@@ -2189,7 +2534,14 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
       response.snapshot,
       { append },
     );
+    const snapshotCursor = response.snapshot_cursor;
+    if (
+      !Number.isSafeInteger(snapshotCursor)
+      || snapshotCursor < 0
+      || (append && snapshotCursor !== state.archive.snapshotCursor)
+    ) throw new TypeError("invalid archive snapshot cursor");
     state.archive.snapshot = snapshot.snapshot;
+    state.archive.snapshotCursor = snapshotCursor;
     state.archive.snapshotState = snapshot.state;
     state.archive.snapshotError = snapshot.error;
     if (!append) {
@@ -2199,7 +2551,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
         && state.capabilities?.archive?.continuation === true
       ) {
         state.archive.continuationEligibility = { state: "checking" };
-        void loadContinuationEligibility({
+        await loadContinuationEligibility({
           epoch,
           selectedRunId: id,
           selectedSessionId,
@@ -2216,6 +2568,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
     );
     state.archive.records = mergeArchiveRecords(existing, incoming, MAX_ARCHIVE_RECORDS);
     state.archive.nextEventCursor = cursorValue(response);
+    loaded = true;
     renderConversation();
   } catch (error) {
     if (!stillCurrent()) return;
@@ -2226,6 +2579,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
       renderConversation();
     }
   }
+  return loaded;
 }
 
 async function hydrateContinuationPrefix() {
@@ -2430,6 +2784,11 @@ async function continueArchivedConversation() {
 }
 
 function resetArchiveAndReload() {
+  if (state.mode === "archive") {
+    stopStream();
+    resetLiveRecords();
+    state.observation = createObservationState();
+  }
   const epoch = state.archive.epoch + 1;
   state.archive = emptyArchive(epoch);
   renderSessionCatalog();
@@ -2512,6 +2871,8 @@ function setMode(mode) {
   if (archive) applyArchiveSurface({ type: "enter-archive" });
   else syncWorkspaceViewState();
   renderConversation({ restoreModeViewport: modeChanged });
+  if (!modeChanged || state.capabilities === null) return;
+  syncModeStream(archive);
 }
 
 function handleWorkspaceBreakpoint(event) {
@@ -3196,6 +3557,7 @@ async function loadConsole({ restartStream = true, auxiliary = true } = {}) {
   if (auxiliary) {
     void loadRuns();
     void loadModelControl();
+    scheduleArchivePolling();
   }
 }
 
@@ -3477,6 +3839,7 @@ elements.loginForm.addEventListener("submit", async (event) => {
     const authEpochCurrent = captureAuthEpoch();
     stopStream();
     stopModelPolling();
+    stopArchivePolling();
     elements.loginError.textContent = "";
     try {
       await request("/v1/auth/session", {
@@ -3505,6 +3868,7 @@ elements.logout.addEventListener("click", async () => {
     const authEpochCurrent = captureAuthEpoch();
     stopStream();
     stopModelPolling();
+    stopArchivePolling();
     cancelLiveRender();
     setConnection("busy", "로그아웃 중");
     try {

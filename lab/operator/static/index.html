@@ -123,11 +123,11 @@
 
         <div class="workbench" id="workbench" data-mode="active"
              data-archive-surface="catalog">
-          <aside class="archive-panel" id="archive-panel" aria-label="보존된 실행과 세션">
+          <aside class="archive-panel" id="archive-panel" aria-label="보존된 실행과 관측 세션">
             <header class="archive-heading">
               <div>
-                <p class="kicker">PERSISTED ARCHIVE</p>
-                <h2>실행 기록</h2>
+                <p class="kicker">OBSERVED SESSION CATALOG</p>
+                <h2>실행·관측 세션</h2>
               </div>
               <button class="icon-button" id="refresh-archive" type="button"
                       aria-label="보존 기록 새로고침">↻</button>
@@ -145,7 +145,7 @@
             <section class="catalog-section session-catalog" aria-labelledby="sessions-heading">
               <h3 id="sessions-heading" tabindex="-1">SESSIONS</h3>
               <p class="catalog-placeholder" id="session-placeholder">
-                실행을 선택하면 분리된 세션 목록이 열립니다.
+                실행을 선택하면 분리된 관측 세션 목록이 열립니다.
               </p>
               <ol class="catalog-list" id="session-list"></ol>
               <button class="catalog-more" id="load-more-sessions" type="button" hidden>
@@ -165,7 +165,7 @@
                 <p class="kicker" id="timeline-kicker">ACTIVE SESSION + LIVE SIGNAL</p>
                 <h2 id="timeline-title" tabindex="-1">현재 대화</h2>
                 <p id="timeline-subtitle">
-                  Target의 확정 응답과 Observer의 실시간 신호를 한 흐름으로 표시합니다.
+                  immutable snapshot과 이후 live tail을 별도 경계로 표시합니다.
                 </p>
               </div>
               <div class="conversation-context-actions">

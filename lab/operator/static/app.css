@@ -1278,6 +1278,31 @@ label {
   justify-self: start;
 }
 
+.message[data-partition="live-tail"] {
+  position: relative;
+}
+
+.message[data-partition="live-tail"] .message-bubble {
+  box-shadow: 0 0 0 2px rgb(30 113 124 / 8%);
+}
+
+.message[data-live-boundary="true"] {
+  margin-top: 32px;
+}
+
+.message[data-live-boundary="true"]::before {
+  border-bottom: 1px solid #8fb5ba;
+  border-top: 1px solid #8fb5ba;
+  color: #165761;
+  content: "LIVE TAIL · 관측 세션";
+  font: 700 11px/1.5 var(--mono);
+  letter-spacing: 0.08em;
+  margin-bottom: 14px;
+  padding: 9px 0;
+  text-align: center;
+  width: min(82vw, 850px);
+}
+
 .message-label {
   color: var(--ink-soft);
   font-family: var(--mono);

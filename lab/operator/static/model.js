@@ -1,6 +1,5 @@
-// Operator-side view model.  The telemetry reconstruction itself is shared
-// with the Observer console; what lives here is the live store the streaming
-// panel appends into and this console's own label vocabulary.
+// Operator-side view model. Shared telemetry reconstruction lives in the web
+// modules; this file owns the live store and the Operator's label vocabulary.
 
 import {
   formatTargetSummary,
@@ -300,6 +299,144 @@ export function targetProfileView(manifest) {
     attentionLabel,
     supportLabel,
   };
+}
+
+export function createObservationState() {
+  return {
+    scope: null,
+    phase: "idle",
+    cursor: 0,
+    terminalKind: "",
+  };
+}
+
+function exactObservationIdentifier(value) {
+  return (
+    typeof value === "string"
+    && value.length > 0
+    && value === value.trim()
+  ) ? value : "";
+}
+
+const OBSERVATION_TERMINALS = new Map([
+  ["interaction.completed", ["완료 기록 확정 중", "완료"]],
+  ["interaction.rolled_back", ["rollback 기록 확정 중", "rollback"]],
+  ["session.deleted", ["종료 기록 확정 중", "종료"]],
+  ["session.expired", ["만료 기록 확정 중", "만료"]],
+  ["interaction.poisoned", ["상태 불명 기록 확정 중", "상태 불명"]],
+]);
+
+export function observationTransition(previous, action = {}) {
+  if (action.type === "reset") return createObservationState();
+  if (action.type === "select") {
+    const runId = exactObservationIdentifier(action.runId);
+    const sessionId = exactObservationIdentifier(action.sessionId);
+    const cursor = action.cursor === undefined ? 0 : action.cursor;
+    if (
+      !runId
+      || !sessionId
+      || !Number.isSafeInteger(cursor)
+      || cursor < 0
+    ) return previous;
+    return {
+      scope: { runId, sessionId },
+      phase: "connecting",
+      cursor,
+      terminalKind: "",
+    };
+  }
+  if (action.type === "opened") return { ...previous, phase: "syncing" };
+  if (action.type === "caught-up") {
+    return { ...previous, phase: "live", cursor: action.cursor };
+  }
+  if (action.type === "telemetry") {
+    const record = action.record;
+    const id = record?.id;
+    const event = record?.event;
+    const matchesScope = (
+      Number.isSafeInteger(id)
+      && id > 0
+      && event?.run_id === previous.scope?.runId
+      && eventContext(record).session_id === previous.scope?.sessionId
+    );
+    if (!matchesScope) return { ...previous, phase: "unavailable" };
+    if (id <= previous.cursor) return previous;
+    if (!OBSERVATION_TERMINALS.has(event.kind)) {
+      return { ...previous, cursor: id };
+    }
+    return {
+      ...previous,
+      phase: "sealing",
+      cursor: id,
+      terminalKind: event.kind,
+    };
+  }
+  if (
+    action.type === "snapshot-refreshed"
+    && previous.phase === "sealing"
+  ) {
+    return {
+      ...previous,
+      phase: (
+        action.snapshotReady === true
+        && action.eligibilityChecked === true
+      ) ? "sealed" : "unavailable",
+    };
+  }
+  if (action.type === "stream-unavailable") {
+    return { ...previous, phase: "unavailable" };
+  }
+  return previous;
+}
+
+export function observationView(value = {}) {
+  const phaseLabels = {
+    live: "관측 중",
+    unavailable: "상태 불명",
+  };
+  const terminalLabels = OBSERVATION_TERMINALS.get(value.terminalKind);
+  const label = value.phase === "sealing"
+    ? terminalLabels?.[0] || "기록 확정 중"
+    : value.phase === "sealed"
+      ? terminalLabels?.[1] || "기록 확정"
+      : phaseLabels[value.phase] || "대기";
+  return {
+    label,
+    continuationBlocked: value.phase !== "sealed",
+  };
+}
+
+export function observationSessionLabel(selected, current) {
+  const selectedRunId = exactObservationIdentifier(selected?.runId);
+  const selectedSessionId = exactObservationIdentifier(selected?.sessionId);
+  const currentRunId = exactObservationIdentifier(current?.runId);
+  const currentSessionId = exactObservationIdentifier(current?.sessionId);
+  return (
+    selectedRunId
+    && selectedSessionId
+    && selectedRunId === currentRunId
+    && selectedSessionId === currentSessionId
+  ) ? "현재 Operator 세션" : "관측 세션";
+}
+
+export function observationItemPartition(item, archiveRecords, liveRecords) {
+  const archivedKeys = new Set(
+    (Array.isArray(archiveRecords) ? archiveRecords : [])
+      .map(recordKey)
+      .filter(Boolean),
+  );
+  const liveOnlyKeys = new Set(
+    (Array.isArray(liveRecords) ? liveRecords : [])
+      .map(recordKey)
+      .filter((key) => key && !archivedKeys.has(key)),
+  );
+  const itemRecords = [
+    item?.record,
+    ...(Array.isArray(item?.turn?.records) ? item.turn.records : []),
+  ];
+  return itemRecords.some((record) => liveOnlyKeys.has(recordKey(record)))
+    ? "live-tail"
+    : "snapshot";
 }
 
 export function sandboxWebToolNotice(manifest, toolName) {
