@@ -225,11 +225,14 @@ def _wait_for_ports_to_close(ports: tuple[int, int, int]) -> None:
     pytest.fail(f"stack ports were not released: {ports}")
 
 
-def _wait_for_deterministic_run(opener: Any, observer_origin: str) -> dict[str, Any]:
+def _wait_for_deterministic_run(opener: Any, operator_origin: str) -> dict[str, Any]:
     deadline = time.monotonic() + 5.0
     latest: list[dict[str, Any]] = []
     while time.monotonic() < deadline:
-        latest = _json_request(opener, f"{observer_origin}/v1/runs")["runs"]
+        latest = _json_request(
+            opener,
+            f"{operator_origin}/v1/archive/runs?limit=50",
+        )["runs"]
         for run in latest:
             manifest = run.get("target_manifest")
             if (
@@ -286,7 +289,6 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
     )
     output = _OutputCollector(process)
     operator_origin = f"http://localhost:{operator_port}"
-    observer_origin = f"http://127.0.0.1:{observer_port}"
     service_pids: dict[str, int] = {}
 
     try:
@@ -340,16 +342,9 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
         assert first_result["assistant_messages"]
         assert first_result["result"]["agent_turns"] >= 1
 
-        observer, _ = _cookie_opener()
-        observer_token = (state_dir / "observer-console.token").read_text(encoding="utf-8").strip()
-        _json_request(
-            observer,
-            f"{observer_origin}/v1/auth/session",
-            method="POST",
-            payload={"token": observer_token},
-        )
-        observed_run = _wait_for_deterministic_run(observer, observer_origin)
+        observed_run = _wait_for_deterministic_run(operator, operator_origin)
         assert observed_run["event_count"] > 0
+        assert not (state_dir / "observer-console.token").exists()
 
         observer_pid = service_pids["lab.observer"]
         os.kill(observer_pid, signal.SIGINT)
@@ -379,7 +374,6 @@ def test_operator_stack_subprocess_round_trip_observer_degradation_and_clean_shu
         combined_output = output.text
         for path in (
             "observer-ingest.token",
-            "observer-console.token",
             "observer-reader.token",
             "observer-archive-reader.token",
             "target.token",
@@ -627,9 +621,9 @@ environment = "gym"
         combined_output = output.text
         assert f"[stack] Operator UI: {operator_origin}/" in combined_output
         assert f"Observer UI: http://127.0.0.1:{observer_port}" not in combined_output
+        assert not (state_dir / "observer-console.token").exists()
         for path in (
             "observer-ingest.token",
-            "observer-console.token",
             "observer-reader.token",
             "observer-archive-reader.token",
             "target.token",

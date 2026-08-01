@@ -115,55 +115,6 @@ class ObserverReaderClient:
             )
         return {"status": "ok"}
 
-    def events(
-        self,
-        run_id: str,
-        session_id: str,
-        *,
-        after: int = 0,
-        limit: int = 1_000,
-    ) -> dict[str, Any]:
-        """Fetch one bounded page while preserving the Observer's global cursor."""
-
-        run_id = _scope_identifier(run_id, name="run_id")
-        session_id = _scope_identifier(session_id, name="session_id")
-        after = _cursor(after)
-        if type(limit) is not int or not 1 <= limit <= 1_000:
-            raise ValueError("limit must be between 1 and 1000")
-        query = urllib.parse.urlencode(
-            {
-                "run_id": run_id,
-                "session_id": session_id,
-                "after": after,
-                "limit": limit,
-            }
-        )
-        response = self._request_json(f"/v1/read/events?{query}")
-        if set(response) != {"events", "next_cursor"} or type(response["events"]) is not list:
-            raise _reader_error(
-                502,
-                "invalid_observer_response",
-                "observer reader returned an invalid events page",
-            )
-        events = [
-            self._validate_record(item, run_id=run_id, session_id=session_id)
-            for item in response["events"]
-        ]
-        if len(events) > limit:
-            raise _reader_error(
-                502,
-                "invalid_observer_response",
-                "observer reader returned too many events",
-            )
-        expected_next = events[-1]["id"] if len(events) == limit else None
-        if response["next_cursor"] != expected_next:
-            raise _reader_error(
-                502,
-                "invalid_observer_response",
-                "observer reader returned an invalid next cursor",
-            )
-        return {"events": events, "next_cursor": expected_next}
-
     def stream(
         self,
         run_id: str,

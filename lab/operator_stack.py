@@ -83,7 +83,6 @@ _MANAGED_CONFIG_MARKER: Final[str] = (
 )
 _TOKEN_FILE_NAMES: Final[tuple[tuple[str, str], ...]] = (
     ("observer_ingest", "observer-ingest.token"),
-    ("observer_console", "observer-console.token"),
     ("observer_reader", "observer-reader.token"),
     ("observer_archive_reader", "observer-archive-reader.token"),
     ("target", "target.token"),
@@ -248,7 +247,6 @@ class StackPaths:
     lock: Path
     database: Path
     observer_ingest_token: Path
-    observer_console_token: Path
     observer_reader_token: Path
     observer_archive_reader_token: Path
     target_token: Path
@@ -262,7 +260,6 @@ class StackPaths:
             lock=state_dir / "stack.lock",
             database=state_dir / "observer.sqlite3",
             observer_ingest_token=state_dir / "observer-ingest.token",
-            observer_console_token=state_dir / "observer-console.token",
             observer_reader_token=state_dir / "observer-reader.token",
             observer_archive_reader_token=state_dir / "observer-archive-reader.token",
             target_token=state_dir / "target.token",
@@ -276,7 +273,6 @@ class StackCredentials:
     """In-memory credentials; repr intentionally never includes their values."""
 
     observer_ingest: str = field(repr=False)
-    observer_console: str = field(repr=False)
     observer_reader: str = field(repr=False)
     observer_archive_reader: str = field(repr=False)
     target: str = field(repr=False)
@@ -285,7 +281,6 @@ class StackCredentials:
     def named_values(self) -> tuple[tuple[str, str], ...]:
         return (
             ("observer ingest", self.observer_ingest),
-            ("observer console", self.observer_console),
             ("observer reader", self.observer_reader),
             ("observer archive reader", self.observer_archive_reader),
             ("target", self.target),
@@ -855,8 +850,6 @@ def _observer_spec(config: StackConfig, paths: StackPaths) -> ChildSpec:
             str(paths.database),
             "--ingest-token-file",
             str(paths.observer_ingest_token),
-            "--console-token-file",
-            str(paths.observer_console_token),
             "--reader-token-file",
             str(paths.observer_reader_token),
             "--archive-reader-token-file",

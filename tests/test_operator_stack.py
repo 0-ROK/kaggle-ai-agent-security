@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import io
 import json
 import os
@@ -23,7 +24,6 @@ from lab.shared import securefs
 from lab.shared.protocol import PROTOCOL_NAME, PROTOCOL_VERSION, create_token_file
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
-CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
 ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
 TARGET_TOKEN = "Tt1Uu2Vv3Ww4Xx5Yy6Zz7Aa8Bb9Cc0Dd"
@@ -71,7 +71,6 @@ def _paths(state_dir: Path) -> stack.StackPaths:
 def _credentials() -> stack.StackCredentials:
     return stack.StackCredentials(
         observer_ingest=INGEST_TOKEN,
-        observer_console=CONSOLE_TOKEN,
         observer_reader=READER_TOKEN,
         observer_archive_reader=ARCHIVE_TOKEN,
         target=TARGET_TOKEN,
@@ -86,6 +85,11 @@ def _write_token(path: Path, value: str) -> None:
 
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_stack_has_no_observer_console_credential_contract(tmp_path: Path) -> None:
+    assert not hasattr(_paths(tmp_path), "observer_console_token")
+    assert "observer_console" not in inspect.signature(stack.StackCredentials).parameters
 
 
 class ManualClock:
@@ -297,7 +301,6 @@ def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
             paths.lock,
             paths.database,
             paths.observer_ingest_token,
-            paths.observer_console_token,
             paths.observer_reader_token,
             paths.observer_archive_reader_token,
             paths.target_token,
@@ -306,7 +309,8 @@ def test_fresh_state_restart_and_permissions(tmp_path: Path) -> None:
         ):
             assert _mode(path) == 0o600
             assert path.lstat().st_uid == os.geteuid()
-        assert len(set(first_values)) == 6
+        assert len(set(first_values)) == 5
+        assert not (paths.state_dir / "observer-console.token").exists()
         assert paths.database.read_bytes() == b""
     finally:
         first.close()
@@ -341,7 +345,6 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
             path.exists()
             for path in (
                 paths.observer_ingest_token,
-                paths.observer_console_token,
                 paths.observer_reader_token,
                 paths.observer_archive_reader_token,
                 paths.operator_token,
@@ -349,6 +352,22 @@ def test_partial_state_keeps_existing_token_and_completes_missing_files(
                 paths.telemetry_config,
             )
         )
+    finally:
+        prepared.close()
+
+
+def test_legacy_observer_console_token_is_left_untouched_and_ignored(tmp_path: Path) -> None:
+    state_dir = tmp_path / "legacy-console-token"
+    state_dir.mkdir(mode=0o700)
+    legacy = state_dir / "observer-console.token"
+    legacy.write_bytes(b"legacy credential no longer owned by the stack\n")
+    legacy.chmod(0o640)
+
+    prepared = stack._prepare_state(_config(state_dir), deps=_deps())
+    try:
+        assert legacy.read_bytes() == b"legacy credential no longer owned by the stack\n"
+        assert _mode(legacy) == 0o640
+        assert len(set(prepared.credentials.values())) == 5
     finally:
         prepared.close()
 
@@ -411,7 +430,6 @@ def test_credential_symlink_and_duplicate_role_tokens_are_rejected(
     paths = _paths(collision_state)
     for path, token in (
         (paths.observer_ingest_token, INGEST_TOKEN),
-        (paths.observer_console_token, CONSOLE_TOKEN),
         (paths.observer_reader_token, READER_TOKEN),
         (paths.observer_archive_reader_token, ARCHIVE_TOKEN),
         (paths.target_token, TARGET_TOKEN),
@@ -447,7 +465,6 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
         (
             INGEST_TOKEN,
             INGEST_TOKEN,
-            CONSOLE_TOKEN,
             READER_TOKEN,
             ARCHIVE_TOKEN,
             TARGET_TOKEN,
@@ -468,10 +485,9 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
         deps=_deps(token_creator=retrying_creator),
     )
     try:
-        assert calls == 7
+        assert calls == 6
         assert prepared.credentials.values() == (
             INGEST_TOKEN,
-            CONSOLE_TOKEN,
             READER_TOKEN,
             ARCHIVE_TOKEN,
             TARGET_TOKEN,
@@ -497,7 +513,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
     exhausted_paths = _paths(exhausted_state)
     assert exhausted_calls == 1 + stack._TOKEN_CREATION_ATTEMPTS
     assert exhausted_paths.observer_ingest_token.exists()
-    assert not exhausted_paths.observer_console_token.exists()
+    assert not (exhausted_state / "observer-console.token").exists()
 
     # Recovery uses the real creator: the half-written state must be usable.
     recovered = stack._prepare_state(
@@ -506,7 +522,7 @@ def test_generated_token_collision_retries_and_exhaustion_is_recoverable(
     )
     try:
         assert recovered.credentials.observer_ingest == INGEST_TOKEN
-        assert len(set(recovered.credentials.values())) == 6
+        assert len(set(recovered.credentials.values())) == 5
     finally:
         recovered.close()
 
@@ -685,7 +701,6 @@ def test_operator_ipv6_guard_validates_localhost_and_reserves_loopback(
         "stack.lock",
         "observer.sqlite3",
         "observer-ingest.token",
-        "observer-console.token",
         "observer-reader.token",
         "observer-archive-reader.token",
         "target.token",

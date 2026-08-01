@@ -21,7 +21,6 @@ from lab.operator_stack_profiles import (
 )
 
 _INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
-_CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 _READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
 _ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
 _TARGET_TOKEN = "Tt1Uu2Vv3Ww4Xx5Yy6Zz7Aa8Bb9Cc0Dd"
@@ -32,7 +31,6 @@ _WORKER_TOKEN = "Ww1Xx2Yy3Zz4Aa5Bb6Cc7Dd8Ee9Ff0Gg"
 def _credentials() -> stack.StackCredentials:
     return stack.StackCredentials(
         observer_ingest=_INGEST_TOKEN,
-        observer_console=_CONSOLE_TOKEN,
         observer_reader=_READER_TOKEN,
         observer_archive_reader=_ARCHIVE_TOKEN,
         target=_TARGET_TOKEN,

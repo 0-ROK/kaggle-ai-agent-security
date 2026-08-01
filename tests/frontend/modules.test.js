@@ -10,12 +10,6 @@ import { describe, it } from "node:test";
 const PACKAGE_URL = new URL("../../package.json", import.meta.url);
 const STATIC_ROOTS = [
   {
-    name: "observer",
-    url: new URL("../../lab/observer/static/", import.meta.url),
-    prefix: "lab/observer/static/",
-    domModules: ["app.js"],
-  },
-  {
     name: "operator",
     url: new URL("../../lab/operator/static/", import.meta.url),
     prefix: "lab/operator/static/",
@@ -28,14 +22,6 @@ const STATIC_ROOTS = [
     domModules: [],
   },
 ];
-const EXECUTION_IDENTITY_IDS = [
-  "execution-identity",
-  "execution-model",
-  "execution-framework",
-  "execution-runtime",
-  "execution-detail",
-];
-
 // Modules that wire the DOM and cannot be imported outside a browser.  Adding
 // one here is a deliberate decision: it removes the module from the coverage
 // gate, so the test below requires a matching --test-coverage-exclude flag.
@@ -100,23 +86,6 @@ describe("console module census", () => {
       root.domModules.map((name) => `${root.prefix}${name}`)
     ));
     assert.deepEqual(excluded.toSorted(), expected.toSorted());
-  });
-
-  it("keeps execution identity markup wired to the DOM controller", async () => {
-    const observer = STATIC_ROOTS.find((root) => root.name === "observer");
-    const [markup, controller] = await Promise.all([
-      readFile(new URL("index.html", observer.url), "utf8"),
-      readFile(new URL("app.js", observer.url), "utf8"),
-    ]);
-
-    for (const id of EXECUTION_IDENTITY_IDS) {
-      assert.equal(
-        [...markup.matchAll(new RegExp(`id="${id}"`, "g"))].length,
-        1,
-        `${id} must appear exactly once in index.html`,
-      );
-      assert.match(controller, new RegExp(`#${id}`), `${id} is not wired in app.js`);
-    }
   });
 
   it("wires every Operator DOM id exactly once", async () => {

@@ -27,16 +27,17 @@ _ORIGIN = "http://console.invalid"
 
 _CONSOLES = (
     pytest.param(
-        observer_server._STATIC_FILES,
-        observer_server._STATIC_DIR,
-        id="observer",
-    ),
-    pytest.param(
         operator_server._STATIC_FILES,
         operator_server._STATIC_DIR,
         id="operator",
     ),
 )
+
+
+def test_observer_has_no_browser_console_assets() -> None:
+    static_dir = Path(observer_server.__file__).with_name("static")
+
+    assert not static_dir.exists() or not any(static_dir.iterdir())
 
 
 def _specifiers(source: str) -> list[str]:

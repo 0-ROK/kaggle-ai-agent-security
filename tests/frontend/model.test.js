@@ -32,7 +32,7 @@ import {
   targetManifestRecord,
   timestampInfo,
   toolStatus,
-} from "../../lab/observer/static/model.js";
+} from "../../lab/web/static/archive-model.js";
 
 const SESSION = "session_1111aaaabbbb";
 const INTERACTION = "interaction_2222ccccdddd";

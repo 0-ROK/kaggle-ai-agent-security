@@ -29,7 +29,6 @@ def running_observer(database: Path) -> Iterator[tuple[str, ObserverStore]]:
         host="127.0.0.1",
         port=0,
         ingest_token=INGEST_TOKEN,
-        console_token=CONSOLE_TOKEN,
         reader_token=READER_TOKEN,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -54,7 +53,7 @@ def _event(sequence: int, content: str, *, session_id: str = "session_123") -> T
     )
 
 
-def test_reader_client_health_pages_and_reconnect_stream(tmp_path: Path, monkeypatch) -> None:
+def test_reader_client_health_and_reconnect_stream(tmp_path: Path, monkeypatch) -> None:
     # A proxy in the ambient process must not receive the reader credential.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -66,22 +65,18 @@ def test_reader_client_health_pages_and_reconnect_stream(tmp_path: Path, monkeyp
         client = ObserverReaderClient(url, READER_TOKEN)
 
         assert client.health() == {"status": "ok"}
-        page = client.events("run_123", "session_123", limit=1)
-        assert [item["event"] for item in page["events"]] == [first.to_dict()]
-        assert page["next_cursor"] == page["events"][0]["id"]
-
         stream = client.stream(
             "run_123",
             "session_123",
             after=0,
-            last_event_id=page["next_cursor"],
+            last_event_id=1,
         )
         try:
             streamed = next(stream)
         finally:
             stream.close()
         assert streamed["event"] == second.to_dict()
-        assert streamed["id"] > page["next_cursor"]
+        assert streamed["id"] > 1
 
 
 def test_reader_heartbeat_keeps_quiet_stream_observable(

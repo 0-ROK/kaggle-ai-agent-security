@@ -28,7 +28,6 @@ from lab.telemetry import AsyncTelemetryEmitter
 
 TARGET_TOKEN = "Tt1Aa2Rr3Gg4Ee5Tt6Tt7Oo8Kk9Ee0Nn1"
 INGEST_TOKEN = "Ii1Nn2Gg3Ee4Ss5Tt6Aa7Bb8Cc9Dd0Ee1"
-CONSOLE_TOKEN = "Cc1Oo2Nn3Ss4Oo5Ll6Ee7Aa8Bb9Cc0Dd1"
 READER_TOKEN = "Rr1Ee2Aa3Dd4Ee5Rr6Aa7Bb8Cc9Dd0Ee1"
 OPERATOR_TOKEN = "Oo1Pp2Ee3Rr4Aa5Tt6Oo7Rr8Aa9Bb0Cc1"
 RUN_ID = "run_operator_end_to_end"
@@ -44,7 +43,6 @@ def running_stack(tmp_path: Path) -> Iterator[tuple[str, OperatorHTTPServer, Ope
         host="127.0.0.1",
         port=0,
         ingest_token=INGEST_TOKEN,
-        console_token=CONSOLE_TOKEN,
         reader_token=READER_TOKEN,
     )
     observer_thread = threading.Thread(target=observer.serve_forever, daemon=True)

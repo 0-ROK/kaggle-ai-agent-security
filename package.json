@@ -3,10 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Shared lint and test tooling for the local Observer and Operator consoles",
+  "description": "Lint and test tooling for the local Operator console and shared web modules",
   "scripts": {
-    "lint": "oxlint --deny-warnings lab/observer/static lab/operator/static lab/web/static tests/frontend",
-    "test": "node --test --experimental-test-coverage --test-coverage-include=lab/observer/static/*.js --test-coverage-include=lab/operator/static/*.js --test-coverage-include=lab/web/static/*.js --test-coverage-exclude=lab/observer/static/app.js --test-coverage-exclude=lab/operator/static/app.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 \"tests/frontend/**/*.test.js\""
+    "lint": "oxlint --deny-warnings lab/operator/static lab/web/static tests/frontend",
+    "test": "node --test --experimental-test-coverage --test-coverage-include=lab/operator/static/*.js --test-coverage-include=lab/web/static/*.js --test-coverage-exclude=lab/operator/static/app.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 \"tests/frontend/**/*.test.js\""
   },
   "devDependencies": {
     "oxlint": "1.75.0"

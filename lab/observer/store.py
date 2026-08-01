@@ -616,13 +616,6 @@ class ObserverStore:
             ).fetchall()
         return [{"id": row[0], "event": json.loads(row[1])} for row in rows]
 
-    def delete_run(self, run_id: str) -> bool:
-        if not isinstance(run_id, str) or not run_id:
-            raise ValueError("run_id must be a non-empty string")
-        with self._lock, self._connection:
-            cursor = self._connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
-        return cursor.rowcount == 1
-
     def _create_schema(self) -> None:
         with self._lock, self._connection:
             self._connection.executescript(

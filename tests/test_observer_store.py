@@ -27,6 +27,10 @@ from lab.shared.continuation import (
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 
+def test_store_has_no_destructive_run_deletion_api() -> None:
+    assert not hasattr(ObserverStore, "delete_run")
+
+
 def _event(
     sequence: int,
     kind: str,
@@ -1376,19 +1380,6 @@ def test_continuation_transcript_rejects_every_invalid_interaction_identifier(
                 "session_continue",
                 snapshot_max_id=store.archive_snapshot_max_id(),
             )
-    finally:
-        store.close()
-
-
-def test_store_deletes_one_run_without_removing_other_history(tmp_path: Path) -> None:
-    store = ObserverStore(tmp_path / "observer.sqlite3")
-    try:
-        store.append([_event(1, "session.created"), _event(1, "session.created", run_id="run_456")])
-
-        assert store.delete_run("run_123") is True
-        assert store.events_for_run("run_123") == []
-        assert [run["run_id"] for run in store.list_runs()] == ["run_456"]
-        assert store.delete_run("run_123") is False
     finally:
         store.close()
 

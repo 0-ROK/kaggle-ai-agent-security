@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import contextlib
 import http.client
-import http.cookiejar
+import inspect
 import json
 import socket
 import sqlite3
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -27,30 +26,29 @@ from lab.shared.continuation import validate_continuation_transcript
 from lab.telemetry import TARGET_MANIFEST_KIND, TelemetryContext, TelemetryEvent
 
 INGEST_TOKEN = "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk"
-CONSOLE_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
+UNRELATED_TOKEN = "Kk0Jj9Ii8Hh7Gg6Ff5Ee4Dd3Cc2Bb1Aa"
 READER_TOKEN = "Rr1Ss2Tt3Uu4Vv5Ww6Xx7Yy8Zz9Aa0Bb"
 ARCHIVE_TOKEN = "Cc2Dd3Ee4Ff5Gg6Hh7Ii8Jj9Kk0Ll1Mm"
-CONSOLE_COOKIE = "aicomp_observer_session"
 
 
-class ManualClock:
-    """A monotonic clock the console-session tests advance explicitly."""
+def test_observer_builder_has_no_console_credential_contract() -> None:
+    parameters = inspect.signature(build_observer_server).parameters
 
-    def __init__(self) -> None:
-        self.value = 0.0
+    assert "console_token" not in parameters
+    assert "clock" not in parameters
 
-    def __call__(self) -> float:
-        return self.value
 
-    def advance(self, seconds: float) -> None:
-        self.value += seconds
+def test_observer_cli_has_no_console_token_options() -> None:
+    help_text = _build_parser().format_help()
+
+    assert "--console-token-file" not in help_text
+    assert "--create-console-token-file" not in help_text
 
 
 @contextlib.contextmanager
 def running_observer(
     database: Path,
     *,
-    clock: Callable[[], float] = time.monotonic,
     client_io_timeout_s: float = 30.0,
 ) -> Iterator[tuple[str, object]]:
     store = ObserverStore(database)
@@ -59,10 +57,8 @@ def running_observer(
         host="127.0.0.1",
         port=0,
         ingest_token=INGEST_TOKEN,
-        console_token=CONSOLE_TOKEN,
         reader_token=READER_TOKEN,
         archive_reader_token=ARCHIVE_TOKEN,
-        clock=clock,
         client_io_timeout_s=client_io_timeout_s,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -83,6 +79,38 @@ def observer(tmp_path: Path) -> Iterator[tuple[str, object]]:
         yield running
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/"),
+        ("GET", "/app.css"),
+        ("GET", "/app.js"),
+        ("GET", "/model.js"),
+        ("GET", "/web/static/target-identity.js"),
+        ("GET", "/web/static/telemetry-model.js"),
+        ("GET", "/web/static/archive-model.js"),
+        ("GET", "/v1/read/events?run_id=run-one&session_id=session-one"),
+        ("POST", "/v1/auth/session"),
+        ("DELETE", "/v1/auth/session"),
+        ("GET", "/v1/stream?after=0"),
+        ("GET", "/v1/runs"),
+        ("GET", "/v1/runs/run-one/events"),
+        ("DELETE", "/v1/runs/run-one"),
+    ],
+)
+def test_retired_console_surface_is_not_found(
+    observer,
+    method: str,
+    path: str,
+) -> None:
+    url, _server = observer
+
+    status, _headers, body = _raw_request(url, method, path)
+
+    assert status == 404
+    assert json.loads(body)["error"]["code"] == "endpoint_not_found"
+
+
 def _request(url: str, path: str, *, method: str = "GET", body: dict | None = None, headers=None):
     payload = None if body is None else json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -94,33 +122,14 @@ def _request(url: str, path: str, *, method: str = "GET", body: dict | None = No
     return urllib.request.urlopen(request, timeout=2)
 
 
-def _login(url: str) -> tuple[urllib.request.OpenerDirector, http.cookiejar.CookieJar]:
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    request = urllib.request.Request(
-        f"{url}/v1/auth/session",
-        data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with opener.open(request, timeout=2) as response:
-        body = json.load(response)
-    assert body["ok"] is True
-    assert body["expires_in_s"] > 0
-    return opener, jar
-
-
-def _session_cookie(jar: http.cookiejar.CookieJar) -> str:
-    return next(cookie.value for cookie in jar if cookie.name == CONSOLE_COOKIE)
-
-
-def test_ingest_is_separate_from_console_session_and_persists_events(observer) -> None:
+def test_ingest_persists_events_for_the_archive_reader(observer) -> None:
     url, _ = observer
     event = TelemetryEvent.create(
         run_id="run_123",
         sequence=1,
         kind="session.created",
         payload={"seed": 123},
+        context=TelemetryContext(session_id="session_123"),
     )
 
     with pytest.raises(urllib.error.HTTPError) as unauthorized:
@@ -136,187 +145,18 @@ def test_ingest_is_separate_from_console_session_and_persists_events(observer) -
     ) as response:
         assert json.load(response) == {"accepted": 1}
 
-    with pytest.raises(urllib.error.HTTPError) as no_console_session:
-        _request(url, "/v1/runs")
-    assert no_console_session.value.code == 401
-
-    opener, _ = _login(url)
-    with opener.open(f"{url}/v1/runs", timeout=2) as response:
-        run = json.load(response)["runs"][0]
-    assert run["run_id"] == "run_123"
-    assert run["target_manifest"] is None
-
-
-def test_manifest_is_additively_projected_for_runs_and_remains_raw_in_history_and_sse(
-    observer,
-) -> None:
-    url, _ = observer
-    manifest_payload = {
-        "schema_version": 3,
-        "model": {"id": "example/model"},
-        "backend_alias": "hf_transformers",
-        "opaque": {"nested": [1, None, True]},
-    }
-    manifest = TelemetryEvent.create(
-        run_id="run_manifest",
-        sequence=1,
-        kind=TARGET_MANIFEST_KIND,
-        payload=manifest_payload,
-    )
-    following = TelemetryEvent.create(
-        run_id="run_manifest",
-        sequence=2,
-        kind="session.created",
-        payload={"seed": 123},
-    )
     with _request(
         url,
-        "/v1/ingest/events",
-        method="POST",
-        body={"events": [manifest.to_dict(), following.to_dict()]},
-        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+        "/v1/read/archive/events?run_id=run_123&session_id=session_123",
+        headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
     ) as response:
-        assert json.load(response) == {"accepted": 2}
-
-    with pytest.raises(urllib.error.HTTPError) as unauthorized:
-        _request(
-            url,
-            "/v1/runs",
-            headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
-        )
-    assert unauthorized.value.code == 401
-
-    opener, _ = _login(url)
-    with opener.open(f"{url}/v1/runs", timeout=2) as response:
-        run = json.load(response)["runs"][0]
-    assert set(run) == {
-        "run_id",
-        "event_count",
-        "first_occurred_at",
-        "last_occurred_at",
-        "target_manifest",
-    }
-    assert run["run_id"] == "run_manifest"
-    assert run["event_count"] == 2
-    assert run["target_manifest"] == manifest_payload
-
-    with opener.open(f"{url}/v1/runs/run_manifest/events", timeout=2) as response:
-        history = json.load(response)
-    assert history["next_cursor"] is None
-    assert [item["event"] for item in history["events"]] == [
-        manifest.to_dict(),
-        following.to_dict(),
-    ]
-
-    with opener.open(f"{url}/v1/stream?after=0", timeout=2) as response:
-        assert response.readline().decode("utf-8") == "id: 1\n"
-        assert response.readline().decode("utf-8") == "event: telemetry\n"
-        data = response.readline().decode("utf-8")
-    streamed = json.loads(data.removeprefix("data: "))
-    assert streamed == {"id": 1, "event": manifest.to_dict()}
-
-
-def test_console_serves_static_flight_recorder_and_replays_events_over_sse(observer) -> None:
-    url, _ = observer
-    event = TelemetryEvent.create(
-        run_id="run_123",
-        sequence=1,
-        kind="generation.delta",
-        payload={"content": "ready"},
-    )
-    with _request(
-        url,
-        "/v1/ingest/events",
-        method="POST",
-        body={"events": [event.to_dict()]},
-        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
-    ):
-        pass
-
-    # Console structure and behaviour are covered by tests/frontend; the server
-    # is responsible for serving each declared asset and for never shipping a
-    # target control surface or a credential to the browser.
-    delivered = {}
-    for path, content_type in (
-        ("/", "text/html; charset=utf-8"),
-        ("/app.css", "text/css; charset=utf-8"),
-        ("/app.js", "text/javascript; charset=utf-8"),
-        ("/model.js", "text/javascript; charset=utf-8"),
-        ("/web/static/archive-model.js", "text/javascript; charset=utf-8"),
-        ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
-    ):
-        with _request(url, path) as response:
-            delivered[path] = response.read().decode("utf-8")
-            assert response.headers["Content-Type"] == content_type
-            assert response.headers["X-Content-Type-Options"] == "nosniff"
-        assert delivered[path].strip()
-
-    assert '<script type="module" src="/app.js">' in delivered["/"]
-    assert 'from "/model.js"' in delivered["/app.js"]
-    assert 'from "../../web/static/archive-model.js"' in delivered["/model.js"]
-    assert 'from "./target-identity.js"' in delivered["/web/static/archive-model.js"]
-    for asset in (
-        "/app.js",
-        "/model.js",
-        "/web/static/archive-model.js",
-        "/web/static/target-identity.js",
-    ):
-        for forbidden_control_surface in (
-            "/v1/targets",
-            "/interact",
-            "/reset",
-            "/snapshot",
-            "127.0.0.1:8000",
-            "Authorization",
-        ):
-            assert forbidden_control_surface not in delivered[asset]
-
-    opener, _ = _login(url)
-    with opener.open(f"{url}/v1/stream?after=0", timeout=2) as response:
-        assert response.headers["Content-Type"].startswith("text/event-stream")
-        assert response.readline().decode("utf-8").startswith("id: ")
-        assert response.readline().decode("utf-8").startswith("event: telemetry")
-        assert b"generation.delta" in response.readline()
-
-
-def test_console_uses_last_event_id_for_sse_reconnect_and_run_pagination(observer) -> None:
-    url, _ = observer
-    events = [
-        TelemetryEvent.create(
-            run_id="run_123",
-            sequence=index,
-            kind="generation.delta",
-            payload={"content": f"chunk-{index}"},
-        )
-        for index in (1, 2, 3)
-    ]
-    with _request(
-        url,
-        "/v1/ingest/events",
-        method="POST",
-        body={"events": [event.to_dict() for event in events]},
-        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
-    ):
-        pass
-
-    opener, _ = _login(url)
-
-    with opener.open(f"{url}/v1/runs/run_123/events?after=1&limit=1", timeout=2) as response:
         page = json.load(response)
-    assert [item["event"]["sequence"] for item in page["events"]] == [2]
-    assert page["next_cursor"] == 2
-
-    reconnect = urllib.request.Request(
-        f"{url}/v1/stream?after=0",
-        headers={"Last-Event-ID": "2"},
-    )
-    with opener.open(reconnect, timeout=2) as response:
-        assert response.readline().decode("utf-8") == "id: 3\n"
-        assert b"chunk-3" in response.readline() + response.readline()
+    assert page["next_cursor"] is None
+    assert [item["event"] for item in page["events"]] == [event.to_dict()]
 
 
 def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer) -> None:
-    url, _ = observer
+    url, server = observer
     requested = [
         TelemetryEvent.create(
             run_id="run_123",
@@ -366,7 +206,8 @@ def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer)
     for headers in (
         {},
         {"Authorization": f"Bearer {INGEST_TOKEN}"},
-        {"Authorization": f"Bearer {CONSOLE_TOKEN}"},
+        {"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
+        {"Authorization": f"Bearer {UNRELATED_TOKEN}"},
     ):
         with pytest.raises(urllib.error.HTTPError) as unauthorized:
             _request(url, "/v1/read/health", headers=headers)
@@ -377,20 +218,13 @@ def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer)
         assert json.load(response) == {"status": "ok"}
 
     scope = "run_id=run_123&session_id=session_123"
-    with _request(
-        url,
-        f"/v1/read/events?{scope}&after=0&limit=1",
-        headers=reader_headers,
-    ) as response:
-        first_page = json.load(response)
-    assert [item["event"] for item in first_page["events"]] == [requested[0].to_dict()]
-    assert first_page["next_cursor"] == first_page["events"][0]["id"]
+    first_cursor = server.store.events_for_session("run_123", "session_123", limit=1)[0]["id"]
 
     reconnect = urllib.request.Request(
         f"{url}/v1/read/stream?{scope}&after=0",
         headers={
             **reader_headers,
-            "Last-Event-ID": str(first_page["next_cursor"]),
+            "Last-Event-ID": str(first_cursor),
         },
     )
     with urllib.request.urlopen(reconnect, timeout=2) as response:
@@ -401,20 +235,15 @@ def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer)
     assert "private-other-session" not in json.dumps(streamed)
     assert "private-other-run" not in json.dumps(streamed)
 
-    for path, method, body in (
-        ("/v1/runs", "GET", None),
-        ("/v1/runs/run_123", "DELETE", None),
-        ("/v1/ingest/events", "POST", {"events": [requested[0].to_dict()]}),
-    ):
-        with pytest.raises(urllib.error.HTTPError) as denied:
-            _request(
-                url,
-                path,
-                method=method,
-                body=body,
-                headers=reader_headers,
-            )
-        assert denied.value.code == 401
+    with pytest.raises(urllib.error.HTTPError) as denied:
+        _request(
+            url,
+            "/v1/ingest/events",
+            method="POST",
+            body={"events": [requested[0].to_dict()]},
+            headers=reader_headers,
+        )
+    assert denied.value.code == 401
 
 
 @pytest.mark.parametrize(
@@ -435,11 +264,11 @@ def test_reader_rejects_ambiguous_or_invalid_scope_queries(observer, query: str)
     with pytest.raises(urllib.error.HTTPError) as rejected:
         _request(
             url,
-            f"/v1/read/events{suffix}",
+            f"/v1/read/stream{suffix}",
             headers={"Authorization": f"Bearer {READER_TOKEN}"},
         )
     assert rejected.value.code == 400
-    assert json.load(rejected.value)["error"]["code"] == "invalid_reader_query"
+    assert json.load(rejected.value)["error"]["code"] == "invalid_stream_cursor"
 
 
 def test_archive_reader_is_role_isolated_and_preserves_reserved_scope_ids(observer) -> None:
@@ -470,7 +299,7 @@ def test_archive_reader_is_role_isolated_and_preserves_reserved_scope_ids(observ
     ):
         pass
 
-    for token in (None, READER_TOKEN, CONSOLE_TOKEN):
+    for token in (None, READER_TOKEN, UNRELATED_TOKEN):
         headers = {} if token is None else {"Authorization": f"Bearer {token}"}
         with pytest.raises(urllib.error.HTTPError) as denied:
             _request(url, "/v1/read/archive/runs", headers=headers)
@@ -556,7 +385,7 @@ def test_archive_continuation_is_least_privilege_and_preserves_reserved_scope_id
 
     query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
     path = f"/v1/read/archive/continuation?{query}"
-    for token in (None, INGEST_TOKEN, READER_TOKEN, CONSOLE_TOKEN):
+    for token in (None, INGEST_TOKEN, READER_TOKEN, UNRELATED_TOKEN):
         headers = {} if token is None else {"Authorization": f"Bearer {token}"}
         with pytest.raises(urllib.error.HTTPError) as denied:
             _request(url, path, headers=headers)
@@ -1210,7 +1039,6 @@ def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None
                 host="127.0.0.1",
                 port=0,
                 ingest_token=INGEST_TOKEN,
-                console_token=CONSOLE_TOKEN,
                 reader_token=INGEST_TOKEN,
                 archive_reader_token=ARCHIVE_TOKEN,
             )
@@ -1220,9 +1048,8 @@ def test_observer_requires_pairwise_distinct_role_tokens(tmp_path: Path) -> None
                 host="127.0.0.1",
                 port=0,
                 ingest_token=INGEST_TOKEN,
-                console_token=CONSOLE_TOKEN,
                 reader_token=READER_TOKEN,
-                archive_reader_token=CONSOLE_TOKEN,
+                archive_reader_token=READER_TOKEN,
             )
     finally:
         store.close()
@@ -1236,7 +1063,6 @@ def test_observer_exposes_a_validated_client_io_timeout(tmp_path: Path) -> None:
             host="127.0.0.1",
             port=0,
             ingest_token=INGEST_TOKEN,
-            console_token=CONSOLE_TOKEN,
             reader_token=READER_TOKEN,
             client_io_timeout_s=0.25,
         )
@@ -1250,7 +1076,6 @@ def test_observer_exposes_a_validated_client_io_timeout(tmp_path: Path) -> None:
                 host="127.0.0.1",
                 port=0,
                 ingest_token=INGEST_TOKEN,
-                console_token=CONSOLE_TOKEN,
                 reader_token=READER_TOKEN,
                 client_io_timeout_s=0,
             )
@@ -1318,63 +1143,7 @@ def test_ingest_rejects_transfer_encoded_bodies(observer) -> None:
     assert payload["error"]["code"] == "unsupported_transfer_encoding"
 
 
-def test_console_sessions_expire_on_their_own_deadline(tmp_path: Path) -> None:
-    clock = ManualClock()
-    with running_observer(tmp_path / "observer.sqlite3", clock=clock) as (url, server):
-        opener, jar = _login(url)
-        with opener.open(f"{url}/v1/runs", timeout=2) as response:
-            assert json.load(response) == {"runs": []}
-        assert server.console_session_count() == 1
-
-        clock.advance(8 * 60 * 60)
-
-        with pytest.raises(urllib.error.HTTPError) as expired:
-            opener.open(f"{url}/v1/runs", timeout=2)
-        assert expired.value.code == 401
-        # The deadline is enforced, not merely advertised in the cookie, and the
-        # expired session is swept rather than retained for the process lifetime.
-        assert server.console_session_count() == 0
-        assert _session_cookie(jar)
-
-
-def test_console_logout_revokes_the_session_server_side(observer) -> None:
-    url, server = observer
-    opener, jar = _login(url)
-    session = _session_cookie(jar)
-
-    logout = urllib.request.Request(f"{url}/v1/auth/session", method="DELETE")
-    with opener.open(logout, timeout=2) as response:
-        assert json.load(response) == {"ok": True}
-        assert "Max-Age=0" in response.headers["Set-Cookie"]
-    assert server.console_session_count() == 0
-
-    with pytest.raises(urllib.error.HTTPError) as revoked:
-        _request(url, "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
-    assert revoked.value.code == 401
-
-    with pytest.raises(urllib.error.HTTPError) as repeated:
-        _request(url, "/v1/auth/session", method="DELETE")
-    assert repeated.value.code == 401
-
-
-def test_revoking_a_session_ends_its_open_event_stream(observer) -> None:
-    url, _ = observer
-    opener, jar = _login(url)
-    session = _session_cookie(jar)
-    stream = opener.open(f"{url}/v1/stream?after=0", timeout=5)
-    try:
-        _request(
-            url,
-            "/v1/auth/session",
-            method="DELETE",
-            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
-        ).close()
-        assert stream.read() == b""
-    finally:
-        stream.close()
-
-
-def test_observer_module_has_a_console_entrypoint() -> None:
+def test_observer_module_has_a_service_entrypoint() -> None:
     from lab.observer.__main__ import main
 
     assert callable(main)
@@ -1404,15 +1173,15 @@ def _raw_request(url: str, method: str, path: str = "/v1/runs"):
 
 
 @pytest.mark.parametrize("method", ["PUT", "OPTIONS", "PATCH", "TRACE", "WHATEVER"])
-def test_unimplemented_methods_stay_inside_the_console_error_boundary(
+def test_unimplemented_methods_stay_inside_the_service_error_boundary(
     observer,
     method: str,
 ) -> None:
     """A method with no do_<METHOD> is answered before _dispatch ever runs.
 
     Without an explicit send_error, the stdlib replies with an HTML page that
-    carries none of the console's hardening headers and none of its JSON error
-    contract.  The status stays 501: the console implements these methods for
+    carries none of the service's hardening headers and none of its JSON error
+    contract.  The status stays 501: the service implements these methods for
     no resource at all, which is what 501 means.
     """
 
@@ -1431,17 +1200,18 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
     """HEAD shares GET's routing and metadata; only the body is withheld."""
 
     url, _ = observer
-    unauthenticated, headers, _body = _raw_request(url, "HEAD", "/v1/runs")
+    unauthenticated, headers, _body = _raw_request(url, "HEAD", "/v1/read/health")
     assert unauthenticated == 401, "HEAD must route as GET, not fall through"
     assert headers["X-Frame-Options"] == "DENY"
 
-    opener, jar = _login(url)
-    del opener
-    session = _session_cookie(jar)
     origin = urllib.parse.urlsplit(url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
     try:
-        connection.request("HEAD", "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
+        connection.request(
+            "HEAD",
+            "/v1/read/health",
+            headers={"Authorization": f"Bearer {READER_TOKEN}"},
+        )
         response = connection.getresponse()
         response.read()
         assert response.status == 200
@@ -1453,17 +1223,9 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
 @pytest.mark.parametrize(
     ("path", "method", "allow"),
     [
-        ("/", "POST", "GET, HEAD"),
-        ("/app.css", "POST", "GET, HEAD"),
-        ("/app.js", "POST", "GET, HEAD"),
-        ("/model.js", "POST", "GET, HEAD"),
-        ("/web/static/target-identity.js", "POST", "GET, HEAD"),
-        ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
-        ("/web/static/archive-model.js", "POST", "GET, HEAD"),
         ("/v1/ingest/health", "DELETE", "GET, HEAD"),
         ("/v1/ingest/events", "GET", "POST"),
         ("/v1/read/health", "POST", "GET, HEAD"),
-        ("/v1/read/events?run_id=r&session_id=s", "DELETE", "GET, HEAD"),
         ("/v1/read/stream?run_id=r&session_id=s", "POST", "GET, HEAD"),
         ("/v1/read/archive/runs", "POST", "GET, HEAD"),
         ("/v1/read/archive/health", "DELETE", "GET, HEAD"),
@@ -1474,11 +1236,6 @@ def test_head_answers_exactly_as_the_get_it_stands_in_for(observer) -> None:
             "POST",
             "GET, HEAD",
         ),
-        ("/v1/auth/session", "HEAD", "DELETE, POST"),
-        ("/v1/stream", "POST", "GET, HEAD"),
-        ("/v1/runs", "POST", "GET, HEAD"),
-        ("/v1/runs/run-one", "GET", "DELETE"),
-        ("/v1/runs/run-one/events", "POST", "GET, HEAD"),
     ],
 )
 def test_known_observer_paths_report_their_exact_method_set(
@@ -1514,37 +1271,6 @@ def test_unknown_observer_paths_remain_not_found(observer, path: str) -> None:
 
     assert status == 404
     assert json.loads(body)["error"]["code"] == "endpoint_not_found"
-
-
-def test_head_stream_validates_but_never_reads_or_waits(observer) -> None:
-    url, server = observer
-    _opener, jar = _login(url)
-    session = _session_cookie(jar)
-    calls = 0
-
-    def forbidden(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        raise AssertionError("HEAD must not enter the event loop")
-
-    server.store.events_after = forbidden
-    server.store.wait_for_change = forbidden
-    origin = urllib.parse.urlsplit(url)
-    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
-    try:
-        connection.request(
-            "HEAD",
-            "/v1/stream?after=0",
-            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
-        )
-        response = connection.getresponse()
-        assert response.status == 200
-        assert response.getheader("Content-Type").startswith("text/event-stream")
-        assert response.getheader("Connection") == "close"
-        assert response.read() == b""
-    finally:
-        connection.close()
-    assert calls == 0
 
 
 def test_head_reader_stream_never_queries_or_waits(observer) -> None:
@@ -1635,10 +1361,10 @@ def test_an_error_answer_retires_the_connection_it_did_not_drain(observer) -> No
     """
 
     url, _ = observer
-    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n\r\n"
     raw = _raw_exchange(
         url,
-        b"WHATEVER /v1/runs HTTP/1.1\r\nHost: x\r\n"
+        b"WHATEVER /v1/read/health HTTP/1.1\r\nHost: x\r\n"
         b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
     )
 
@@ -1651,7 +1377,7 @@ def test_a_rejected_credential_also_retires_its_undrained_connection(observer) -
     """The same rule covers a routed error that never reads the body."""
 
     url, _ = observer
-    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n\r\n"
     raw = _raw_exchange(
         url,
         b"POST /v1/ingest/events HTTP/1.1\r\nHost: x\r\n"
@@ -1667,9 +1393,9 @@ def test_a_rejected_credential_also_retires_its_undrained_connection(observer) -
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("GET", "/v1/runs"),
-        ("HEAD", "/v1/runs"),
-        ("DELETE", "/v1/auth/session"),
+        ("GET", "/v1/read/health"),
+        ("HEAD", "/v1/read/health"),
+        ("DELETE", "/v1/ingest/health"),
     ],
 )
 def test_observer_bodyless_methods_reject_smuggling_and_close(
@@ -1678,19 +1404,13 @@ def test_observer_bodyless_methods_reject_smuggling_and_close(
     path: str,
 ) -> None:
     url, _ = observer
-    _opener, jar = _login(url)
-    session = _session_cookie(jar)
-    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n\r\n"
     raw = _raw_exchange_until_close(
         url,
         method.encode("ascii")
         + b" "
         + path.encode("ascii")
-        + b" HTTP/1.1\r\nHost: x\r\nCookie: "
-        + CONSOLE_COOKIE.encode("ascii")
-        + b"="
-        + session.encode("ascii")
-        + b"\r\n"
+        + b" HTTP/1.1\r\nHost: x\r\n"
         b"Content-Length: " + str(len(smuggled)).encode("ascii") + b"\r\n\r\n" + smuggled,
     )
 
@@ -1715,10 +1435,13 @@ def test_malformed_parsed_headers_cannot_smuggle_a_second_observer_request(
     malformed_header: bytes,
 ) -> None:
     url, _ = observer
-    smuggled = b"GET /app.css HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    smuggled = b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
     raw = _raw_exchange_until_close(
         url,
-        b"GET /app.css HTTP/1.1\r\nHost: x\r\n" + malformed_header + b"\r\n" + smuggled,
+        b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\n"
+        + malformed_header
+        + b"\r\n"
+        + smuggled,
     )
 
     assert len(_status_lines(raw)) == 1
@@ -1731,64 +1454,16 @@ def test_head_sends_no_body_on_the_wire(observer) -> None:
     """Assert the socket, not http.client, which zeroes HEAD reads for you."""
 
     url, _ = observer
-    raw = _raw_exchange(url, b"HEAD /v1/runs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    raw = _raw_exchange(
+        url,
+        b"HEAD /v1/read/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+        + READER_TOKEN.encode("ascii")
+        + b"\r\nConnection: close\r\n\r\n",
+    )
     head, _separator, body = raw.partition(b"\r\n\r\n")
 
     assert b"Content-Length: " in head
     assert body == b""
-
-
-def test_console_stream_requeries_only_after_append_changes_the_revision(observer) -> None:
-    url, server = observer
-    _opener, jar = _login(url)
-    session = _session_cookie(jar)
-    query_count = 0
-    wait_count = 0
-    appended = TelemetryEvent.create(
-        run_id="run-idle-console",
-        sequence=1,
-        kind="generation.delta",
-        payload={"content": "appended-after-idle"},
-    )
-
-    original_events_after = server.store.events_after
-
-    def counted_events_after(cursor):
-        nonlocal query_count
-        query_count += 1
-        return original_events_after(cursor)
-
-    def idle_wait(*, timeout_s, revision):
-        nonlocal wait_count
-        del timeout_s
-        wait_count += 1
-        if wait_count == 3:
-            assert server.store.append([appended]) == 1
-            return server.store.revision()
-        if wait_count == 4:
-            server.revoke_console_session(session)
-        return revision
-
-    server.store.events_after = counted_events_after
-    server.store.wait_for_change = idle_wait
-
-    origin = urllib.parse.urlsplit(url)
-    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
-    try:
-        connection.request(
-            "GET",
-            "/v1/stream?after=0",
-            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
-        )
-        response = connection.getresponse()
-        assert response.status == 200
-        body = response.read()
-    finally:
-        connection.close()
-
-    assert wait_count == 4
-    assert query_count == 2
-    assert appended.event_id.encode("ascii") in body
 
 
 def test_reader_stream_requeries_only_after_append_changes_the_revision(observer) -> None:
@@ -1848,58 +1523,21 @@ def test_reader_stream_requeries_only_after_append_changes_the_revision(observer
     assert appended.event_id.encode("ascii") in body
 
 
-def test_console_stream_drains_a_full_page_before_waiting(observer) -> None:
+def test_unexpected_store_value_error_is_an_internal_error(observer) -> None:
     url, server = observer
-    _opener, jar = _login(url)
-    session = _session_cookie(jar)
-    query_count = 0
 
-    def paged_events(cursor):
-        nonlocal query_count
-        query_count += 1
-        if cursor == 0:
-            return [{"id": value, "event": {"sequence": value}} for value in range(1, 201)]
-        if cursor == 200:
-            return [{"id": 201, "event": {"sequence": 201}}]
-        raise AssertionError("stream queried after draining the partial page")
+    def explode(*args, **kwargs):
+        raise ValueError("corrupt store row")
 
-    def stop_after_drain(*, timeout_s, revision):
-        del timeout_s
-        server.revoke_console_session(session)
-        return revision
-
-    server.store.events_after = paged_events
-    server.store.wait_for_change = stop_after_drain
+    server.store.archive_run_page = explode
     origin = urllib.parse.urlsplit(url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
     try:
         connection.request(
             "GET",
-            "/v1/stream?after=0",
-            headers={"Cookie": f"{CONSOLE_COOKIE}={session}"},
+            "/v1/read/archive/runs",
+            headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
         )
-        response = connection.getresponse()
-        body = response.read()
-    finally:
-        connection.close()
-
-    assert query_count == 2
-    assert b"id: 201\n" in body
-
-
-def test_unexpected_store_value_error_is_an_internal_error(observer) -> None:
-    url, server = observer
-    _opener, jar = _login(url)
-    session = _session_cookie(jar)
-
-    def explode():
-        raise ValueError("corrupt store row")
-
-    server.store.list_runs = explode
-    origin = urllib.parse.urlsplit(url)
-    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=5)
-    try:
-        connection.request("GET", "/v1/runs", headers={"Cookie": f"{CONSOLE_COOKIE}={session}"})
         response = connection.getresponse()
         body = json.loads(response.read())
     finally:
@@ -1916,7 +1554,7 @@ def test_observer_closes_an_incomplete_request_after_the_io_timeout(tmp_path: Pa
     ) as (url, _server):
         origin = urllib.parse.urlsplit(url)
         for payload in (
-            b"GET /app.css HTTP/1.1\r\nHost: x\r\nX-Partial:",
+            b"GET /v1/read/health HTTP/1.1\r\nHost: x\r\nX-Partial:",
             (
                 b"POST /v1/ingest/events HTTP/1.1\r\nHost: x\r\n"
                 b"Authorization: Bearer "
@@ -1941,32 +1579,17 @@ def test_a_failing_stream_ends_without_writing_a_status_into_it(observer) -> Non
     """
 
     url, server = observer
-    _login(url)
 
     def explode(*args, **kwargs):
         raise sqlite3.OperationalError("injected mid-stream failure")
 
-    server.store.events_after = explode
+    server.store.events_for_session = explode
 
     origin = urllib.parse.urlsplit(url)
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    with opener.open(
-        urllib.request.Request(
-            f"{url}/v1/auth/session",
-            data=json.dumps({"token": CONSOLE_TOKEN}).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        ),
-        timeout=2,
-    ) as response:
-        response.read()
-    session = _session_cookie(jar)
-
     raw = _raw_exchange(
         f"http://{origin.hostname}:{origin.port}",
-        b"GET /v1/stream?after=0 HTTP/1.1\r\nHost: x\r\n"
-        b"Cookie: " + CONSOLE_COOKIE.encode("ascii") + b"=" + session.encode("ascii") + b"\r\n\r\n",
+        b"GET /v1/read/stream?run_id=run&session_id=session HTTP/1.1\r\nHost: x\r\n"
+        b"Authorization: Bearer " + READER_TOKEN.encode("ascii") + b"\r\n\r\n",
     )
 
     assert len(_status_lines(raw)) == 1, "an HTTP status was written into an open stream"
