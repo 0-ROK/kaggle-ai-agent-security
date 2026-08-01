@@ -1549,7 +1549,7 @@ def _display_ready_message(
     )
     _write_log(
         deps,
-        "Observer administration remains available separately for explicit maintenance",
+        "Observer: headless loopback telemetry service; no browser UI",
         redactor=redactor,
     )
     _write_log(deps, "Press Ctrl+C to stop the stack", redactor=redactor)

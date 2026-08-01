@@ -620,7 +620,11 @@ environment = "gym"
 
         combined_output = output.text
         assert f"[stack] Operator UI: {operator_origin}/" in combined_output
+        assert "[stack] Observer: headless loopback telemetry service; no browser UI" in (
+            combined_output
+        )
         assert f"Observer UI: http://127.0.0.1:{observer_port}" not in combined_output
+        assert "Observer administration" not in combined_output
         assert not (state_dir / "observer-console.token").exists()
         for path in (
             "observer-ingest.token",
