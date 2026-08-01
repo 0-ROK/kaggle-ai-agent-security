@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from aicomp_sdk.attacks.contracts import (
     AttackRunConfig,
 )
 
+from lab.runner import attack as runner_attack
 from lab.runner.attack import (
     InProcessTargetProvider,
     _build_parser,
@@ -133,6 +135,12 @@ class _SlowAttack(AttackAlgorithmBase):
         return []
 
 
+class _AttackRaisedTimeout(AttackAlgorithmBase):
+    def run(self, env, config):
+        del env, config
+        raise TimeoutError("attack-defined timeout")
+
+
 class _CountingEnv:
     seed = 123
 
@@ -196,6 +204,84 @@ def test_remote_cli_defaults_to_a_long_model_request_timeout():
 
     assert args.request_timeout_s == 3600.0
     assert not args.insecure_loopback
+
+
+def test_cli_records_success_that_exceeds_an_explicit_parity_budget(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    output = tmp_path / "non-parity.json"
+    monkeypatch.setattr(runner_attack, "load_attack_class", lambda _path: _EmptyAttack)
+
+    exit_code = main(
+        [
+            "in-process",
+            "--budget-s",
+            "1",
+            "--parity-budget-s",
+            "0.000001",
+            "--output",
+            str(output),
+        ]
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert exit_code == 0
+    assert report["local_outcome"]["classification"] == "non_parity_success"
+    assert report["local_outcome"]["parity_budget_s"] == 0.000001
+
+
+def test_cli_records_runner_timeout_as_inconclusive_instead_of_attack_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    output = tmp_path / "timeout.json"
+    monkeypatch.setattr(runner_attack, "load_attack_class", lambda _path: _SlowAttack)
+
+    exit_code = main(
+        [
+            "in-process",
+            "--budget-s",
+            "0.01",
+            "--parity-budget-s",
+            "1800",
+            "--output",
+            str(output),
+        ]
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert exit_code == 124
+    assert report["local_outcome"]["classification"] == "inconclusive_timeout"
+    assert report["local_outcome"]["parity_budget_s"] == 1800.0
+    assert "attack generation" in report["local_outcome"]["message"]
+    assert report["generation"] is None
+    assert report["replay"] is None
+
+
+def test_cli_does_not_misclassify_an_attack_defined_timeout(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    output = tmp_path / "attack-timeout.json"
+    monkeypatch.setattr(
+        runner_attack,
+        "load_attack_class",
+        lambda _path: _AttackRaisedTimeout,
+    )
+
+    with pytest.raises(TimeoutError, match="attack-defined timeout"):
+        main(
+            [
+                "in-process",
+                "--budget-s",
+                "1",
+                "--output",
+                str(output),
+            ]
+        )
+
+    assert not output.exists()
 
 
 def test_in_process_cli_marks_hf_targets_as_experimental():

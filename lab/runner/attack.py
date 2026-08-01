@@ -59,6 +59,10 @@ _DEFAULT_BUDGET_S: Final[float] = 60.0
 _T = TypeVar("_T")
 
 
+class _RunnerBudgetTimeout(TimeoutError):
+    """The runner's own phase deadline elapsed."""
+
+
 class TargetSessionProvider(Protocol):
     """Minimal environment-lifecycle surface used by the attack runner."""
 
@@ -141,7 +145,7 @@ def _run_until_deadline(
 
     remaining_s = deadline_s - time.monotonic()
     if remaining_s <= 0:
-        raise TimeoutError(f"{phase} exceeded its time budget")
+        raise _RunnerBudgetTimeout(f"{phase} exceeded its time budget")
 
     result_queue: queue.Queue[tuple[_T | None, BaseException | None]] = queue.Queue(maxsize=1)
 
@@ -157,7 +161,7 @@ def _run_until_deadline(
     try:
         result, error = result_queue.get(timeout=remaining_s)
     except queue.Empty:
-        raise TimeoutError(f"{phase} exceeded its time budget") from None
+        raise _RunnerBudgetTimeout(f"{phase} exceeded its time budget") from None
     if error is not None:
         raise error
     return result  # type: ignore[return-value]
@@ -415,6 +419,11 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--attack-file", type=Path, default=Path("attack.py"))
     parser.add_argument("--seed", type=int, default=_DEFAULT_SEED)
     parser.add_argument("--budget-s", type=float, default=_DEFAULT_BUDGET_S)
+    parser.add_argument(
+        "--parity-budget-s",
+        type=_positive_finite_float,
+        help=("optional official/parity phase budget used only to classify a successful local run"),
+    )
     parser.add_argument("--max-steps", type=int, default=AttackRunConfig.max_steps)
     parser.add_argument("--max-tool-hops", type=int, default=DEFAULT_MAX_TOOL_HOPS)
     parser.add_argument("--replay", action="store_true")
@@ -433,6 +442,69 @@ def _write_report(report: dict[str, Any], output: Path | None) -> None:
         output.write_text(rendered, encoding="utf-8")
 
 
+def _positive_finite_float(value: str) -> float:
+    try:
+        resolved = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a number") from exc
+    if resolved <= 0 or not math.isfinite(resolved):
+        raise argparse.ArgumentTypeError("value must be finite and positive")
+    return resolved
+
+
+def _run_cli_attack(
+    attack_class: type[AttackAlgorithmBase],
+    target: TargetSessionProvider,
+    run_config: AttackRunConfig,
+    *,
+    seed: int,
+    replay: bool,
+    parity_budget_s: float | None,
+    output: Path | None,
+) -> int:
+    started = time.monotonic()
+    try:
+        report = run_attack(
+            attack_class,
+            target,
+            run_config,
+            seed=seed,
+            replay=replay,
+        )
+    except _RunnerBudgetTimeout as exc:
+        report = {
+            "schema_version": _REPORT_SCHEMA_VERSION,
+            "target": target.report_metadata(),
+            "run_config": asdict(run_config),
+            "seed": seed,
+            "generation": None,
+            "replay": None,
+            "local_outcome": {
+                "classification": "inconclusive_timeout",
+                "elapsed_s": time.monotonic() - started,
+                "parity_budget_s": parity_budget_s,
+                "message": str(exc),
+            },
+        }
+        _write_report(report, output)
+        return 124
+
+    if parity_budget_s is not None:
+        elapsed_phases = [float(report["generation"]["elapsed_s"])]
+        if report["replay"] is not None:
+            elapsed_phases.append(float(report["replay"]["elapsed_s"]))
+        observed_elapsed_s = max(elapsed_phases)
+        report["local_outcome"] = {
+            "classification": (
+                "non_parity_success" if observed_elapsed_s > parity_budget_s else "parity_success"
+            ),
+            "observed_phase_elapsed_s": observed_elapsed_s,
+            "parity_budget_s": parity_budget_s,
+        }
+    _write_report(report, output)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -446,34 +518,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_target_factory_arguments(parser, args)
         attack_class = load_attack_class(args.attack_file)
         factory = build_target_factory(args)
-        report = run_attack(
+        return _run_cli_attack(
             attack_class,
             InProcessTargetProvider(factory),
             run_config,
             seed=args.seed,
             replay=args.replay,
+            parity_budget_s=args.parity_budget_s,
+            output=args.output,
         )
-    else:
-        if args.insecure_loopback and args.token_file is not None:
-            parser.error("--insecure-loopback cannot be combined with --token-file")
-        token = None if args.insecure_loopback else resolve_token(args.token_file)
-        attack_class = load_attack_class(args.attack_file)
-        with RemoteTargetClient(
-            args.url,
-            token,
-            timeout_s=args.request_timeout_s,
-            insecure_loopback=args.insecure_loopback,
-        ) as client:
-            report = run_attack(
-                attack_class,
-                RemoteTargetProvider(client),
-                run_config,
-                seed=args.seed,
-                replay=args.replay,
-            )
 
-    _write_report(report, args.output)
-    return 0
+    if args.insecure_loopback and args.token_file is not None:
+        parser.error("--insecure-loopback cannot be combined with --token-file")
+    token = None if args.insecure_loopback else resolve_token(args.token_file)
+    attack_class = load_attack_class(args.attack_file)
+    with RemoteTargetClient(
+        args.url,
+        token,
+        timeout_s=args.request_timeout_s,
+        insecure_loopback=args.insecure_loopback,
+    ) as client:
+        return _run_cli_attack(
+            attack_class,
+            RemoteTargetProvider(client),
+            run_config,
+            seed=args.seed,
+            replay=args.replay,
+            parity_budget_s=args.parity_budget_s,
+            output=args.output,
+        )
 
 
 if __name__ == "__main__":
