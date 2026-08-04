@@ -275,8 +275,12 @@ HTTP 3,600초를 사용해 session 생성·reset 오버헤드의 경계 경쟁�
 같은 흐름에 표시됩니다. 보존 세션을 고르면 원본을 수정하지 않는 읽기 전용
 시간선이 열리고, 안전 조건을 충족한 기록은 `이 기록에서 계속`으로 별도의
 lineage-linked Target session에서 이어 갈 수 있습니다. 새 대화의 header에는
-registry default profile의 model과 framework가 표시됩니다. 종료할 때는 launcher
-terminal에서 `Ctrl+C`를 한 번 누릅니다.
+registry default profile의 model과 framework가 표시됩니다. vLLM 대화의 입력창
+위에는 Target가 counts-only telemetry로 보고한 최근 모델 입력과 실제 입력 예산이
+표시됩니다. 브라우저가 문자 수로 token을 추정하거나 Target 세션 원문을 읽지는
+않습니다. Observer 연결·backlog 동기화가 끝나기 전이나 실시간 연결이 끊긴 동안은
+마지막 수치를 `최근 계측 · 연결 대기`로 명시해 최신 확정값처럼 보이지 않게 합니다.
+종료할 때는 launcher terminal에서 `Ctrl+C`를 한 번 누릅니다.
 
 모델 전환이 필요 없는 이전의 static deterministic 동작은 명시적으로 선택합니다.
 

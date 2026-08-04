@@ -827,6 +827,23 @@ text·reasoning·tool-call delta와 tool 진행 단계를 표시하고, 원래 t
 없는 HF/deterministic은 phase와 완료 결과를 표시합니다. Observer 장애는 대화를
 막지 않습니다.
 
+vLLM profile에서는 composer의 `모델 입력` runway가 현재 conversation에 고정된
+manifest와 같은 run/session의 최신 `context.evaluated`만 사용합니다. 분자는 최근
+모델 호출의 `prompt_tokens`, 분모는 output reserve를 제외한 `input_budget`입니다.
+cache hit도 실제 context를 차지하므로 사용량에서 빼지 않습니다. 이 값은 디스크에
+보존된 transcript 크기나 현재 textarea까지 포함한 추정값이 아니며, final usage가
+도착하기 전에는 직전 값과 `갱신 중`을 표시합니다. interaction이 rollback되면 그
+interaction의 임시 계측은 폐기하고 이전 확정값으로 돌아갑니다. Observer가 없거나
+계수가 manifest와 맞지 않으면 0을 만들지 않고 각각 `계측 미설정` 또는 `계측 오류`로
+표시합니다. EventSource의 socket `open`만으로 최신 상태라고 간주하지 않으며,
+Observer reader가 backlog page를 실제로 소진하며 검증된 cursor와 함께 내보내는
+typed `caught-up`을 Reader client가 확인하고, Operator Gateway가 이를
+`live-caught-up`으로 전달한 뒤에만 확정 상태로 올립니다. 일반 heartbeat는 연결
+liveness에만 사용합니다. 그 전이나 SSE 연결이 중단된 동안은 마지막 수치를 유지하되
+`최근 계측 · 연결 대기`로 낮춰 표시하고, 아직 수신값이 없으면 숫자 없이 연결 대기
+상태를 표시합니다. archive 화면은 active conversation의 live 계측이나 manifest를
+참조하지 않습니다. Target 저장/API나 별도 Target query는 추가하지 않습니다.
+
 통합 보존 기록은 Observer가 SQLite에 보존한 system/user message, assistant text,
 reasoning, tool schema·arguments·result, guardrail과 SDK debug payload를
 run/session별로 읽습니다. 자동 data expiry는 없고 통합 Operator에는 archive
@@ -844,6 +861,8 @@ transcript로 새 Target session을 만듭니다.
 - 640px 이하에서 topbar·identity chip·composer action이 줄바꿈된다.
 - 320px에서도 로그인, archive session 선택·continuation, 새 대화, 환경 상세,
   전송·retry control을 사용할 수 있다.
+- 기본·대화 집중·600px 이하 높이에서도 composer의 모델 입력 계측이 보이고,
+  normal·주의·한계 임박 상태가 색상뿐 아니라 문구로도 구분된다.
 - Enter는 전송, Shift+Enter는 줄바꿈이며 pending 중 새 대화와 composer가
   비활성화된다.
 - run을 바꿀 때 session 목록이 새 run 범위로 초기화되고, 과거 시각·manifest가
