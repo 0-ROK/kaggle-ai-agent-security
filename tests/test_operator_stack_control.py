@@ -195,6 +195,32 @@ def test_request_schema_rejects_unknown_fields_methods_and_bad_ids() -> None:
         assert captured.value.code == "control_invalid_message"
 
 
+def test_retirement_ready_wire_schema_is_exact() -> None:
+    request = {
+        "version": 1,
+        "request_id": 9,
+        "method": "transition.retirement_ready",
+        "params": {
+            "operation_id": "operation_abcdefghijklmnop",
+            "generation": 4,
+        },
+    }
+
+    validated = validate_control_request(request)
+    assert validated.method == "transition.retirement_ready"
+    assert validated.params == request["params"]
+
+    for invalid_params in (
+        {"operation_id": "operation_abcdefghijklmnop"},
+        {"generation": 4},
+        {**request["params"], "config_fingerprint": _FINGERPRINT},
+        {**request["params"], "unexpected": True},
+    ):
+        with pytest.raises(ControlProtocolError) as captured:
+            validate_control_request({**request, "params": invalid_params})
+        assert captured.value.code == "control_invalid_message"
+
+
 def test_begin_is_global_idempotent_and_queues_only_one_lifecycle_command() -> None:
     state = _state()
     params = {
@@ -218,6 +244,41 @@ def test_begin_is_global_idempotent_and_queues_only_one_lifecycle_command() -> N
             {**params, "expected_generation": 0},
         )
     assert conflict.value.code == "idempotency_conflict"
+
+
+def test_retirement_ready_is_phase_bound_idempotent_and_queues_once() -> None:
+    state = _state()
+    operation_id, generation = _begin(state)
+    assert state.next_command(timeout_s=0).method == "transition.begin"
+    params = {"operation_id": operation_id, "generation": generation}
+
+    with pytest.raises(ControlStateError) as premature:
+        state.handle("transition.retirement_ready", params)
+    assert premature.value.code == "invalid_transition_state"
+
+    state.set_phase(operation_id, TransitionPhase.FLUSHING_PRE_RETIREMENT)
+    first = state.handle("transition.retirement_ready", params)
+    replay = state.handle("transition.retirement_ready", params)
+
+    assert first == replay
+    command = state.next_command(timeout_s=0)
+    assert command is not None
+    assert command.method == "transition.retirement_ready"
+    assert command.params == {}
+    assert command.requires_acknowledgement is False
+    assert state.next_command(timeout_s=0) is None
+
+    state.set_phase(operation_id, TransitionPhase.AWAITING_CONVERSATION_RETIREMENT)
+    later_replay = state.handle("transition.retirement_ready", params)
+    assert later_replay["operation"]["phase"] == "awaiting_conversation_retirement"
+    assert state.next_command(timeout_s=0) is None
+
+    with pytest.raises(ControlProtocolError) as stale:
+        state.handle(
+            "transition.retirement_ready",
+            {"operation_id": operation_id, "generation": generation + 1},
+        )
+    assert stale.value.code == "control_invalid_message"
 
 
 def test_static_mode_rejects_switching_but_still_exposes_state() -> None:

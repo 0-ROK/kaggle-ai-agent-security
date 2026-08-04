@@ -336,8 +336,38 @@ class ModelTransitionController:
         binding_changed = False
         staged: _TargetClient | None = None
         try:
+            preflight_state, preflight = self._wait_for_phase(
+                operation_id,
+                TransitionPhase.FLUSHING_PRE_RETIREMENT,
+                deadline,
+            )
+            if preflight.get("status") in _TERMINAL_STATUSES:
+                if not self._reconcile_retained_target_failure(
+                    operation,
+                    preflight_state,
+                    preflight,
+                ):
+                    self._mark_service_unavailable()
+                return
             self._check_running(deadline)
             self._target.flush_telemetry(timeout_s=self._flush_timeout_s)
+            self._request(
+                "transition.retirement_ready",
+                {"operation_id": operation_id, "generation": generation},
+            )
+            approval_state, approval = self._wait_for_phase(
+                operation_id,
+                TransitionPhase.AWAITING_CONVERSATION_RETIREMENT,
+                deadline,
+            )
+            if approval.get("status") in _TERMINAL_STATUSES:
+                if not self._reconcile_retained_target_failure(
+                    operation,
+                    approval_state,
+                    approval,
+                ):
+                    self._mark_service_unavailable()
+                return
             self._check_running(deadline)
             self._service.retire_conversations_for_model_transition()
             retired = True

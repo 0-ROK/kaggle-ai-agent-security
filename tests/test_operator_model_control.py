@@ -138,16 +138,30 @@ def _wait_until(predicate: Callable[[], bool]) -> None:
 def test_success_waits_for_commit_ack_before_atomic_service_activation() -> None:
     events: list[str] = []
     service = _service()
+    service.retire_conversations_for_model_transition.side_effect = lambda: events.append("retire")
     service.activate_model_target.side_effect = lambda *_: events.append("activate")
     service.complete_model_transition.side_effect = lambda: events.append("complete")
     current = _target(_OLD_FINGERPRINT)
     staged = _target(_NEW_FINGERPRINT)
+    retirement_ready = False
+    retired = False
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal retirement_ready, retired
         events.append(method)
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "transition.retirement_ready":
+            retirement_ready = True
+            return {"operation": _operation(phase="flushing_pre_retirement")}
+        if method == "transition.retired":
+            retired = True
+            return {"operation": _operation(phase="flushing_post_retirement")}
         if method == "state.get":
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
+            if not retired:
+                return _state(transition=_operation(phase="awaiting_conversation_retirement"))
             awaiting = _operation(
                 phase="awaiting_operator_commit",
                 generation=5,
@@ -188,6 +202,8 @@ def test_success_waits_for_commit_ack_before_atomic_service_activation() -> None
     assert accepted["replayed"] is False
     _wait_until(lambda: service.complete_model_transition.called)
 
+    assert events.index("transition.retirement_ready") < events.index("retire")
+    assert events.index("retire") < events.index("transition.retired")
     assert events.index("transition.commit") < events.index("activate")
     assert events.index("activate") < events.index("transition.activated")
     assert events.index("transition.activated") < events.index("complete")
@@ -217,6 +233,8 @@ def test_busy_request_is_rejected_and_same_request_is_replayed_once() -> None:
         del params
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "state.get":
+            return _state(transition=_operation(phase="flushing_pre_retirement"))
         return {"operation": _operation(phase="aborting")}
 
     control = _control(request)
@@ -330,6 +348,8 @@ def test_snapshot_and_transition_begin_do_not_invert_controller_and_wire_locks()
                 return _state()
             if method == "transition.begin":
                 return {"operation": _operation(), "replayed": False}
+            if method == "state.get":
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
             return {"operation": _operation(phase="aborting")}
 
     controller = ModelTransitionController(
@@ -366,6 +386,8 @@ def test_failure_before_retirement_aborts_control_then_reopens_service() -> None
         methods.append(method)
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "state.get":
+            return _state(transition=_operation(phase="flushing_pre_retirement"))
         return {"operation": _operation(phase="aborting")}
 
     controller = ModelTransitionController(
@@ -377,6 +399,7 @@ def test_failure_before_retirement_aborts_control_then_reopens_service() -> None
     controller.request_transition("new", _REQUEST_ID, True)
     _wait_until(lambda: service.abort_model_transition.called)
     assert "transition.abort" in methods
+    assert "transition.retirement_ready" not in methods
     service.retire_conversations_for_model_transition.assert_not_called()
     service.mark_model_unavailable.assert_not_called()
     controller.close()
@@ -397,19 +420,24 @@ def test_terminal_available_failure_retains_current_target_and_releases_gate() -
     terminal["error_code"] = "observer_unavailable"
     failed_state = _state(transition=None, manifest=current.manifest)
     failed_state["operations"] = [copy.deepcopy(terminal)]
+    retirement_ready = False
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal retirement_ready
         del params
         events.append(method)
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
-        if method == "transition.retired":
+        if method == "transition.retirement_ready":
+            retirement_ready = True
             return {
                 "operation": _operation(
-                    phase="flushing_post_retirement",
+                    phase="flushing_pre_retirement",
                 )
             }
         if method == "state.get":
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
             return copy.deepcopy(failed_state)
         if method == "transition.abort":
             pytest.fail("a terminal supervisor operation must not be aborted again")
@@ -426,12 +454,13 @@ def test_terminal_available_failure_retains_current_target_and_releases_gate() -
     controller.request_transition("new", _REQUEST_ID, True)
     _wait_until(lambda: service.abort_model_transition.called)
 
-    service.retire_conversations_for_model_transition.assert_called_once_with()
+    service.retire_conversations_for_model_transition.assert_not_called()
     service.abort_model_transition.assert_called_once_with()
     service.activate_model_target.assert_not_called()
     service.complete_model_transition.assert_not_called()
     service.mark_model_unavailable.assert_not_called()
-    assert events.index("state.get") < events.index("abort_service_gate")
+    assert events.index("transition.retirement_ready") < events.index("abort_service_gate")
+    assert "transition.retired" not in events
     assert "transition.abort" not in events
     factory.assert_not_called()
     current.close.assert_not_called()
@@ -455,18 +484,30 @@ def test_failure_after_retirement_waits_for_rollback_and_rebinds_fresh_client() 
     current = _target(_OLD_FINGERPRINT)
     recovered = _target(_OLD_FINGERPRINT)
     methods: list[str] = []
+    retirement_ready = False
+    retired = False
     abort_seen = False
     activated_seen = False
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        nonlocal abort_seen, activated_seen
+        nonlocal abort_seen, activated_seen, retirement_ready, retired
         methods.append(method)
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "transition.retirement_ready":
+            retirement_ready = True
+            return {"operation": _operation(phase="flushing_pre_retirement")}
+        if method == "transition.retired":
+            retired = True
+            return {"operation": _operation(phase="flushing_post_retirement")}
         if method == "transition.abort":
             abort_seen = True
             return {"operation": _operation(phase="aborting")}
         if method == "state.get" and not abort_seen:
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
+            if not retired:
+                return _state(transition=_operation(phase="awaiting_conversation_retirement"))
             return _state(transition=_operation(phase="awaiting_operator_commit"))
         if method == "state.get" and not activated_seen:
             rollback = _operation(
@@ -547,6 +588,8 @@ def test_supervisor_started_rollback_rebinds_recovered_target_without_aborting()
     current.close.side_effect = lambda **_: events.append("close_previous")
     recovered = _target(_OLD_FINGERPRINT)
     factory = Mock(return_value=recovered)
+    retirement_ready = False
+    retired = False
     activated_seen = False
 
     rollback = _operation(
@@ -587,17 +630,25 @@ def test_supervisor_started_rollback_rebinds_recovered_target_without_aborting()
         return state
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        nonlocal activated_seen
+        nonlocal activated_seen, retirement_ready, retired
         events.append(method)
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "transition.retirement_ready":
+            retirement_ready = True
+            return {"operation": _operation(phase="flushing_pre_retirement")}
         if method == "transition.retired":
+            retired = True
             return {
                 "operation": _operation(
                     phase="flushing_post_retirement",
                 )
             }
         if method == "state.get":
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
+            if not retired:
+                return _state(transition=_operation(phase="awaiting_conversation_retirement"))
             return recovered_state() if activated_seen else _state(transition=rollback)
         if method == "transition.binding_ready":
             assert params["generation"] == 6
@@ -656,14 +707,26 @@ def test_supervisor_started_rollback_rebinds_recovered_target_without_aborting()
 def test_failed_rollback_terminal_marks_service_unavailable_without_rebinding() -> None:
     service = _service()
     current = _target(_OLD_FINGERPRINT)
+    retirement_ready = False
+    retired = False
     abort_seen = False
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        nonlocal abort_seen
+        nonlocal abort_seen, retirement_ready, retired
         del params
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "transition.retirement_ready":
+            retirement_ready = True
+            return {"operation": _operation(phase="flushing_pre_retirement")}
+        if method == "transition.retired":
+            retired = True
+            return {"operation": _operation(phase="flushing_post_retirement")}
         if method == "state.get" and not abort_seen:
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
+            if not retired:
+                return _state(transition=_operation(phase="awaiting_conversation_retirement"))
             return _state(transition=_operation(phase="awaiting_operator_commit"))
         if method == "transition.abort":
             abort_seen = True
@@ -703,14 +766,25 @@ def test_failed_rollback_terminal_marks_service_unavailable_without_rebinding() 
 
 def test_lost_control_after_retirement_never_guesses_and_marks_target_unavailable() -> None:
     service = _service()
+    retirement_ready = False
+    retired = False
 
     def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal retirement_ready, retired
         del params
         if method == "transition.begin":
             return {"operation": _operation(), "replayed": False}
+        if method == "transition.retirement_ready":
+            retirement_ready = True
+            return {"operation": _operation(phase="flushing_pre_retirement")}
         if method == "transition.retired":
-            return {"operation": _operation(phase="awaiting_conversation_retirement")}
+            retired = True
+            return {"operation": _operation(phase="flushing_post_retirement")}
         if method == "state.get":
+            if not retirement_ready:
+                return _state(transition=_operation(phase="flushing_pre_retirement"))
+            if not retired:
+                return _state(transition=_operation(phase="awaiting_conversation_retirement"))
             raise ControlProtocolError("control_eof")
         return {"operation": _operation()}
 

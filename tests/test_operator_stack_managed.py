@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import socket
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -428,6 +429,30 @@ def _bundle(
     )
 
 
+def _retirement_waiter(
+    begin: LifecycleCommand,
+) -> Callable[..., LifecycleCommand]:
+    retirement_ready = LifecycleCommand(
+        method="transition.retirement_ready",
+        operation_id=begin.operation_id,
+        generation=begin.generation,
+    )
+    retired = LifecycleCommand(
+        method="transition.retired",
+        operation_id=begin.operation_id,
+        generation=begin.generation,
+    )
+
+    def wait(*_args: Any, methods: set[str], **_kwargs: Any) -> LifecycleCommand:
+        if "transition.retirement_ready" in methods:
+            return retirement_ready
+        if "transition.retired" in methods:
+            return retired
+        pytest.fail(f"unexpected lifecycle wait: {sorted(methods)}")
+
+    return wait
+
+
 def _managed_worker_runtime() -> managed._ProfileRuntime:
     profile = _profile(
         "worker",
@@ -710,15 +735,10 @@ def test_failed_candidate_restarts_previous_profile_or_marks_target_unavailable(
         generation=1,
         params={"profile_id": second_profile.id},
     )
-    retired = LifecycleCommand(
-        method="transition.retired",
-        operation_id=begin.operation_id,
-        generation=1,
-    )
     state = _RecordingState()
     events: list[tuple[Any, ...]] = []
 
-    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: retired)
+    monkeypatch.setattr(managed, "_wait_command", _retirement_waiter(begin))
     monkeypatch.setattr(stack, "_observer_readiness_check", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         managed,
@@ -836,15 +856,10 @@ def test_target_stop_followed_by_port_cleanup_failure_forces_rollback(
         generation=1,
         params={"profile_id": second_profile.id},
     )
-    retired = LifecycleCommand(
-        method="transition.retired",
-        operation_id=begin.operation_id,
-        generation=1,
-    )
     state = _RecordingState()
     events: list[tuple[Any, ...]] = []
 
-    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: retired)
+    monkeypatch.setattr(managed, "_wait_command", _retirement_waiter(begin))
     monkeypatch.setattr(stack, "_observer_readiness_check", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         stack,
@@ -916,7 +931,7 @@ def test_target_stop_followed_by_port_cleanup_failure_forces_rollback(
     ) in state.phases
 
 
-def test_dead_observer_is_rechecked_before_active_target_is_stopped(
+def test_observer_preflight_failure_preserves_active_target_before_retirement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -931,16 +946,101 @@ def test_dead_observer_is_rechecked_before_active_target_is_stopped(
         generation=1,
         params={"profile_id": second_profile.id},
     )
-    retired = LifecycleCommand(
-        method="transition.retired",
+    retirement_ready = LifecycleCommand(
+        method="transition.retirement_ready",
         operation_id=begin.operation_id,
         generation=1,
+    )
+    state = _RecordingState()
+    waits: list[set[str]] = []
+    readiness_checks: list[str] = []
+    stopped: list[str] = []
+
+    def wait_command(*_args: Any, methods: set[str], **_kwargs: Any) -> LifecycleCommand:
+        waits.append(methods)
+        return retirement_ready
+
+    def fail_readiness(*_args: Any, **_kwargs: Any) -> None:
+        readiness_checks.append("authenticated")
+        raise stack.StackError("Observer readiness failed")
+
+    monkeypatch.setattr(managed, "_wait_command", wait_command)
+    monkeypatch.setattr(stack, "_observer_readiness_check", fail_readiness)
+    monkeypatch.setattr(
+        managed,
+        "_stop_bundle",
+        lambda bundle, **_kwargs: stopped.append(bundle.runtime.profile.id),
+    )
+
+    result = managed._run_transition(
+        begin,
+        active,
+        runtimes={first_profile.id: first, second_profile.id: second},
+        state=state,
+        config=_config(tmp_path),
+        prepared=stack.PreparedStack(
+            stack.StackPaths.from_state_dir(tmp_path),
+            _credentials(),
+            -1,
+        ),
+        observer=stack.RunningChild(
+            stack.ChildSpec("observer", ("python",)),
+            _StaticProcess(),
+        ),
+        operator=stack.RunningChild(
+            stack.ChildSpec("operator", ("python",)),
+            _StaticProcess(),
+        ),
+        children=[],
+        deps=stack.RuntimeDeps(output=io.StringIO()),
+        redactor=stack._Redactor(),
+        stop_requested=lambda: False,
+        pump=object(),
+    )
+
+    assert result is active
+    assert readiness_checks == ["authenticated"]
+    assert waits == [{"transition.retirement_ready", "transition.abort"}]
+    assert stopped == []
+    assert state.phases == [("flushing_pre_retirement", {})]
+    assert state.failures == [
+        {
+            "status": TransitionStatus.FAILED,
+            "error_code": "observer_unavailable",
+            "active_profile_id": first_profile.id,
+            "active_manifest": active.manifest,
+            "generation": active.generation,
+            "target_available": True,
+        }
+    ]
+
+
+def test_observer_loss_during_operator_preflush_is_classified_before_retirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_profile = _profile("rules-a", environment="sandbox")
+    second_profile = _profile("rules-b", environment="gym")
+    first = managed._ProfileRuntime(first_profile, None, None)
+    second = managed._ProfileRuntime(second_profile, None, None)
+    active = _bundle(first, generation=1, fingerprint_character="a")
+    begin = LifecycleCommand(
+        method="transition.begin",
+        operation_id="operation_1234567890abcdef",
+        generation=1,
+        params={"profile_id": second_profile.id},
+    )
+    aborted = LifecycleCommand(
+        method="transition.abort",
+        operation_id=begin.operation_id,
+        generation=begin.generation,
+        params={"reason_code": "target_client_failed"},
     )
     state = _RecordingState()
     readiness_checks: list[str] = []
     stopped: list[str] = []
 
-    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: retired)
+    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: aborted)
     monkeypatch.setattr(
         stack,
         "_observer_readiness_check",
@@ -979,8 +1079,140 @@ def test_dead_observer_is_rechecked_before_active_target_is_stopped(
     )
 
     assert result is active
-    assert readiness_checks == ["authenticated"]
+    assert readiness_checks == []
     assert stopped == []
+    assert state.phases == [("flushing_pre_retirement", {})]
+    assert state.failures == [
+        {
+            "status": TransitionStatus.FAILED,
+            "error_code": "observer_unavailable",
+            "active_profile_id": first_profile.id,
+            "active_manifest": active.manifest,
+            "generation": active.generation,
+            "target_available": True,
+        }
+    ]
+
+
+def test_observer_transition_check_polls_around_authenticated_readiness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class _ObservedProcess:
+        stdout = None
+
+        def poll(self) -> None:
+            events.append("poll")
+
+    monkeypatch.setattr(
+        stack,
+        "_observer_readiness_check",
+        lambda *_args, **_kwargs: events.append("authenticated"),
+    )
+
+    managed._require_observer_available(
+        stack.RunningChild(
+            stack.ChildSpec("observer", ("python",)),
+            _ObservedProcess(),
+        ),
+        config=_config(tmp_path),
+        prepared=stack.PreparedStack(
+            stack.StackPaths.from_state_dir(tmp_path),
+            _credentials(),
+            -1,
+        ),
+        deps=stack.RuntimeDeps(output=io.StringIO()),
+    )
+
+    assert events == ["poll", "authenticated", "poll"]
+
+
+def test_second_observer_check_failure_preserves_target_after_conversation_retirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_profile = _profile("rules-a", environment="sandbox")
+    second_profile = _profile("rules-b", environment="gym")
+    first = managed._ProfileRuntime(first_profile, None, None)
+    second = managed._ProfileRuntime(second_profile, None, None)
+    active = _bundle(first, generation=1, fingerprint_character="a")
+    begin = LifecycleCommand(
+        method="transition.begin",
+        operation_id="operation_1234567890abcdef",
+        generation=1,
+        params={"profile_id": second_profile.id},
+    )
+    state = _RecordingState()
+    waits: list[set[str]] = []
+    readiness_checks: list[str] = []
+    stopped: list[str] = []
+
+    def wait_command(*_args: Any, methods: set[str], **_kwargs: Any) -> LifecycleCommand:
+        waits.append(methods)
+        method = (
+            "transition.retirement_ready"
+            if "transition.retirement_ready" in methods
+            else "transition.retired"
+        )
+        return LifecycleCommand(
+            method=method,
+            operation_id=begin.operation_id,
+            generation=begin.generation,
+        )
+
+    def check_readiness(*_args: Any, **_kwargs: Any) -> None:
+        readiness_checks.append("authenticated")
+        if len(readiness_checks) == 2:
+            raise stack.StackError("Observer failed after retirement approval")
+
+    monkeypatch.setattr(managed, "_wait_command", wait_command)
+    monkeypatch.setattr(stack, "_observer_readiness_check", check_readiness)
+    monkeypatch.setattr(
+        managed,
+        "_stop_bundle",
+        lambda bundle, **_kwargs: stopped.append(bundle.runtime.profile.id),
+    )
+
+    result = managed._run_transition(
+        begin,
+        active,
+        runtimes={first_profile.id: first, second_profile.id: second},
+        state=state,
+        config=_config(tmp_path),
+        prepared=stack.PreparedStack(
+            stack.StackPaths.from_state_dir(tmp_path),
+            _credentials(),
+            -1,
+        ),
+        observer=stack.RunningChild(
+            stack.ChildSpec("observer", ("python",)),
+            _StaticProcess(),
+        ),
+        operator=stack.RunningChild(
+            stack.ChildSpec("operator", ("python",)),
+            _StaticProcess(),
+        ),
+        children=[],
+        deps=stack.RuntimeDeps(output=io.StringIO()),
+        redactor=stack._Redactor(),
+        stop_requested=lambda: False,
+        pump=object(),
+    )
+
+    assert result is active
+    assert waits == [
+        {"transition.retirement_ready", "transition.abort"},
+        {"transition.retired", "transition.abort"},
+    ]
+    assert readiness_checks == ["authenticated", "authenticated"]
+    assert stopped == []
+    assert state.phases == [
+        ("flushing_pre_retirement", {}),
+        ("awaiting_conversation_retirement", {}),
+        ("flushing_post_retirement", {}),
+    ]
     assert state.failures == [
         {
             "status": TransitionStatus.FAILED,
@@ -1008,15 +1240,10 @@ def test_incomplete_candidate_cleanup_marks_unavailable_without_rollback(
         generation=1,
         params={"profile_id": second_profile.id},
     )
-    retired = LifecycleCommand(
-        method="transition.retired",
-        operation_id=begin.operation_id,
-        generation=1,
-    )
     state = _RecordingState()
     events: list[tuple[Any, ...]] = []
 
-    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: retired)
+    monkeypatch.setattr(managed, "_wait_command", _retirement_waiter(begin))
     monkeypatch.setattr(stack, "_observer_readiness_check", lambda *_args, **_kwargs: None)
 
     def stop_bundle(
@@ -1111,15 +1338,10 @@ def test_incomplete_partial_launch_cleanup_prevents_rollback(
         generation=1,
         params={"profile_id": second_profile.id},
     )
-    retired = LifecycleCommand(
-        method="transition.retired",
-        operation_id=begin.operation_id,
-        generation=1,
-    )
     state = _RecordingState()
     launched: list[str] = []
 
-    monkeypatch.setattr(managed, "_wait_command", lambda *_args, **_kwargs: retired)
+    monkeypatch.setattr(managed, "_wait_command", _retirement_waiter(begin))
     monkeypatch.setattr(stack, "_observer_readiness_check", lambda *_args, **_kwargs: None)
 
     def stop_active(

@@ -57,6 +57,7 @@ CONTROL_METHODS: Final[frozenset[str]] = frozenset(
         "hello",
         "state.get",
         "transition.begin",
+        "transition.retirement_ready",
         "transition.retired",
         "transition.binding_ready",
         "transition.commit",
@@ -254,6 +255,7 @@ class _Operation:
     error_code: str | None = None
     rollback_code: str | None = None
     target_available: bool = True
+    retirement_ready_requested: bool = False
     retired_requested: bool = False
     binding_fingerprint: str | None = None
     commit_fingerprint: str | None = None
@@ -417,6 +419,7 @@ class ModelControlState:
         if method == "transition.begin":
             return self._begin(params)
         if method in {
+            "transition.retirement_ready",
             "transition.retired",
             "transition.binding_ready",
             "transition.commit",
@@ -683,7 +686,9 @@ class ModelControlState:
             if params["generation"] != operation.generation:
                 raise ControlProtocolError("control_invalid_message")
             fingerprint = params.get("config_fingerprint")
-            if method == "transition.retired" and operation.retired_requested:
+            if method == "transition.retirement_ready" and operation.retirement_ready_requested:
+                replayed = True
+            elif method == "transition.retired" and operation.retired_requested:
                 replayed = True
             elif method == "transition.binding_ready" and operation.binding_fingerprint:
                 self._require_idempotent_value(
@@ -720,7 +725,11 @@ class ModelControlState:
                 if operation.status is not TransitionStatus.RUNNING:
                     raise ControlStateError("invalid_transition_state")
                 payload: dict[str, Any] = {}
-                if method == "transition.retired":
+                if method == "transition.retirement_ready":
+                    if operation.phase is not TransitionPhase.FLUSHING_PRE_RETIREMENT:
+                        raise ControlStateError("invalid_transition_state")
+                    operation.retirement_ready_requested = True
+                elif method == "transition.retired":
                     if operation.phase is not TransitionPhase.AWAITING_CONVERSATION_RETIREMENT:
                         raise ControlStateError("invalid_transition_state")
                     operation.retired_requested = True
@@ -1149,7 +1158,7 @@ def _validate_params(method: str, params: dict[str, Any]) -> None:
             {"operation_id", "generation", "reason_code"}
             if method == "transition.abort"
             else {"operation_id", "generation"}
-            if method == "transition.retired"
+            if method in {"transition.retirement_ready", "transition.retired"}
             else {"operation_id", "generation", "config_fingerprint"}
         ),
         context="transition params",
@@ -1159,7 +1168,7 @@ def _validate_params(method: str, params: dict[str, Any]) -> None:
     if method == "transition.abort":
         if common["reason_code"] not in ABORT_REASON_CODES:
             raise ControlProtocolError("control_invalid_message")
-    elif method != "transition.retired":
+    elif method not in {"transition.retirement_ready", "transition.retired"}:
         if (
             type(common["config_fingerprint"]) is not str
             or _CONFIG_FINGERPRINT_RE.fullmatch(common["config_fingerprint"]) is None

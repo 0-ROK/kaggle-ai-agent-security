@@ -2289,6 +2289,38 @@ def test_model_transition_gate_blocks_new_work_until_atomic_activation() -> None
     assert new_client.sessions[0].requests == []
 
 
+def test_pre_retirement_transition_abort_reopens_retained_conversation() -> None:
+    client = FakeTargetClient()
+    service = make_service(client)
+    conversation = service.create_conversation("owner-a")
+
+    service.prepare_model_transition()
+    with pytest.raises(OperatorError) as blocked:
+        service.send_message(
+            "owner-a",
+            conversation["id"],
+            client_message_id="blocked-during-preflight",
+            content="must wait for observer preflight",
+        )
+    assert_error(blocked, status=409, code="model_transition_in_progress")
+
+    service.abort_model_transition()
+    retained = service.current_conversation("owner-a")
+    assert retained is not None
+    assert retained["id"] == conversation["id"]
+    assert client.sessions[0].close_calls == 0
+    assert client.sessions[0].abandon_calls == 0
+
+    service.send_message(
+        "owner-a",
+        conversation["id"],
+        client_message_id="after-preflight-failure",
+        content="composer reopened",
+    )
+    assert len(client.sessions[0].requests) == 1
+    assert client.sessions[0].requests[0][0] == "composer reopened"
+
+
 def test_logout_during_transition_uses_strict_retirement_semantics() -> None:
     client = FakeTargetClient()
     service = make_service(client)

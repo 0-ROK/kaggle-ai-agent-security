@@ -623,6 +623,31 @@ def _transition_error_code(exc: BaseException) -> str:
     return "target_transition_failed"
 
 
+def _require_observer_available(
+    observer: stack.RunningChild,
+    *,
+    config: stack.StackConfig,
+    prepared: stack.PreparedStack,
+    deps: stack.RuntimeDeps,
+) -> None:
+    """Prove the Observer stayed alive across an authenticated readiness check."""
+
+    try:
+        if observer.process.poll() is not None:
+            raise stack.StackError("Observer process is unavailable")
+        stack._observer_readiness_check(
+            config,
+            prepared.credentials,
+            opener=deps.opener,
+            timeout_s=min(2.0, config.startup_timeout_s),
+            clock=deps.clock,
+        )
+        if observer.process.poll() is not None:
+            raise stack.StackError("Observer process is unavailable")
+    except Exception as exc:
+        raise stack.StackError("Observer is unavailable for model transition") from exc
+
+
 def _run_transition(
     begin: LifecycleCommand,
     active: _TargetBundle,
@@ -647,6 +672,49 @@ def _run_transition(
         return active
 
     state.set_phase(operation_id, TransitionPhase.FLUSHING_PRE_RETIREMENT)
+    retirement_ready = _wait_command(
+        state,
+        operation_id=operation_id,
+        methods={"transition.retirement_ready", "transition.abort"},
+        config=config,
+        deps=deps,
+        stop_requested=stop_requested,
+        pump=pump,
+        observer=observer,
+        operator=operator,
+        active=active,
+        candidate=None,
+    )
+    if retirement_ready.method == "transition.abort":
+        try:
+            _require_observer_available(
+                observer,
+                config=config,
+                prepared=prepared,
+                deps=deps,
+            )
+        except stack.StackError:
+            code = "observer_unavailable"
+        else:
+            code = "operator_aborted"
+        _complete_available_failure(state, operation_id, active, code=code)
+        return active
+    try:
+        _require_observer_available(
+            observer,
+            config=config,
+            prepared=prepared,
+            deps=deps,
+        )
+    except stack.StackError:
+        _complete_available_failure(
+            state,
+            operation_id,
+            active,
+            code="observer_unavailable",
+        )
+        return active
+
     state.set_phase(operation_id, TransitionPhase.AWAITING_CONVERSATION_RETIREMENT)
     retired = _wait_command(
         state,
@@ -670,20 +738,15 @@ def _run_transition(
     candidate: _TargetBundle | None = None
     generation = active.generation
     try:
-        try:
-            stack._observer_readiness_check(
-                config,
-                prepared.credentials,
-                opener=deps.opener,
-                timeout_s=min(2.0, config.startup_timeout_s),
-                clock=deps.clock,
-            )
-            if observer.process.poll() is not None:
-                raise stack.StackError("Observer process is unavailable")
-        except Exception as exc:
-            raise stack.StackError(
-                "Observer is unavailable before the active Target is stopped"
-            ) from exc
+        # The Operator has already confirmed strict conversation retirement.
+        # This second guard protects the still-running Target from a later
+        # Observer failure; only the pre-approval guard can preserve sessions.
+        _require_observer_available(
+            observer,
+            config=config,
+            prepared=prepared,
+            deps=deps,
+        )
         _stop_bundle(
             active,
             config=config,
