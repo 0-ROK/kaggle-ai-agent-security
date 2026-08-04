@@ -259,18 +259,41 @@ def continuation_browser_source(transcript: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def continuation_eligibility(
+    *,
+    run_id: str = "archived-run",
+    session_id: str = "archived-session",
+) -> dict[str, Any]:
+    return {
+        "source": {"run_id": run_id, "session_id": session_id},
+        "snapshot_cursor": 12,
+        "snapshot_current": True,
+        "lifecycle": {
+            "state": "terminal",
+            "kind": "session.deleted",
+            "cursor": 12,
+        },
+        "eligible": True,
+        "reason_code": None,
+    }
+
+
 class FakeArchive:
     def __init__(
         self,
         *,
         error: Exception | None = None,
         continuation: dict[str, Any] | None = None,
+        eligibility: dict[str, Any] | None = None,
         continuation_entered: threading.Event | None = None,
         continuation_release: threading.Event | None = None,
     ) -> None:
         self.error = error
         self.continuation_body = (
             continuation_transcript() if continuation is None else copy.deepcopy(continuation)
+        )
+        self.eligibility_body = (
+            continuation_eligibility() if eligibility is None else copy.deepcopy(eligibility)
         )
         self.continuation_entered = continuation_entered
         self.continuation_release = continuation_release
@@ -378,6 +401,27 @@ class FakeArchive:
         if self.error is not None:
             raise self.error
         return copy.deepcopy(self.continuation_body)
+
+    def continuation_eligibility(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot: str,
+    ) -> dict[str, Any]:
+        values = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "snapshot": snapshot,
+        }
+        self.calls.append(("continuation_eligibility", copy.deepcopy(values)))
+        if self.continuation_entered is not None:
+            self.continuation_entered.set()
+        if self.continuation_release is not None and not self.continuation_release.wait(timeout=5):
+            raise RuntimeError("test continuation eligibility release timed out")
+        if self.error is not None:
+            raise self.error
+        return copy.deepcopy(self.eligibility_body)
 
 
 class FakeModelController:
@@ -1253,39 +1297,9 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
         ]
 
 
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        (None, {"eligible": True, "reason_code": None}),
-        (
-            ObserverReaderError(
-                404,
-                "continuation_source_not_found",
-                "private observer detail",
-            ),
-            {
-                "eligible": False,
-                "reason_code": "continuation_source_not_found",
-            },
-        ),
-        (
-            ObserverReaderError(
-                409,
-                "continuation_source_ineligible",
-                "private observer detail",
-            ),
-            {
-                "eligible": False,
-                "reason_code": "continuation_source_ineligible",
-            },
-        ),
-    ],
-)
-def test_archive_continuation_eligibility_preflights_the_exact_snapshot(
-    error: Exception | None,
-    expected: dict[str, Any],
-) -> None:
-    archive = FakeArchive(error=error)
+def test_archive_continuation_eligibility_preflights_the_exact_snapshot() -> None:
+    expected = continuation_eligibility()
+    archive = FakeArchive(eligibility=expected)
     with running_operator(archive=archive) as (url, server, target):
         opener, _session = _login(url, server)
         source = continuation_browser_source(continuation_transcript())
@@ -1302,9 +1316,93 @@ def test_archive_continuation_eligibility_preflights_the_exact_snapshot(
         assert payload == expected
         assert "messages" not in payload
         assert "private" not in json.dumps(payload)
-        assert archive.calls == [("continuation", source)]
+        assert archive.calls == [("continuation_eligibility", source)]
         with _request(opener, url, server, "/v1/conversation") as response:
             assert json.load(response) == {"conversation": None}
+        assert target.sessions == []
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        {
+            **continuation_eligibility(),
+            "lifecycle": {"state": "active", "kind": None, "cursor": None},
+            "eligible": False,
+            "reason_code": "session_not_terminal",
+        },
+        {
+            **continuation_eligibility(),
+            "lifecycle": {"state": "poisoned", "kind": None, "cursor": 11},
+            "eligible": False,
+            "reason_code": "session_poisoned",
+        },
+        {
+            **continuation_eligibility(),
+            "lifecycle": {"state": "invalid", "kind": None, "cursor": None},
+            "eligible": False,
+            "reason_code": "session_lifecycle_invalid",
+        },
+        {
+            **continuation_eligibility(),
+            "snapshot_current": False,
+            "eligible": False,
+            "reason_code": "snapshot_stale",
+        },
+        {
+            **continuation_eligibility(),
+            "eligible": False,
+            "reason_code": "continuation_source_ineligible",
+        },
+    ],
+)
+def test_archive_continuation_eligibility_preserves_factual_verdicts(
+    verdict: dict[str, Any],
+) -> None:
+    archive = FakeArchive(eligibility=verdict)
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        source = continuation_browser_source(continuation_transcript())
+        with _request(
+            opener,
+            url,
+            server,
+            "/v1/archive/continuation-eligibility",
+            method="POST",
+            body={"source": source},
+        ) as response:
+            assert json.load(response) == verdict
+
+        assert archive.calls == [("continuation_eligibility", source)]
+        assert target.sessions == []
+
+
+def test_archive_continuation_eligibility_preserves_missing_source_as_404() -> None:
+    archive = FakeArchive(
+        error=ObserverReaderError(
+            404,
+            "continuation_source_not_found",
+            "private observer detail",
+        )
+    )
+    with running_operator(archive=archive) as (url, server, target):
+        opener, _session = _login(url, server)
+        source = continuation_browser_source(continuation_transcript())
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _request(
+                opener,
+                url,
+                server,
+                "/v1/archive/continuation-eligibility",
+                method="POST",
+                body={"source": source},
+            )
+
+        assert caught.value.code == 404
+        error = _error(caught.value)
+        assert error["code"] == "continuation_source_not_found"
+        assert "private" not in error["message"]
+        assert archive.calls == [("continuation_eligibility", source)]
         assert target.sessions == []
 
 
@@ -1435,6 +1533,7 @@ def test_archive_continuation_eligibility_prefers_revoked_auth_over_archive_resu
     ("status", "code", "expected_status", "expected_code"),
     [
         (400, "invalid_archive_query", 502, "archive_unavailable"),
+        (404, "endpoint_not_found", 502, "archive_unavailable"),
         (502, "observer_internal_error", 502, "archive_unavailable"),
         (504, "observer_timeout", 504, "archive_timeout"),
     ],
@@ -1481,7 +1580,7 @@ def test_archive_continuation_revalidates_after_a_successful_preflight() -> None
             method="POST",
             body={"source": source},
         ) as response:
-            assert json.load(response) == {"eligible": True, "reason_code": None}
+            assert json.load(response) == continuation_eligibility()
 
         archive.error = ObserverReaderError(
             409,
@@ -1505,7 +1604,7 @@ def test_archive_continuation_revalidates_after_a_successful_preflight() -> None
         assert _error(caught.value)["code"] == "continuation_source_ineligible"
         assert target.sessions == []
         assert archive.calls == [
-            ("continuation", source),
+            ("continuation_eligibility", source),
             ("continuation", source),
         ]
 

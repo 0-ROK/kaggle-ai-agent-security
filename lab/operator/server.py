@@ -635,25 +635,14 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         archive = self._archive_client()
 
         def fetch_eligibility() -> dict[str, Any]:
-            try:
-                continuation = _continuation_call(
-                    lambda: archive.continuation(
-                        run_id,
-                        session_id,
-                        snapshot=snapshot,
-                    )
+            eligibility = _continuation_call(
+                lambda: archive.continuation_eligibility(
+                    run_id,
+                    session_id,
+                    snapshot=snapshot,
                 )
-            except OperatorError as exc:
-                if exc.code in {
-                    "continuation_source_not_found",
-                    "continuation_source_ineligible",
-                }:
-                    return {
-                        "eligible": False,
-                        "reason_code": exc.code,
-                    }
-                raise
-            if continuation.get("source") != {
+            )
+            if eligibility.get("source") != {
                 "run_id": run_id,
                 "session_id": session_id,
             }:
@@ -662,7 +651,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                     "archive_unavailable",
                     "archive returned an invalid continuation source",
                 )
-            return {"eligible": True, "reason_code": None}
+            return eligibility
 
         eligibility = self._authenticated_call(
             presented_session,

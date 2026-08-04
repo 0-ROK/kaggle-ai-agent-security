@@ -486,6 +486,31 @@ class ObserverReaderClient:
 class ObserverArchiveClient(ObserverReaderClient):
     """Read bounded run/session catalogs with a dedicated archive credential."""
 
+    def continuation_eligibility(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot: str,
+    ) -> dict[str, Any]:
+        """Fetch the finality verdict for one exact archive snapshot."""
+
+        run_id = _scope_identifier(run_id, name="run_id")
+        session_id = _scope_identifier(session_id, name="session_id")
+        query = urllib.parse.urlencode(
+            {
+                "run_id": run_id,
+                "session_id": session_id,
+                "snapshot": _archive_snapshot(snapshot),
+            }
+        )
+        response = self._request_json(f"/v1/read/archive/continuation-eligibility?{query}")
+        return _validate_continuation_eligibility(
+            response,
+            run_id=run_id,
+            session_id=session_id,
+        )
+
     def continuation(
         self,
         run_id: str,
@@ -759,6 +784,96 @@ class ObserverArchiveClient(ObserverReaderClient):
                 "observer archive returned an invalid session summary",
             )
         return dict(value)
+
+
+def _validate_continuation_eligibility(
+    value: Any,
+    *,
+    run_id: str,
+    session_id: str,
+) -> dict[str, Any]:
+    fields = {
+        "source",
+        "snapshot_cursor",
+        "snapshot_current",
+        "lifecycle",
+        "eligible",
+        "reason_code",
+    }
+    if type(value) is not dict or set(value) != fields:
+        raise _invalid_continuation_eligibility()
+    source = value["source"]
+    if (
+        type(source) is not dict
+        or set(source) != {"run_id", "session_id"}
+        or source != {"run_id": run_id, "session_id": session_id}
+    ):
+        raise _invalid_continuation_eligibility()
+    snapshot_cursor = value["snapshot_cursor"]
+    snapshot_current = value["snapshot_current"]
+    eligible = value["eligible"]
+    if (
+        type(snapshot_cursor) is not int
+        or not 0 <= snapshot_cursor <= 2**63 - 1
+        or type(snapshot_current) is not bool
+        or type(eligible) is not bool
+    ):
+        raise _invalid_continuation_eligibility()
+
+    lifecycle = value["lifecycle"]
+    if type(lifecycle) is not dict or set(lifecycle) != {"state", "kind", "cursor"}:
+        raise _invalid_continuation_eligibility()
+    state = lifecycle["state"]
+    kind = lifecycle["kind"]
+    cursor = lifecycle["cursor"]
+    if state not in {"active", "poisoned", "terminal", "invalid"}:
+        raise _invalid_continuation_eligibility()
+    if state == "terminal":
+        if (
+            kind not in {"session.deleted", "session.expired"}
+            or type(cursor) is not int
+            or not 1 <= cursor <= snapshot_cursor
+        ):
+            raise _invalid_continuation_eligibility()
+    elif state == "poisoned":
+        if kind is not None or type(cursor) is not int or not 1 <= cursor <= snapshot_cursor:
+            raise _invalid_continuation_eligibility()
+    elif kind is not None or cursor is not None:
+        raise _invalid_continuation_eligibility()
+
+    reason_code = value["reason_code"]
+    if state == "active":
+        expected_reason = "session_not_terminal" if snapshot_current else "snapshot_stale"
+    elif state == "poisoned":
+        expected_reason = "session_poisoned"
+    elif state == "invalid":
+        expected_reason = "session_lifecycle_invalid"
+    elif not snapshot_current:
+        expected_reason = "snapshot_stale"
+    elif eligible:
+        expected_reason = None
+    else:
+        expected_reason = "continuation_source_ineligible"
+    if reason_code != expected_reason or eligible != (
+        state == "terminal" and snapshot_current and reason_code is None
+    ):
+        raise _invalid_continuation_eligibility()
+    return {
+        "source": dict(source),
+        "snapshot_cursor": snapshot_cursor,
+        "snapshot_current": snapshot_current,
+        "lifecycle": dict(lifecycle),
+        "eligible": eligible,
+        "reason_code": reason_code,
+    }
+
+
+def _invalid_continuation_eligibility() -> ObserverReaderError:
+    return _reader_error(
+        502,
+        "invalid_observer_response",
+        "observer archive returned an invalid continuation eligibility verdict",
+    )
 
 
 def _archive_query(

@@ -50,6 +50,10 @@ class ContinuationSourceIneligible(RuntimeError):
     """The requested source cannot safely produce a complete continuation."""
 
 
+class _ContinuationLifecycleInvalid(ContinuationSourceIneligible):
+    """The selected session or interaction lifecycle is internally ambiguous."""
+
+
 class ObserverStore:
     """Persist observer events without importing target execution code."""
 
@@ -419,6 +423,48 @@ class ObserverStore:
             row = self._connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
         return int(row[0])
 
+    def continuation_eligibility(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot_max_id: int,
+    ) -> dict[str, Any]:
+        """Describe whether one exact archive snapshot can be continued safely."""
+
+        _archive_identifier(run_id, name="run_id")
+        _archive_identifier(session_id, name="session_id")
+        _archive_snapshot(snapshot_max_id)
+        with self._lock:
+            verdict, session_row = self._continuation_lifecycle_locked(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+            )
+            if verdict["lifecycle"]["state"] != "terminal" or not verdict["snapshot_current"]:
+                return verdict
+            try:
+                self._continuation_transcript_locked(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    session_row=session_row,
+                )
+            except _ContinuationLifecycleInvalid:
+                return _continuation_eligibility_result(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    state="invalid",
+                    kind=None,
+                    cursor=None,
+                    eligible=False,
+                    reason_code="session_lifecycle_invalid",
+                )
+            except ContinuationSourceIneligible:
+                return {**verdict, "reason_code": "continuation_source_ineligible"}
+            return {**verdict, "eligible": True, "reason_code": None}
+
     def continuation_transcript(
         self,
         run_id: str,
@@ -437,8 +483,185 @@ class ObserverStore:
         _archive_identifier(session_id, name="session_id")
         _archive_snapshot(snapshot_max_id)
         with self._lock:
-            run_row = self._connection.execute(
+            verdict, session_row = self._continuation_lifecycle_locked(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+            )
+            if verdict["lifecycle"]["state"] != "terminal":
+                raise _ContinuationLifecycleInvalid(
+                    "continuation requires one final session lifecycle event"
+                )
+            if not verdict["snapshot_current"]:
+                raise ContinuationSourceIneligible(
+                    "continuation source snapshot is no longer current"
+                )
+            return self._continuation_transcript_locked(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+                session_row=session_row,
+            )
+
+    def _continuation_lifecycle_locked(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot_max_id: int,
+    ) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        session_row = self._connection.execute(
+            """
+            SELECT
+                COUNT(*),
+                MIN(id),
+                MAX(id),
+                MIN(sequence),
+                MAX(sequence),
+                COUNT(CASE WHEN kind IN ('session.deleted', 'session.expired') THEN 1 END)
+            FROM events
+            WHERE run_id = ? AND session_id = ? AND id <= ?
+            """,
+            (run_id, session_id, snapshot_max_id),
+        ).fetchone()
+        if int(session_row[0]) == 0:
+            raise ContinuationSourceNotFound(
+                "continuation source is not present in the selected archive snapshot"
+            )
+        snapshot_current = bool(
+            self._connection.execute(
                 """
+                SELECT NOT EXISTS(
+                    SELECT 1
+                    FROM events
+                    WHERE run_id = ? AND session_id = ? AND id > ?
+                )
+                """,
+                (run_id, session_id, snapshot_max_id),
+            ).fetchone()[0]
+        )
+        poisoned_row = self._connection.execute(
+            """
+            SELECT id
+            FROM events
+            WHERE run_id = ? AND session_id = ? AND id <= ?
+                AND kind = 'interaction.poisoned'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (run_id, session_id, snapshot_max_id),
+        ).fetchone()
+        if poisoned_row is not None:
+            return (
+                _continuation_eligibility_result(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    state="poisoned",
+                    kind=None,
+                    cursor=int(poisoned_row[0]),
+                    eligible=False,
+                    reason_code="session_poisoned",
+                    snapshot_current=snapshot_current,
+                ),
+                session_row,
+            )
+        invalidating_row = self._connection.execute(
+            """
+            SELECT 1
+            FROM events
+            WHERE run_id = ? AND session_id = ? AND id <= ?
+                AND kind IN ('session.reset', 'session.seed_changed', 'snapshot.restored')
+            LIMIT 1
+            """,
+            (run_id, session_id, snapshot_max_id),
+        ).fetchone()
+        if invalidating_row is not None:
+            return (
+                _continuation_eligibility_result(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    state="invalid",
+                    kind=None,
+                    cursor=None,
+                    eligible=False,
+                    reason_code="session_lifecycle_invalid",
+                    snapshot_current=snapshot_current,
+                ),
+                session_row,
+            )
+        terminal_count = int(session_row[5])
+        if terminal_count == 0:
+            return (
+                _continuation_eligibility_result(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    state="active",
+                    kind=None,
+                    cursor=None,
+                    eligible=False,
+                    reason_code=("session_not_terminal" if snapshot_current else "snapshot_stale"),
+                    snapshot_current=snapshot_current,
+                ),
+                session_row,
+            )
+        terminal_row = self._connection.execute(
+            """
+            SELECT id, sequence, kind
+            FROM events
+            WHERE run_id = ? AND session_id = ? AND id <= ?
+                AND kind IN ('session.deleted', 'session.expired')
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (run_id, session_id, snapshot_max_id),
+        ).fetchone()
+        if (
+            terminal_count != 1
+            or int(terminal_row[0]) != int(session_row[2])
+            or int(terminal_row[1]) != int(session_row[4])
+        ):
+            return (
+                _continuation_eligibility_result(
+                    run_id,
+                    session_id,
+                    snapshot_max_id=snapshot_max_id,
+                    state="invalid",
+                    kind=None,
+                    cursor=None,
+                    eligible=False,
+                    reason_code="session_lifecycle_invalid",
+                    snapshot_current=snapshot_current,
+                ),
+                session_row,
+            )
+        return (
+            _continuation_eligibility_result(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+                state="terminal",
+                kind=str(terminal_row[2]),
+                cursor=int(terminal_row[0]),
+                eligible=False,
+                reason_code=None if snapshot_current else "snapshot_stale",
+                snapshot_current=snapshot_current,
+            ),
+            session_row,
+        )
+
+    def _continuation_transcript_locked(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        snapshot_max_id: int,
+        session_row: tuple[Any, ...],
+    ) -> dict[str, Any]:
+        run_row = self._connection.execute(
+            """
                 WITH scoped AS (
                     SELECT *
                     FROM events
@@ -460,19 +683,11 @@ class ObserverStore:
                         LIMIT 1
                     )
                 FROM scoped
-                """,
-                (run_id, snapshot_max_id, TARGET_MANIFEST_KIND),
-            ).fetchone()
-            session_row = self._connection.execute(
-                """
-                SELECT COUNT(*), MIN(id), MAX(id), MIN(sequence), MAX(sequence)
-                FROM events
-                WHERE run_id = ? AND session_id = ? AND id <= ?
-                """,
-                (run_id, session_id, snapshot_max_id),
-            ).fetchone()
-            projection_row = self._connection.execute(
-                """
+            """,
+            (run_id, snapshot_max_id, TARGET_MANIFEST_KIND),
+        ).fetchone()
+        projection_row = self._connection.execute(
+            """
                 SELECT
                     COUNT(*),
                     COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0)
@@ -484,18 +699,18 @@ class ObserverStore:
                         'interaction.completed',
                         'interaction.rolled_back'
                     )
-                """,
-                (run_id, session_id, snapshot_max_id),
-            ).fetchone()
-            if (
-                int(projection_row[0]) > _MAX_CONTINUATION_SOURCE_ROWS
-                or int(projection_row[1]) > _MAX_CONTINUATION_SOURCE_BYTES
-            ):
-                raise ContinuationSourceIneligible(
-                    "continuation source projection exceeds its bounded input"
-                )
-            session_rows = self._connection.execute(
-                """
+            """,
+            (run_id, session_id, snapshot_max_id),
+        ).fetchone()
+        if (
+            int(projection_row[0]) > _MAX_CONTINUATION_SOURCE_ROWS
+            or int(projection_row[1]) > _MAX_CONTINUATION_SOURCE_BYTES
+        ):
+            raise ContinuationSourceIneligible(
+                "continuation source projection exceeds its bounded input"
+            )
+        session_rows = self._connection.execute(
+            """
                 SELECT id, sequence, kind, interaction_id, event_json
                 FROM events
                 WHERE run_id = ? AND session_id = ? AND id <= ?
@@ -507,22 +722,17 @@ class ObserverStore:
                 )
                 ORDER BY sequence ASC, id ASC
                 LIMIT ?
-                """,
-                (
-                    run_id,
-                    session_id,
-                    snapshot_max_id,
-                    _MAX_CONTINUATION_SOURCE_ROWS + 1,
-                ),
-            ).fetchall()
-            if len(session_rows) > _MAX_CONTINUATION_SOURCE_ROWS:
-                raise ContinuationSourceIneligible(
-                    "continuation source projection exceeds its bounded input"
-                )
-
-        if int(session_row[0]) == 0:
-            raise ContinuationSourceNotFound(
-                "continuation source is not present in the selected archive snapshot"
+            """,
+            (
+                run_id,
+                session_id,
+                snapshot_max_id,
+                _MAX_CONTINUATION_SOURCE_ROWS + 1,
+            ),
+        ).fetchall()
+        if len(session_rows) > _MAX_CONTINUATION_SOURCE_ROWS:
+            raise ContinuationSourceIneligible(
+                "continuation source projection exceeds its bounded input"
             )
         manifest = _continuation_manifest(run_row)
         pairs = _continuation_pairs(session_rows)
@@ -853,6 +1063,28 @@ def _seal_bounded_continuation(
     return best
 
 
+def _continuation_eligibility_result(
+    run_id: str,
+    session_id: str,
+    *,
+    snapshot_max_id: int,
+    state: str,
+    kind: str | None,
+    cursor: int | None,
+    eligible: bool,
+    reason_code: str | None,
+    snapshot_current: bool = True,
+) -> dict[str, Any]:
+    return {
+        "source": {"run_id": run_id, "session_id": session_id},
+        "snapshot_cursor": snapshot_max_id,
+        "snapshot_current": snapshot_current,
+        "lifecycle": {"state": state, "kind": kind, "cursor": cursor},
+        "eligible": eligible,
+        "reason_code": reason_code,
+    }
+
+
 def _continuation_manifest(row: tuple[Any, ...]) -> dict[str, Any]:
     event_count = int(row[0])
     first_sequence = None if row[3] is None else int(row[3])
@@ -914,14 +1146,16 @@ def _continuation_pairs(rows: Sequence[tuple[Any, ...]]) -> list[tuple[str, str]
             if kind in {"interaction.completed", "interaction.rolled_back"}
         ]
         if not terminal_indexes:
-            continue
+            raise _ContinuationLifecycleInvalid(
+                "continuation source contains an incomplete interaction lifecycle"
+            )
         if (
             len(start_indexes) != 1
             or len(terminal_indexes) != 1
             or start_indexes[0] != 0
             or terminal_indexes[0] != len(records) - 1
         ):
-            raise ContinuationSourceIneligible(
+            raise _ContinuationLifecycleInvalid(
                 "continuation source contains an ambiguous interaction lifecycle"
             )
         terminal_index = terminal_indexes[0]

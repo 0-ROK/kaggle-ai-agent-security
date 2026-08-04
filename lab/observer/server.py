@@ -311,6 +311,7 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             "/v1/read/archive/sessions",
             "/v1/read/archive/events",
             "/v1/read/archive/continuation",
+            "/v1/read/archive/continuation-eligibility",
         }
         if parsed.path not in known or self.observer.archive_reader_token is None:
             self._error(404, "endpoint_not_found", "endpoint was not found")
@@ -337,6 +338,9 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/read/archive/continuation":
             self._archive_continuation(parsed)
+            return
+        if parsed.path == "/v1/read/archive/continuation-eligibility":
+            self._archive_continuation_eligibility(parsed)
             return
         self._archive_events(parsed)
 
@@ -383,6 +387,43 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             )
             return
         self._json(200, transcript)
+
+    def _archive_continuation_eligibility(self, parsed: Any) -> None:
+        try:
+            query = _exact_query(
+                parsed.query,
+                required={"run_id", "session_id", "snapshot"},
+            )
+            run_id = _archive_identifier(query["run_id"], name="run_id")
+            session_id = _archive_identifier(query["session_id"], name="session_id")
+            snapshot_max_id = self.observer.archive_snapshot_max_id(
+                query["snapshot"],
+                run_id=run_id,
+                session_id=session_id,
+            )
+        except (TypeError, ValueError):
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        if self.command == "HEAD":
+            self._json(200, {})
+            return
+        if snapshot_max_id > self.observer.store.archive_snapshot_max_id():
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
+        try:
+            eligibility = self.observer.store.continuation_eligibility(
+                run_id,
+                session_id,
+                snapshot_max_id=snapshot_max_id,
+            )
+        except ContinuationSourceNotFound:
+            self._error(
+                404,
+                "continuation_source_not_found",
+                "continuation source was not found",
+            )
+            return
+        self._json(200, eligibility)
 
     def _archive_runs(self, parsed: Any) -> None:
         try:

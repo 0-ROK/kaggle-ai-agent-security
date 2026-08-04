@@ -481,8 +481,9 @@ def test_archive_client_rejects_invalid_continuation_snapshots_before_request(
         raise AssertionError(f"invalid snapshot reached transport: {path}")
 
     client._request_json = forbidden_request  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="opaque archive snapshot token"):
-        client.continuation("run_123", "session_123", snapshot=snapshot)
+    for method in (client.continuation, client.continuation_eligibility):
+        with pytest.raises(ValueError, match="opaque archive snapshot token"):
+            method("run_123", "session_123", snapshot=snapshot)
 
 
 def test_archive_client_rejects_invalid_summary_and_cursor_shapes() -> None:
@@ -538,6 +539,24 @@ def _sealed_continuation(
     )
 
 
+def _continuation_eligibility_response() -> dict:
+    return {
+        "source": {
+            "run_id": "run/legacy?value",
+            "session_id": "session/legacy?value",
+        },
+        "snapshot_cursor": 8,
+        "snapshot_current": True,
+        "lifecycle": {
+            "state": "terminal",
+            "kind": "session.deleted",
+            "cursor": 8,
+        },
+        "eligible": True,
+        "reason_code": None,
+    }
+
+
 def test_archive_client_validates_and_defensively_copies_a_continuation() -> None:
     client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
     sealed = _sealed_continuation()
@@ -566,6 +585,108 @@ def test_archive_client_validates_and_defensively_copies_a_continuation() -> Non
     transcript["source_manifest"]["backend_alias"] = "caller mutation"
     assert sealed["messages"][0]["content"] == "resume this"
     assert sealed["source_manifest"]["backend_alias"] == "deterministic_rules"
+
+
+def test_archive_client_strictly_validates_continuation_eligibility() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    response = _continuation_eligibility_response()
+    requested: list[str] = []
+
+    def request(path: str):
+        requested.append(path)
+        return response
+
+    client._request_json = request  # type: ignore[method-assign]
+    eligibility = client.continuation_eligibility(
+        "run/legacy?value",
+        "session/legacy?value",
+        snapshot=ARCHIVE_SNAPSHOT,
+    )
+
+    assert eligibility == response
+    assert requested == [
+        (
+            "/v1/read/archive/continuation-eligibility?"
+            "run_id=run%2Flegacy%3Fvalue&session_id=session%2Flegacy%3Fvalue"
+            f"&snapshot={ARCHIVE_SNAPSHOT}"
+        )
+    ]
+    eligibility["source"]["run_id"] = "caller mutation"
+    eligibility["lifecycle"]["state"] = "invalid"
+    assert response["source"]["run_id"] == "run/legacy?value"
+    assert response["lifecycle"]["state"] == "terminal"
+
+
+@pytest.mark.parametrize(
+    "invalid_kind",
+    [
+        "extra",
+        "missing",
+        "scope",
+        "snapshot_cursor",
+        "snapshot_current",
+        "state",
+        "terminal_kind",
+        "terminal_cursor",
+        "poisoned_kind",
+        "active_cursor",
+        "eligible_reason",
+        "stale_eligible",
+        "ineligible_reason",
+        "unknown_reason",
+    ],
+)
+def test_archive_client_rejects_invalid_continuation_eligibility(
+    invalid_kind: str,
+) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    response = _continuation_eligibility_response()
+    if invalid_kind == "extra":
+        response["private"] = "must not cross"
+    elif invalid_kind == "missing":
+        response.pop("snapshot_current")
+    elif invalid_kind == "scope":
+        response["source"]["session_id"] = "session_other"
+    elif invalid_kind == "snapshot_cursor":
+        response["snapshot_cursor"] = True
+    elif invalid_kind == "snapshot_current":
+        response["snapshot_current"] = 1
+    elif invalid_kind == "state":
+        response["lifecycle"]["state"] = "final"
+    elif invalid_kind == "terminal_kind":
+        response["lifecycle"]["kind"] = "interaction.completed"
+    elif invalid_kind == "terminal_cursor":
+        response["lifecycle"]["cursor"] = 9
+    elif invalid_kind == "poisoned_kind":
+        response.update({"eligible": False, "reason_code": "session_poisoned"})
+        response["lifecycle"] = {
+            "state": "poisoned",
+            "kind": "interaction.poisoned",
+            "cursor": 8,
+        }
+    elif invalid_kind == "active_cursor":
+        response.update({"eligible": False, "reason_code": "session_not_terminal"})
+        response["lifecycle"] = {"state": "active", "kind": None, "cursor": 8}
+    elif invalid_kind == "eligible_reason":
+        response["reason_code"] = "continuation_source_ineligible"
+    elif invalid_kind == "stale_eligible":
+        response["snapshot_current"] = False
+        response["reason_code"] = "snapshot_stale"
+    elif invalid_kind == "ineligible_reason":
+        response.update({"eligible": False, "reason_code": "session_not_terminal"})
+    else:
+        response.update({"eligible": False, "reason_code": "unknown_reason"})
+    client._request_json = lambda path: response  # type: ignore[method-assign]
+
+    with pytest.raises(ObserverReaderError) as rejected:
+        client.continuation_eligibility(
+            "run/legacy?value",
+            "session/legacy?value",
+            snapshot=ARCHIVE_SNAPSHOT,
+        )
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
 
 
 @pytest.mark.parametrize("invalid_kind", ["digest", "scope", "extra"])
@@ -611,5 +732,6 @@ def test_archive_client_rejects_invalid_continuation_scope(
 ) -> None:
     client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
 
-    with pytest.raises(ValueError):
-        client.continuation(run_id, session_id, snapshot=ARCHIVE_SNAPSHOT)
+    for method in (client.continuation, client.continuation_eligibility):
+        with pytest.raises(ValueError):
+            method(run_id, session_id, snapshot=ARCHIVE_SNAPSHOT)

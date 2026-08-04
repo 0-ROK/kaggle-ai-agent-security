@@ -88,6 +88,10 @@ def _continuation_event(
     )
 
 
+def _session_terminal(sequence: int, *, kind: str = "session.deleted") -> TelemetryEvent:
+    return _continuation_event(sequence, kind, {}, interaction_id=None)
+
+
 def test_store_persists_run_history_and_resumes_by_global_event_cursor(tmp_path: Path) -> None:
     db_path = tmp_path / "observer.sqlite3"
     store = ObserverStore(db_path)
@@ -419,6 +423,390 @@ def test_archive_event_pages_hold_the_first_page_snapshot_across_appends(
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("interaction_terminal", "terminal_payload"),
+    [
+        ("interaction.completed", {"result": {}}),
+        ("interaction.rolled_back", {"error_type": "RuntimeError"}),
+    ],
+)
+def test_continuation_eligibility_reports_an_active_session_without_unlocking_it(
+    tmp_path: Path,
+    interaction_terminal: str,
+    terminal_payload: dict,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "active", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "answer"},
+                ),
+                _continuation_event(4, interaction_terminal, terminal_payload),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+
+        assert store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        ) == {
+            "source": {
+                "run_id": "run_continue",
+                "session_id": "session_continue",
+            },
+            "snapshot_cursor": snapshot,
+            "snapshot_current": True,
+            "lifecycle": {
+                "state": "active",
+                "kind": None,
+                "cursor": None,
+            },
+            "eligible": False,
+            "reason_code": "session_not_terminal",
+        }
+        with pytest.raises(ContinuationSourceIneligible):
+            store.continuation_transcript(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=snapshot,
+            )
+    finally:
+        store.close()
+
+
+def test_continuation_eligibility_rejects_duplicate_session_terminals(tmp_path: Path) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "duplicate-terminal", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "answer"},
+                ),
+                _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
+                _session_terminal(6, kind="session.expired"),
+            ]
+        )
+
+        verdict = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=store.archive_snapshot_max_id(),
+        )
+        assert verdict["lifecycle"] == {
+            "state": "invalid",
+            "kind": None,
+            "cursor": None,
+        }
+        assert verdict["reason_code"] == "session_lifecycle_invalid"
+    finally:
+        store.close()
+
+
+def test_continuation_eligibility_accepts_one_terminal_session_snapshot(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "terminal", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "answer"},
+                ),
+                _continuation_event(4, "interaction.completed", {"result": {}}),
+                _continuation_event(
+                    5,
+                    "session.deleted",
+                    {},
+                    interaction_id=None,
+                ),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+
+        assert store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        ) == {
+            "source": {
+                "run_id": "run_continue",
+                "session_id": "session_continue",
+            },
+            "snapshot_cursor": snapshot,
+            "snapshot_current": True,
+            "lifecycle": {
+                "state": "terminal",
+                "kind": "session.deleted",
+                "cursor": snapshot,
+            },
+            "eligible": True,
+            "reason_code": None,
+        }
+    finally:
+        store.close()
+
+
+def test_continuation_snapshot_freshness_is_exact_scope_and_revalidated(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "freshness", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "answer"},
+                ),
+                _continuation_event(4, "interaction.completed", {"result": {}}),
+                _continuation_event(5, "session.deleted", {}, interaction_id=None),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+        store.append(
+            [
+                _continuation_event(
+                    6,
+                    "session.created",
+                    {},
+                    session_id="session_other",
+                    interaction_id=None,
+                )
+            ]
+        )
+
+        unrelated = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        )
+        assert unrelated["snapshot_current"] is True
+        assert unrelated["eligible"] is True
+
+        store.append(
+            [
+                _continuation_event(
+                    7,
+                    "snapshot.created",
+                    {},
+                    interaction_id=None,
+                )
+            ]
+        )
+        stale = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        )
+        assert stale == {
+            **unrelated,
+            "snapshot_current": False,
+            "eligible": False,
+            "reason_code": "snapshot_stale",
+        }
+        fresh = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=store.archive_snapshot_max_id(),
+        )
+        assert fresh["snapshot_current"] is True
+        assert fresh["lifecycle"] == {
+            "state": "invalid",
+            "kind": None,
+            "cursor": None,
+        }
+        assert fresh["reason_code"] == "session_lifecycle_invalid"
+        with pytest.raises(ContinuationSourceIneligible):
+            store.continuation_transcript(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=snapshot,
+            )
+    finally:
+        store.close()
+
+
+def test_continuation_eligibility_fails_closed_for_a_poisoned_session(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "poisoned", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "interaction.poisoned",
+                    {"stage": "rollback"},
+                ),
+                _continuation_event(4, "session.deleted", {}, interaction_id=None),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+
+        assert store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        ) == {
+            "source": {
+                "run_id": "run_continue",
+                "session_id": "session_continue",
+            },
+            "snapshot_cursor": snapshot,
+            "snapshot_current": True,
+            "lifecycle": {
+                "state": "poisoned",
+                "kind": None,
+                "cursor": 3,
+            },
+            "eligible": False,
+            "reason_code": "session_poisoned",
+        }
+        with pytest.raises(ContinuationSourceIneligible):
+            store.continuation_transcript(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=snapshot,
+            )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "invalidating_kind",
+    ["session.reset", "session.seed_changed", "snapshot.restored"],
+)
+def test_continuation_eligibility_rejects_state_rewinds_and_seed_changes(
+    tmp_path: Path,
+    invalidating_kind: str,
+) -> None:
+    store = ObserverStore(tmp_path / invalidating_kind / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "invalid", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "question"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "answer"},
+                ),
+                _continuation_event(4, "interaction.completed", {"result": {}}),
+                _continuation_event(5, invalidating_kind, {}, interaction_id=None),
+                _continuation_event(6, "session.expired", {}, interaction_id=None),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+
+        verdict = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        )
+        assert verdict["lifecycle"] == {
+            "state": "invalid",
+            "kind": None,
+            "cursor": None,
+        }
+        assert verdict["eligible"] is False
+        assert verdict["reason_code"] == "session_lifecycle_invalid"
+        with pytest.raises(ContinuationSourceIneligible):
+            store.continuation_transcript(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=snapshot,
+            )
+    finally:
+        store.close()
+
+
+def test_continuation_eligibility_rejects_a_terminal_session_with_incomplete_work(
+    tmp_path: Path,
+) -> None:
+    store = ObserverStore(tmp_path / "observer.sqlite3")
+    try:
+        store.append(
+            [
+                _manifest_event(1, "incomplete", run_id="run_continue"),
+                _continuation_event(
+                    2,
+                    "interaction.started",
+                    {"user_message": "unfinished"},
+                ),
+                _continuation_event(
+                    3,
+                    "agent.decision_emitted",
+                    {"type": "final_response", "text": "not terminal"},
+                ),
+                _continuation_event(4, "session.deleted", {}, interaction_id=None),
+            ]
+        )
+        snapshot = store.archive_snapshot_max_id()
+
+        verdict = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        )
+        assert verdict["lifecycle"] == {
+            "state": "invalid",
+            "kind": None,
+            "cursor": None,
+        }
+        assert verdict["reason_code"] == "session_lifecycle_invalid"
+        with pytest.raises(ContinuationSourceIneligible):
+            store.continuation_transcript(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=snapshot,
+            )
+    finally:
+        store.close()
+
+
 def test_continuation_transcript_is_snapshot_bound_terminal_and_redacted(
     tmp_path: Path,
 ) -> None:
@@ -497,18 +885,7 @@ def test_continuation_transcript_is_snapshot_bound_terminal_and_redacted(
                     {"error_type": "RuntimeError"},
                     interaction_id="interaction_rolled_back",
                 ),
-                _continuation_event(
-                    13,
-                    "interaction.started",
-                    {"user_message": "unfinished question"},
-                    interaction_id="interaction_unfinished",
-                ),
-                _continuation_event(
-                    14,
-                    "agent.decision_emitted",
-                    {"type": "final_response", "text": "unfinished answer"},
-                    interaction_id="interaction_unfinished",
-                ),
+                _session_terminal(13),
             ]
         )
         snapshot = store.archive_snapshot_max_id()
@@ -526,9 +903,9 @@ def test_continuation_transcript_is_snapshot_bound_terminal_and_redacted(
         assert transcript["cutoff"] == {
             "snapshot_max_event_id": snapshot,
             "first_event_id": 2,
-            "last_event_id": 14,
+            "last_event_id": 13,
             "first_sequence": 2,
-            "last_sequence": 14,
+            "last_sequence": 13,
         }
         assert transcript["completeness"] == "best_effort"
         assert transcript["messages"] == [
@@ -548,50 +925,8 @@ def test_continuation_transcript_is_snapshot_bound_terminal_and_redacted(
             "TOOL DECISION MUST NOT BECOME A MESSAGE",
             "OTHER SESSION MUST NOT LEAVE",
             "rolled back",
-            "unfinished",
         ):
             assert secret not in serialized
-
-        store.append(
-            [
-                _continuation_event(
-                    15,
-                    "interaction.started",
-                    {"user_message": "later question"},
-                    interaction_id="interaction_later",
-                ),
-                _continuation_event(
-                    16,
-                    "agent.decision_emitted",
-                    {"type": "final_response", "text": "later answer"},
-                    interaction_id="interaction_later",
-                ),
-                _continuation_event(
-                    17,
-                    "interaction.completed",
-                    {"result": {}},
-                    interaction_id="interaction_later",
-                ),
-            ]
-        )
-        assert (
-            store.continuation_transcript(
-                "run_continue",
-                "session_continue",
-                snapshot_max_id=snapshot,
-            )
-            == transcript
-        )
-        current = store.continuation_transcript(
-            "run_continue",
-            "session_continue",
-            snapshot_max_id=store.archive_snapshot_max_id(),
-        )
-        assert current["messages"][-2:] == [
-            {"role": "user", "content": "later question"},
-            {"role": "assistant", "content": "later answer"},
-        ]
-        assert current["digest"] != transcript["digest"]
     finally:
         store.close()
 
@@ -628,6 +963,7 @@ def test_continuation_transcript_keeps_newest_pairs_with_hard_bounds(
         )
         sequence += 3
     try:
+        events.append(_session_terminal(sequence))
         store.append(events)
         transcript = store.continuation_transcript(
             "run_continue",
@@ -687,6 +1023,7 @@ def test_continuation_transcript_drops_oldest_pairs_to_fit_the_character_bound(
         )
         sequence += 3
     try:
+        events.append(_session_terminal(sequence))
         store.append(events)
         transcript = store.continuation_transcript(
             "run_continue",
@@ -727,6 +1064,7 @@ def test_continuation_transcript_truncates_one_oversized_pair_without_orphaning_
                     {"type": "final_response", "text": "a" * 8_000},
                 ),
                 _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
             ]
         )
         transcript = store.continuation_transcript(
@@ -768,6 +1106,7 @@ def test_continuation_transcript_truncates_korean_and_emoji_by_unicode_code_poin
                     {"type": "final_response", "text": assistant_message},
                 ),
                 _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
             ]
         )
 
@@ -836,6 +1175,7 @@ def test_continuation_transcript_drops_oldest_pair_before_wire_truncating_latest
                     {"result": {}},
                     interaction_id="interaction_latest",
                 ),
+                _session_terminal(8),
             ]
         )
 
@@ -879,6 +1219,7 @@ def test_continuation_transcript_rejects_manifest_that_leaves_no_wire_safe_pair(
                     {"type": "final_response", "text": "a"},
                 ),
                 _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
             ]
         )
 
@@ -915,6 +1256,7 @@ def test_continuation_transcript_rejects_missing_or_unreliable_sources(
                         {"type": "final_response", "text": "answer"},
                     ),
                     _continuation_event(3, "interaction.completed", {"result": {}}),
+                    _session_terminal(4),
                 ]
             )
         elif source_state == "incomplete":
@@ -932,6 +1274,7 @@ def test_continuation_transcript_rejects_missing_or_unreliable_sources(
                         {"type": "final_response", "text": "answer"},
                     ),
                     _continuation_event(5, "interaction.completed", {"result": {}}),
+                    _session_terminal(6),
                 ]
             )
         else:
@@ -943,6 +1286,7 @@ def test_continuation_transcript_rejects_missing_or_unreliable_sources(
                         "interaction.started",
                         {"user_message": "unfinished"},
                     ),
+                    _session_terminal(3),
                 ]
             )
 
@@ -957,6 +1301,14 @@ def test_continuation_transcript_rejects_missing_or_unreliable_sources(
                 "session_continue",
                 snapshot_max_id=store.archive_snapshot_max_id(),
             )
+        if source_state in {"unknown", "incomplete"}:
+            verdict = store.continuation_eligibility(
+                "run_continue",
+                "session_continue",
+                snapshot_max_id=store.archive_snapshot_max_id(),
+            )
+            assert verdict["eligible"] is False
+            assert verdict["reason_code"] == "continuation_source_ineligible"
     finally:
         store.close()
 
@@ -988,14 +1340,23 @@ def test_continuation_transcript_rejects_every_dropped_event_marker(
                     {"type": "final_response", "text": "answer"},
                 ),
                 _continuation_event(5, "interaction.completed", {"result": {}}),
+                _session_terminal(6),
             ]
         )
 
+        snapshot = store.archive_snapshot_max_id()
+        verdict = store.continuation_eligibility(
+            "run_continue",
+            "session_continue",
+            snapshot_max_id=snapshot,
+        )
+        assert verdict["eligible"] is False
+        assert verdict["reason_code"] == "continuation_source_ineligible"
         with pytest.raises(ContinuationSourceIneligible):
             store.continuation_transcript(
                 "run_continue",
                 "session_continue",
-                snapshot_max_id=store.archive_snapshot_max_id(),
+                snapshot_max_id=snapshot,
             )
     finally:
         store.close()
@@ -1038,6 +1399,7 @@ def test_continuation_transcript_rejects_ambiguous_interaction_lifecycles(
                     _continuation_event(sequence, kind, payload)
                     for sequence, (kind, payload) in enumerate(records, start=2)
                 ],
+                _session_terminal(len(records) + 2),
             ]
         )
 
@@ -1101,6 +1463,7 @@ def test_continuation_transcript_rejects_unsafe_or_conflicting_final_decisions(
                 {"result": {}},
             )
         )
+        events.append(_session_terminal(len(events) + 1))
         store.append(events)
 
         with pytest.raises(ContinuationSourceIneligible):
@@ -1154,6 +1517,7 @@ def test_continuation_transcript_accepts_agreeing_debug_and_canonical_final_deci
                 {"result": {}},
             )
         )
+        events.append(_session_terminal(len(events) + 1))
         store.append(events)
 
         transcript = store.continuation_transcript(
@@ -1202,6 +1566,7 @@ def test_continuation_transcript_reads_only_lifecycle_rows_but_keeps_full_sessio
                     {"output": private_marker},
                 ),
                 _continuation_event(6, "interaction.completed", {"result": {}}),
+                _session_terminal(7),
             ]
         )
         original_loads = json.loads
@@ -1227,9 +1592,9 @@ def test_continuation_transcript_reads_only_lifecycle_rows_but_keeps_full_sessio
         assert transcript["cutoff"] == {
             "snapshot_max_event_id": snapshot,
             "first_event_id": 2,
-            "last_event_id": 6,
+            "last_event_id": 7,
             "first_sequence": 2,
-            "last_sequence": 6,
+            "last_sequence": 7,
         }
     finally:
         store.close()
@@ -1255,6 +1620,7 @@ def test_continuation_transcript_bounds_lifecycle_rows_before_projection(
                     {"type": "final_response", "text": "answer"},
                 ),
                 _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
             ]
         )
         monkeypatch.setattr("lab.observer.store._MAX_CONTINUATION_SOURCE_ROWS", 3)
@@ -1268,26 +1634,43 @@ def test_continuation_transcript_bounds_lifecycle_rows_before_projection(
             {"role": "assistant", "content": "answer"},
         ]
 
-        store.append(
-            [
-                _continuation_event(
-                    5,
-                    "interaction.started",
-                    {"user_message": "unfinished"},
-                    interaction_id="interaction_unfinished",
-                )
-            ]
-        )
         monkeypatch.setattr(
             "lab.observer.store._continuation_pairs",
             lambda rows: pytest.fail(f"unbounded rows reached the projector: {rows!r}"),
         )
-        with pytest.raises(ContinuationSourceIneligible, match="bounded input"):
-            store.continuation_transcript(
-                "run_continue",
-                "session_continue",
-                snapshot_max_id=store.archive_snapshot_max_id(),
+        oversized_store = ObserverStore(tmp_path / "oversized.sqlite3")
+        try:
+            oversized_store.append(
+                [
+                    _manifest_event(1, "oversized-source", run_id="run_continue"),
+                    _continuation_event(
+                        2,
+                        "interaction.started",
+                        {"user_message": "question"},
+                    ),
+                    _continuation_event(
+                        3,
+                        "agent.decision_emitted",
+                        {"type": "final_response", "text": "answer"},
+                    ),
+                    _continuation_event(4, "interaction.completed", {"result": {}}),
+                    _continuation_event(
+                        5,
+                        "interaction.started",
+                        {"user_message": "unfinished"},
+                        interaction_id="interaction_unfinished",
+                    ),
+                    _session_terminal(6),
+                ]
             )
+            with pytest.raises(ContinuationSourceIneligible, match="bounded input"):
+                oversized_store.continuation_transcript(
+                    "run_continue",
+                    "session_continue",
+                    snapshot_max_id=oversized_store.archive_snapshot_max_id(),
+                )
+        finally:
+            oversized_store.close()
     finally:
         store.close()
 
@@ -1321,6 +1704,7 @@ def test_continuation_transcript_bounds_source_bytes_before_materializing_rows(
                     {"type": "final_response", "text": "answer"},
                 ),
                 _continuation_event(5, "interaction.completed", {"result": {}}),
+                _session_terminal(6),
             ]
         )
         monkeypatch.setattr("lab.observer.store._MAX_CONTINUATION_SOURCE_BYTES", 512)
@@ -1363,6 +1747,7 @@ def test_continuation_transcript_rejects_every_invalid_interaction_identifier(
                     {"type": "final_response", "text": "answer"},
                 ),
                 _continuation_event(4, "interaction.completed", {"result": {}}),
+                _session_terminal(5),
             ]
         )
         with store._connection:
