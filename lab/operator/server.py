@@ -1085,12 +1085,18 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
         finally:
-            if stream is not None:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
-            self.operator.release_stream(owner_id, stream_token)
+            # Release authority before touching caller-owned iterator cleanup.
+            # A buggy or blocking close must never strand the owner's claim or
+            # let the dispatcher append a second HTTP response to this SSE.
             self.close_connection = True
+            self.operator.release_stream(owner_id, stream_token)
+            if stream is not None:
+                try:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        close()
+                except Exception:
+                    pass
 
     def _stream_is_live(self, session: str | None, owner_id: str, token: str) -> bool:
         """Return whether this stream still owns both its session and its claim."""

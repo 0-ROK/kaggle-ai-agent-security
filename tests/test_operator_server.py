@@ -2567,6 +2567,58 @@ def test_reader_failure_does_not_block_authoritative_message_completion() -> Non
         assert status == {"state": "unavailable", "label": "관측 중단"}
 
 
+def test_sse_releases_its_claim_when_reader_close_fails() -> None:
+    class CloseRaisingIterator:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("private reader failure")
+
+        def close(self) -> None:
+            self.close_calls += 1
+            raise RuntimeError("private close failure")
+
+    class CloseRaisingReader:
+        def __init__(self) -> None:
+            self.iterator = CloseRaisingIterator()
+
+        def stream(self, *_args, **_kwargs):
+            return self.iterator
+
+    reader = CloseRaisingReader()
+    with running_operator(reader=reader) as (url, server, _target):  # type: ignore[arg-type]
+        opener, _session = _login(url, server)
+        claims: list[tuple[str, str]] = []
+        original_acquire = server.acquire_stream
+
+        def acquire(owner_id: str) -> str:
+            token = original_acquire(owner_id)
+            claims.append((owner_id, token))
+            return token
+
+        server.acquire_stream = acquire
+        with _request(
+            opener,
+            url,
+            server,
+            (f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"),
+        ) as response:
+            body = response.read()
+
+        assert body.startswith(b"event: live-status\n")
+        assert b"HTTP/1.1" not in body
+        assert b"application/json" not in body
+        assert b"private" not in body
+        assert reader.iterator.close_calls == 1
+        assert len(claims) == 1
+        owner_id, token = claims[0]
+        assert not server.stream_is_current(owner_id, token)
+
+
 def test_logout_and_expiry_release_owned_target_sessions() -> None:
     clock = ManualClock()
     with running_operator(clock=clock) as (url, server, target):
