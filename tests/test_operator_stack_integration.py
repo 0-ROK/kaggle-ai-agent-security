@@ -16,8 +16,16 @@ from urllib import request
 
 import pytest
 
+from lab.client.observer import ObserverArchiveClient, ObserverReaderClient
+from lab.client.target import RemoteTargetClient
+
 ROOT = Path(__file__).resolve().parents[1]
 _WAIT_TIMEOUT_S = 20.0
+_TARGET_TOKEN = "Tt1Aa2Rr3Gg4Ee5Tt6Tt7Oo8Kk9Ee0Nn1"
+_OBSERVER_INGEST_TOKEN = "Ii1Nn2Gg3Ee4Ss5Tt6Aa7Bb8Cc9Dd0Ee1"
+_OBSERVER_READER_TOKEN = "Rr1Ee2Aa3Dd4Ee5Rr6Aa7Bb8Cc9Dd0Ee1"
+_OBSERVER_ARCHIVE_TOKEN = "Aa1Rr2Cc3Hh4Ii5Vv6Ee7Rr8Bb9Cc0Dd1"
+_OPERATOR_TOKEN = "Oo1Pp2Ee3Rr4Aa5Tt6Oo7Rr8Aa9Bb0Cc1"
 
 
 class _OutputCollector:
@@ -68,6 +76,105 @@ def _three_free_ports() -> tuple[int, int, int]:
     while len(ports) < 3:
         ports.add(_free_port())
     return tuple(ports)  # type: ignore[return-value]
+
+
+def _write_private_text(path: Path, value: str) -> None:
+    path.write_text(f"{value}\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _spawn_service(argv: list[str]) -> tuple[subprocess.Popen[str], _OutputCollector]:
+    process = subprocess.Popen(
+        argv,
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        start_new_session=True,
+    )
+    return process, _OutputCollector(process)
+
+
+def _wait_for_service_value(
+    process: subprocess.Popen[str],
+    factory: Any,
+    *,
+    label: str,
+    timeout_s: float = _WAIT_TIMEOUT_S,
+) -> Any:
+    deadline = time.monotonic() + timeout_s
+    last_error: BaseException | None = None
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            pytest.fail(f"{label} exited during readiness with status {process.returncode}")
+        try:
+            return factory()
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.05)
+    error_name = "none" if last_error is None else type(last_error).__name__
+    pytest.fail(f"{label} did not become ready (last error: {error_name})")
+
+
+def _process_group_module_rows(process_group: int, module: str) -> list[str]:
+    completed = subprocess.run(
+        ["ps", "-axo", "pid=,pgid=,command="],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    rows: list[str] = []
+    for raw_line in completed.stdout.splitlines():
+        fields = raw_line.strip().split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        _pid_text, group_text, command = fields
+        if int(group_text) == process_group and f"-m {module}" in command:
+            rows.append(raw_line.strip())
+    return rows
+
+
+def _wait_for_module_groups_to_retire(groups: dict[str, int]) -> None:
+    deadline = time.monotonic() + 10.0
+    remaining: dict[str, list[str]] = {}
+    while time.monotonic() < deadline:
+        remaining = {
+            module: rows
+            for module, process_group in groups.items()
+            if (rows := _process_group_module_rows(process_group, module))
+        }
+        if not remaining:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"service process groups retained module processes: {remaining!r}")
+
+
+def _stop_independent_service(process: subprocess.Popen[str], module: str) -> None:
+    process_group = process.pid
+    for signum, timeout_s in (
+        (signal.SIGINT, 5.0),
+        (signal.SIGTERM, 2.0),
+        (signal.SIGKILL, 1.0),
+    ):
+        if process.poll() is not None and not _process_group_module_rows(process_group, module):
+            return
+        try:
+            os.killpg(process_group, signum)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if process.poll() is not None and not _process_group_module_rows(process_group, module):
+                return
+            time.sleep(0.05)
+    if process.poll() is None:
+        process.wait(timeout=1.0)
+    assert not _process_group_module_rows(process_group, module)
 
 
 def _localhost_has_ipv6() -> bool:
@@ -646,3 +753,323 @@ environment = "gym"
         for module, pid in reversed(tuple(service_pids.items())):
             _stop_owned_child(pid, module)
         _wait_for_ports_to_close(ports)
+
+
+def test_independent_operator_crash_leaves_target_and_observer_available(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    state_dir = tmp_path / "independent-services"
+    state_dir.mkdir(mode=0o700)
+    ports = _three_free_ports()
+    target_port, observer_port, operator_port = ports
+    observer_url = f"http://127.0.0.1:{observer_port}"
+    target_url = f"http://127.0.0.1:{target_port}"
+    operator_url = f"http://localhost:{operator_port}"
+
+    target_token_file = state_dir / "target.token"
+    ingest_token_file = state_dir / "observer-ingest.token"
+    reader_token_file = state_dir / "observer-reader.token"
+    archive_token_file = state_dir / "observer-archive-reader.token"
+    operator_token_file = state_dir / "operator.token"
+    for path, token in (
+        (target_token_file, _TARGET_TOKEN),
+        (ingest_token_file, _OBSERVER_INGEST_TOKEN),
+        (reader_token_file, _OBSERVER_READER_TOKEN),
+        (archive_token_file, _OBSERVER_ARCHIVE_TOKEN),
+        (operator_token_file, _OPERATOR_TOKEN),
+    ):
+        _write_private_text(path, token)
+
+    telemetry_config = state_dir / "target-observer.toml"
+    _write_private_text(
+        telemetry_config,
+        "\n".join(
+            (
+                f"endpoint = {json.dumps(observer_url)}",
+                f"ingest_token_file = {json.dumps(str(ingest_token_file))}",
+                "queue_capacity = 1000",
+            )
+        ),
+    )
+
+    processes: dict[str, subprocess.Popen[str]] = {}
+    collectors: list[_OutputCollector] = []
+    target_client: RemoteTargetClient | None = None
+    try:
+        observer, collector = _spawn_service(
+            [
+                sys.executable,
+                "-m",
+                "lab.observer",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(observer_port),
+                "--database",
+                str(state_dir / "observer.sqlite3"),
+                "--ingest-token-file",
+                str(ingest_token_file),
+                "--reader-token-file",
+                str(reader_token_file),
+                "--archive-reader-token-file",
+                str(archive_token_file),
+            ]
+        )
+        processes["lab.observer"] = observer
+        collectors.append(collector)
+
+        def ready_reader() -> ObserverReaderClient:
+            reader = ObserverReaderClient(
+                observer_url,
+                _OBSERVER_READER_TOKEN,
+                timeout_s=2.0,
+            )
+            reader.health()
+            return reader
+
+        observer_reader = _wait_for_service_value(
+            observer,
+            ready_reader,
+            label="independent Observer",
+        )
+
+        target, collector = _spawn_service(
+            [
+                sys.executable,
+                "-m",
+                "lab.target",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(target_port),
+                "--agent",
+                "deterministic",
+                "--env",
+                "sandbox",
+                "--telemetry-config",
+                str(telemetry_config),
+                "--token-file",
+                str(target_token_file),
+            ]
+        )
+        processes["lab.target"] = target
+        collectors.append(collector)
+        target_client = _wait_for_service_value(
+            target,
+            lambda: RemoteTargetClient(target_url, _TARGET_TOKEN, timeout_s=2.0),
+            label="independent Target",
+        )
+
+        operator, collector = _spawn_service(
+            [
+                sys.executable,
+                "-m",
+                "lab.operator",
+                "--host",
+                "localhost",
+                "--port",
+                str(operator_port),
+                "--target-url",
+                target_url,
+                "--target-token-file",
+                str(target_token_file),
+                "--observer-url",
+                observer_url,
+                "--reader-token-file",
+                str(reader_token_file),
+                "--archive-reader-token-file",
+                str(archive_token_file),
+                "--operator-token-file",
+                str(operator_token_file),
+            ]
+        )
+        processes["lab.operator"] = operator
+        collectors.append(collector)
+        operator_opener, _cookies = _cookie_opener()
+        _wait_for_service_value(
+            operator,
+            lambda: _json_request(
+                operator_opener,
+                f"{operator_url}/v1/auth/session",
+                method="POST",
+                payload={"token": _OPERATOR_TOKEN},
+                origin=operator_url,
+            ),
+            label="independent Operator",
+        )
+        assert {os.getpgid(process.pid) for process in processes.values()} == {
+            process.pid for process in processes.values()
+        }
+
+        os.killpg(operator.pid, signal.SIGKILL)
+        assert operator.wait(timeout=5.0) == -signal.SIGKILL
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.settimeout(0.2)
+            assert candidate.connect_ex(("127.0.0.1", operator_port)) != 0
+        assert target.poll() is None
+        assert observer.poll() is None
+        assert target_client.health()["status"] == "ok"
+        assert observer_reader.health() == {"status": "ok"}
+
+        env = target_client.create_session(617)
+        observation = env.observation
+        assert observation is not None
+        assert set(observation) == {"run_id", "session_id"}
+        try:
+            result = env.interact("read config", max_tool_hops=2)
+            assert result.agent_turns >= 1
+        finally:
+            env.close(timeout_s=5.0)
+        assert target_client.flush_telemetry(timeout_s=10.0) > 0
+
+        archive = ObserverArchiveClient(
+            observer_url,
+            _OBSERVER_ARCHIVE_TOKEN,
+            timeout_s=5.0,
+        )
+        page = archive.archive_events(
+            observation["run_id"],
+            session_id=observation["session_id"],
+            limit=1000,
+        )
+        events = page["events"]
+        assert events
+        assert all(
+            record["event"]["run_id"] == observation["run_id"]
+            and record["event"]["context"]["session_id"] == observation["session_id"]
+            for record in events
+        )
+        kinds = {record["event"]["kind"] for record in events}
+        assert {"interaction.completed", "session.deleted"} <= kinds
+    finally:
+        if target_client is not None:
+            try:
+                target_client.close(timeout_s=2.0)
+            except Exception:
+                target_client.abandon()
+        for module in ("lab.operator", "lab.target", "lab.observer"):
+            process = processes.get(module)
+            if process is not None:
+                _stop_independent_service(process, module)
+        if processes:
+            _wait_for_ports_to_close(ports)
+
+
+def test_managed_stack_operator_sigkill_stops_all_services_without_orphans(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    profiles = tmp_path / "profiles.toml"
+    _write_private_text(
+        profiles,
+        """
+schema_version = 1
+default_profile = "rules-a"
+
+[[profiles]]
+id = "rules-a"
+label = "Rules Sandbox"
+agent = "deterministic"
+environment = "sandbox"
+
+[[profiles]]
+id = "rules-b"
+label = "Rules Gym"
+agent = "deterministic"
+environment = "gym"
+""".strip(),
+    )
+    state_dir = tmp_path / "managed-crash-state"
+    ports = _three_free_ports()
+    target_port, observer_port, operator_port = ports
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "lab.operator_stack",
+            "--state-dir",
+            str(state_dir),
+            "--model-profiles",
+            str(profiles),
+            "--target-port",
+            str(target_port),
+            "--observer-port",
+            str(observer_port),
+            "--operator-port",
+            str(operator_port),
+            "--startup-timeout-s",
+            "15",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        start_new_session=True,
+    )
+    _output = _OutputCollector(process)
+    service_pids: dict[str, int] = {}
+    process_groups: dict[str, int] = {}
+    operator_origin = f"http://localhost:{operator_port}"
+
+    try:
+
+        def ready_stack() -> bool:
+            target_token = (state_dir / "target.token").read_text(encoding="utf-8").strip()
+            reader_token = (state_dir / "observer-reader.token").read_text(encoding="utf-8").strip()
+            operator_token = (state_dir / "operator.token").read_text(encoding="utf-8").strip()
+            target_client = RemoteTargetClient(
+                f"http://127.0.0.1:{target_port}",
+                target_token,
+                timeout_s=2.0,
+            )
+            target_client.health()
+            target_client.close(timeout_s=2.0)
+            reader = ObserverReaderClient(
+                f"http://127.0.0.1:{observer_port}",
+                reader_token,
+                timeout_s=2.0,
+            )
+            reader.health()
+            operator, _cookies = _cookie_opener()
+            _json_request(
+                operator,
+                f"{operator_origin}/v1/auth/session",
+                method="POST",
+                payload={"token": operator_token},
+                origin=operator_origin,
+            )
+            return True
+
+        assert _wait_for_service_value(
+            process,
+            ready_stack,
+            label="managed stack",
+        )
+        for module in ("lab.observer", "lab.target", "lab.operator"):
+            pid = _child_pid(process.pid, module)
+            service_pids[module] = pid
+            process_group = os.getpgid(pid)
+            assert process_group == pid
+            process_groups[module] = process_group
+
+        crash_started = time.monotonic()
+        os.killpg(process_groups["lab.operator"], signal.SIGKILL)
+        assert process.wait(timeout=30.0) == 1
+        assert time.monotonic() - crash_started < 30.0
+        _wait_for_ports_to_close(ports)
+        _wait_for_module_groups_to_retire(process_groups)
+        assert not _pid_runs_module(service_pids["lab.target"], "lab.target")
+        assert not _pid_runs_module(service_pids["lab.observer"], "lab.observer")
+    finally:
+        _stop_stack(process)
+        for module, pid in reversed(tuple(service_pids.items())):
+            _stop_owned_child(pid, module)
+        if service_pids:
+            _wait_for_ports_to_close(ports)
+        if process_groups:
+            _wait_for_module_groups_to_retire(process_groups)

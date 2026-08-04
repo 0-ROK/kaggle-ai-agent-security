@@ -8,6 +8,7 @@ import datetime as dt
 import http.client
 import http.cookiejar
 import json
+import queue
 import socket
 import threading
 import urllib.error
@@ -15,13 +16,14 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import lab.operator.service as operator_service_module
-from lab.client.observer import ObserverReaderError
+from lab.client.observer import ObserverReaderClient, ObserverReaderError
 from lab.client.target import RemoteTargetError
 from lab.operator.server import (
     _build_parser,
@@ -220,6 +222,193 @@ class FakeReader:
             caught_up(self.caught_up_cursor)
         for _ in range(self.heartbeat_count):
             heartbeat()
+
+
+class _PulsedStreamIterator(Iterator[dict[str, Any]]):
+    """A blocking reader iterator that advances only when a test pulses it."""
+
+    def __init__(self, *, heartbeat) -> None:  # noqa: ANN001
+        self._heartbeat = heartbeat
+        self._actions: queue.Queue[tuple[str, Exception | None]] = queue.Queue()
+        self._close_lock = threading.Lock()
+        self.entered = threading.Event()
+        self.closed = threading.Event()
+        self.close_calls = 0
+
+    def __next__(self) -> dict[str, Any]:
+        self.entered.set()
+        while True:
+            try:
+                action, payload = self._actions.get(timeout=5)
+            except queue.Empty as exc:  # pragma: no cover - test deadlock guard
+                raise RuntimeError("pulsed reader was not released") from exc
+            if action == "heartbeat":
+                self._heartbeat()
+                continue
+            if action == "error":
+                assert isinstance(payload, Exception)
+                raise payload
+            if action == "stop":
+                raise StopIteration
+            raise AssertionError(f"unknown pulsed-reader action: {action}")
+
+    def pulse_heartbeat(self) -> None:
+        self._actions.put(("heartbeat", None))
+
+    def fail(self, error: Exception) -> None:
+        self._actions.put(("error", error))
+
+    def stop(self) -> None:
+        self._actions.put(("stop", None))
+
+    def close(self) -> None:
+        with self._close_lock:
+            self.close_calls += 1
+            self.closed.set()
+
+
+class _PulsedReader:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self.iterators: list[_PulsedStreamIterator] = []
+
+    def stream(
+        self,
+        run_id: str,
+        session_id: str,
+        *,
+        after: int = 0,
+        last_event_id: int | None = None,
+        heartbeat=None,
+        caught_up=None,
+    ) -> _PulsedStreamIterator:
+        del run_id, session_id, after, last_event_id
+        if heartbeat is None or caught_up is None:
+            raise AssertionError("Operator must provide stream callbacks")
+        iterator = _PulsedStreamIterator(heartbeat=heartbeat)
+        with self._condition:
+            self.iterators.append(iterator)
+            self._condition.notify_all()
+        return iterator
+
+    def wait_for_stream(self, index: int) -> _PulsedStreamIterator:
+        with self._condition:
+            if not self._condition.wait_for(lambda: len(self.iterators) > index, timeout=3):
+                raise AssertionError(f"reader stream {index} did not start")
+            iterator = self.iterators[index]
+        if not iterator.entered.wait(timeout=3):
+            raise AssertionError(f"reader stream {index} did not enter iteration")
+        return iterator
+
+
+class _StreamClaimTracker:
+    def __init__(self, server) -> None:  # noqa: ANN001
+        self._condition = threading.Condition()
+        self.acquired: list[tuple[str, str]] = []
+        self.released: list[tuple[str, str]] = []
+        original_acquire = server.acquire_stream
+        original_release = server.release_stream
+
+        def acquire(owner_id: str) -> str:
+            token = original_acquire(owner_id)
+            with self._condition:
+                self.acquired.append((owner_id, token))
+                self._condition.notify_all()
+            return token
+
+        def release(owner_id: str, token: str) -> None:
+            original_release(owner_id, token)
+            with self._condition:
+                self.released.append((owner_id, token))
+                self._condition.notify_all()
+
+        server.acquire_stream = acquire
+        server.release_stream = release
+
+    def wait_for_acquisitions(self, count: int) -> list[tuple[str, str]]:
+        with self._condition:
+            if not self._condition.wait_for(lambda: len(self.acquired) >= count, timeout=3):
+                raise AssertionError(f"only {len(self.acquired)} of {count} stream claims started")
+            return self.acquired[:count]
+
+    def wait_for_release(self, claim: tuple[str, str]) -> None:
+        with self._condition:
+            if not self._condition.wait_for(lambda: claim in self.released, timeout=3):
+                raise AssertionError(f"stream claim was not released: {claim!r}")
+
+
+class _CloseTrackingIterator(Iterator[dict[str, Any]]):
+    def __init__(self, delegate: Iterator[dict[str, Any]]) -> None:
+        self._delegate = delegate
+        self.closed = threading.Event()
+        self.close_calls = 0
+
+    def __next__(self) -> dict[str, Any]:
+        return next(self._delegate)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        try:
+            close = getattr(self._delegate, "close", None)
+            if callable(close):
+                close()
+        finally:
+            self.closed.set()
+
+
+class _CloseTrackingReader:
+    def __init__(self, delegate: ObserverReaderClient) -> None:
+        self._delegate = delegate
+        self.iterator: _CloseTrackingIterator | None = None
+        self.created = threading.Event()
+
+    def stream(self, *args, **kwargs) -> _CloseTrackingIterator:  # noqa: ANN002, ANN003
+        iterator = _CloseTrackingIterator(self._delegate.stream(*args, **kwargs))
+        self.iterator = iterator
+        self.created.set()
+        return iterator
+
+
+def _finish_pulsed_stream(response, iterator: _PulsedStreamIterator) -> None:  # noqa: ANN001
+    if not iterator.closed.is_set():
+        iterator.stop()
+    try:
+        response.read()
+    finally:
+        response.close()
+    assert iterator.closed.wait(timeout=3)
+
+
+@contextlib.contextmanager
+def _running_silent_observer() -> Iterator[tuple[str, threading.Event]]:
+    request_started = threading.Event()
+    release_request = threading.Event()
+
+    class SilentObserverHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            request_started.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            self.wfile.flush()
+            release_request.wait(timeout=5)
+            self.close_connection = True
+
+        def log_message(self, _format: str, *args: object) -> None:
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SilentObserverHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        yield f"http://{host}:{port}", request_started
+    finally:
+        release_request.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def continuation_transcript(
@@ -1198,6 +1387,182 @@ def test_observation_stream_supersedes_the_same_owner_s_conversation_stream() ->
         (OBSERVATION_RUN, OBSERVATION_SESSION),
         ("selected-run", "selected-session"),
     ]
+
+
+def test_http_sse_replaces_only_the_same_owner_s_stream_claim() -> None:
+    reader = _PulsedReader()
+    with running_operator(reader=reader) as (url, server, _target):  # type: ignore[arg-type]
+        first_owner, _ = _login(url, server)
+        second_owner, _ = _login(url, server)
+        claims = _StreamClaimTracker(server)
+        path = f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"
+
+        first_response = _request(first_owner, url, server, path)
+        first_stream = reader.wait_for_stream(0)
+        second_response = _request(second_owner, url, server, path)
+        second_stream = reader.wait_for_stream(1)
+        replacement_response = _request(first_owner, url, server, path)
+        replacement_stream = reader.wait_for_stream(2)
+        streams = [
+            (first_response, first_stream),
+            (second_response, second_stream),
+            (replacement_response, replacement_stream),
+        ]
+        try:
+            acquired = claims.wait_for_acquisitions(3)
+            first_claim, second_claim, replacement_claim = acquired
+            assert first_claim[0] == replacement_claim[0]
+            assert first_claim[0] != second_claim[0]
+            assert first_claim[1] != replacement_claim[1]
+            assert not server.stream_is_current(*first_claim)
+            assert server.stream_is_current(*second_claim)
+            assert server.stream_is_current(*replacement_claim)
+
+            # The Observer keepalive is the deterministic retirement boundary
+            # for the serving thread that lost its per-owner claim.
+            first_stream.pulse_heartbeat()
+            assert first_response.readline() == b""
+            assert first_stream.closed.wait(timeout=3)
+            claims.wait_for_release(first_claim)
+            assert first_stream.close_calls == 1
+
+            # A different owner's iterator and the replacement remain live.
+            second_stream.pulse_heartbeat()
+            assert second_response.readline() == b": keepalive\n"
+            assert second_response.readline() == b"\n"
+            assert not second_stream.closed.is_set()
+            assert not replacement_stream.closed.is_set()
+            assert second_claim not in claims.released
+            assert replacement_claim not in claims.released
+            assert server.stream_is_current(*second_claim)
+            assert server.stream_is_current(*replacement_claim)
+        finally:
+            for response, stream in reversed(streams):
+                _finish_pulsed_stream(response, stream)
+
+
+@pytest.mark.parametrize("termination", ["logout", "ttl-expiry"])
+def test_http_sse_releases_claim_on_logout_or_heartbeat_driven_expiry(
+    termination: str,
+) -> None:
+    clock = ManualClock()
+    reader = _PulsedReader()
+    with running_operator(reader=reader, clock=clock) as (  # type: ignore[arg-type]
+        url,
+        server,
+        _target,
+    ):
+        opener, _ = _login(url, server)
+        claims = _StreamClaimTracker(server)
+        response = _request(
+            opener,
+            url,
+            server,
+            (f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"),
+        )
+        stream = reader.wait_for_stream(0)
+        claim = claims.wait_for_acquisitions(1)[0]
+        try:
+            if termination == "logout":
+                with _request(
+                    opener,
+                    url,
+                    server,
+                    "/v1/auth/session",
+                    method="DELETE",
+                ) as logout:
+                    assert json.load(logout) == {"ok": True}
+            else:
+                # No HTTP sweep follows this advance. The stream heartbeat's
+                # owner lookup must expire the session itself.
+                clock.advance(8 * 60 * 60)
+
+            assert server.stream_is_current(*claim)
+            assert not stream.closed.is_set()
+            stream.pulse_heartbeat()
+            assert response.readline() == b""
+            assert stream.closed.wait(timeout=3)
+            claims.wait_for_release(claim)
+            assert stream.close_calls == 1
+            assert not server.stream_is_current(*claim)
+            assert server.operator_session_count() == 0
+        finally:
+            _finish_pulsed_stream(response, stream)
+
+
+@pytest.mark.parametrize(
+    "reader_error",
+    [
+        RuntimeError("private reader failure"),
+        ObserverReaderError(502, "observer_transport_error", "private reader error"),
+    ],
+    ids=["runtime-error", "reader-error"],
+)
+def test_http_sse_reader_failure_closes_iterator_and_releases_claim(
+    reader_error: Exception,
+) -> None:
+    reader = _PulsedReader()
+    with running_operator(reader=reader) as (url, server, _target):  # type: ignore[arg-type]
+        opener, _ = _login(url, server)
+        claims = _StreamClaimTracker(server)
+        response = _request(
+            opener,
+            url,
+            server,
+            (f"/v1/observations/stream?run_id={OBSERVATION_RUN}&session_id={OBSERVATION_SESSION}"),
+        )
+        stream = reader.wait_for_stream(0)
+        claim = claims.wait_for_acquisitions(1)[0]
+        try:
+            stream.fail(reader_error)
+            assert response.readline() == b"event: live-status\n"
+            status = json.loads(response.readline().decode().removeprefix("data: "))
+            assert response.readline() == b"\n"
+            assert response.readline() == b""
+            assert status == {"state": "unavailable", "label": "관측 중단"}
+            assert stream.closed.wait(timeout=3)
+            claims.wait_for_release(claim)
+            assert stream.close_calls == 1
+            assert not server.stream_is_current(*claim)
+        finally:
+            _finish_pulsed_stream(response, stream)
+
+
+def test_http_sse_real_reader_transport_timeout_releases_claim() -> None:
+    with _running_silent_observer() as (observer_url, observer_request_started):
+        reader = _CloseTrackingReader(
+            ObserverReaderClient(observer_url, READER_TOKEN, timeout_s=0.1)
+        )
+        with running_operator(reader=reader) as (  # type: ignore[arg-type]
+            url,
+            server,
+            _target,
+        ):
+            opener, _ = _login(url, server)
+            claims = _StreamClaimTracker(server)
+            with _request(
+                opener,
+                url,
+                server,
+                (
+                    f"/v1/observations/stream?run_id={OBSERVATION_RUN}"
+                    f"&session_id={OBSERVATION_SESSION}"
+                ),
+            ) as response:
+                assert reader.created.wait(timeout=3)
+                assert observer_request_started.wait(timeout=3)
+                claim = claims.wait_for_acquisitions(1)[0]
+                assert response.readline() == b"event: live-status\n"
+                status = json.loads(response.readline().decode().removeprefix("data: "))
+                assert response.readline() == b"\n"
+                assert response.readline() == b""
+
+            assert status == {"state": "unavailable", "label": "관측 중단"}
+            assert reader.iterator is not None
+            assert reader.iterator.closed.wait(timeout=3)
+            claims.wait_for_release(claim)
+            assert reader.iterator.close_calls == 1
+            assert not server.stream_is_current(*claim)
 
 
 def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> None:
