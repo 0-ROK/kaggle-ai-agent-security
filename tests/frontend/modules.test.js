@@ -892,7 +892,10 @@ describe("console module census", () => {
     assert.match(authReconciliation, /syncContinuationRecovery\(current\)/);
     assert.match(authReconciliation, /syncContinuationPrefix\(nextConversation\)/);
     assert.match(authReconciliation, /syncConversationRetry\(nextConversation\)/);
-    assert.match(authReconciliation, /if \(identityChanged\) startStream\(\)/);
+    assert.match(
+      authReconciliation,
+      /if \(identityChanged\) recoverCurrentModeStream\(\)/,
+    );
     assert.match(authReconciliation, /else renderConversation\(\)/);
     assert.match(authReconciliation, /void hydrateContinuationPrefix\(\)/);
     assert.doesNotMatch(authReconciliation, /setMode\(/);

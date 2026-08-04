@@ -72,6 +72,10 @@ _STATIC_FILES: Final[dict[str, tuple[str, str]]] = {
         "operator-view-state.js",
         "text/javascript; charset=utf-8",
     ),
+    "/event-source-owner.js": (
+        "event-source-owner.js",
+        "text/javascript; charset=utf-8",
+    ),
     "/web/static/target-identity.js": (
         "../../web/static/target-identity.js",
         "text/javascript; charset=utf-8",

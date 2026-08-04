@@ -632,12 +632,14 @@ describe("Operator observed-session state", () => {
       /queryPath\("\/v1\/observations\/stream", \{[\s\S]*run_id:[\s\S]*session_id:[\s\S]*after:/,
     );
     assert.match(controller, /after: state\.archive\.snapshotCursor/);
-    assert.match(controller, /new EventSource\([\s\S]*withCredentials: true/);
+    assert.match(controller, /createEventSourceOwner\(\)/);
+    assert.match(controller, /eventSourceOwner\.replace\([\s\S]*withCredentials: true/);
+    assert.doesNotMatch(controller, /new EventSource\(/);
     assert.match(controller, /state\.observationSelectionEpoch \+= 1/);
     assert.match(controller, /terminalCursor: next\.terminalCursor/);
     assert.match(controller, /selectionEpoch === state\.observationSelectionEpoch/);
     assert.match(controller, /observationStreamTelemetryTransition\(prior, record, \{/);
-    assert.match(controller, /currentSource: state\.stream/);
+    assert.match(controller, /currentSource: eventSourceOwner\.current\(\)/);
     assert.match(controller, /if \(!telemetry\.current\) return/);
     assert.match(controller, /if \(!telemetry\.append\) return/);
     assert.match(controller, /observationCanContinue\(/);

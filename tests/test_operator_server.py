@@ -615,6 +615,7 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
             ("/handoff.js", "text/javascript; charset=utf-8"),
             ("/model.js", "text/javascript; charset=utf-8"),
             ("/operator-view-state.js", "text/javascript; charset=utf-8"),
+            ("/event-source-owner.js", "text/javascript; charset=utf-8"),
             ("/web/static/target-identity.js", "text/javascript; charset=utf-8"),
         ):
             with _request(opener, url, server, path) as response:
@@ -644,6 +645,7 @@ def test_static_assets_enforce_exact_host_and_security_headers() -> None:
             "/handoff.js",
             "/model.js",
             "/operator-view-state.js",
+            "/event-source-owner.js",
             "/web/static/target-identity.js",
         ):
             for forbidden_control_detail in (
@@ -2776,6 +2778,7 @@ def test_an_overlong_request_line_is_answered_before_headers_exist() -> None:
         ("/handoff.js", "POST", "GET, HEAD"),
         ("/model.js", "POST", "GET, HEAD"),
         ("/operator-view-state.js", "POST", "GET, HEAD"),
+        ("/event-source-owner.js", "POST", "GET, HEAD"),
         ("/web/static/target-identity.js", "POST", "GET, HEAD"),
         ("/web/static/telemetry-model.js", "POST", "GET, HEAD"),
         ("/web/static/archive-model.js", "POST", "GET, HEAD"),

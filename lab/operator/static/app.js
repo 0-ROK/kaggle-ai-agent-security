@@ -86,6 +86,10 @@ import {
   refreshCatalogSelection,
   sessionDiscoveryTransition,
 } from "/operator-view-state.js";
+import {
+  createEventSourceOwner,
+  streamRecoveryRoute,
+} from "/event-source-owner.js";
 
 const DEFAULT_MESSAGE_MAX_CHARS = 2000;
 const RUN_PAGE_LIMIT = 30;
@@ -179,7 +183,6 @@ const state = {
   liveConnection: { name: "idle", label: "대기" },
   live: createLiveStore(),
   liveRenderFrame: null,
-  stream: null,
   retry: null,
   toastTimer: null,
   sending: false,
@@ -233,6 +236,7 @@ const state = {
     unseenCount: 0,
   },
 };
+const eventSourceOwner = createEventSourceOwner();
 const captureAuthEpoch = createEpochCapture(() => state.authEpoch);
 const captureModelControlEpoch = createEpochCapture(
   () => state.modelControlMutationEpoch,
@@ -1997,8 +2001,7 @@ function scrollConversation() {
 }
 
 function stopStream() {
-  state.stream?.close();
-  state.stream = null;
+  eventSourceOwner.stop();
 }
 
 function startStream() {
@@ -2017,18 +2020,17 @@ function startStream() {
     return;
   }
 
-  const source = new EventSource(
+  const source = eventSourceOwner.replace(
     `/v1/conversations/${encodeURIComponent(conversation.id)}/stream`,
     { withCredentials: true },
   );
-  state.stream = source;
   setLiveConnection("idle", "연결 중");
   source.addEventListener("open", () => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     setLiveConnection("syncing", "기록 동기화 중");
   });
   source.addEventListener("live-caught-up", (event) => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     try {
       const status = JSON.parse(event.data);
       if (
@@ -2042,7 +2044,7 @@ function startStream() {
     }
   });
   source.addEventListener("telemetry", (event) => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     try {
       const record = JSON.parse(event.data);
       if (appendLiveRecord(state.live, record)) scheduleLiveRender();
@@ -2052,18 +2054,17 @@ function startStream() {
     }
   });
   source.addEventListener("live-status", (event) => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     try {
       const status = JSON.parse(event.data);
       setLiveConnection(status.state || "unavailable", status.label || "관측 중단");
     } catch {
       setLiveConnection("unavailable", "관측 중단");
     }
-    source.close();
-    if (state.stream === source) state.stream = null;
+    eventSourceOwner.release(source);
   });
   source.addEventListener("error", () => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     setLiveConnection("unavailable", "재연결 중");
     probeAuthentication();
   });
@@ -2165,7 +2166,7 @@ function startObservationStream() {
     sessionId: selectedSessionId,
   };
   const authEpochCurrent = captureAuthEpoch();
-  const source = new EventSource(
+  const source = eventSourceOwner.replace(
     queryPath("/v1/observations/stream", {
       run_id: selectedRunId,
       session_id: selectedSessionId,
@@ -2173,13 +2174,12 @@ function startObservationStream() {
     }),
     { withCredentials: true },
   );
-  state.stream = source;
   setObservationPresentation();
 
   source.addEventListener("open", () => {
     if (
       !authEpochCurrent()
-      || state.stream !== source
+      || !eventSourceOwner.isCurrent(source)
       || !observationSelectionIsCurrent(selection)
     ) return;
     state.observation = observationTransition(state.observation, {
@@ -2191,7 +2191,7 @@ function startObservationStream() {
   source.addEventListener("live-caught-up", (event) => {
     if (
       !authEpochCurrent()
-      || state.stream !== source
+      || !eventSourceOwner.isCurrent(source)
       || !observationSelectionIsCurrent(selection)
     ) return;
     try {
@@ -2212,8 +2212,7 @@ function startObservationStream() {
         type: "stream-unavailable",
         selectionEpoch,
       });
-      source.close();
-      if (state.stream === source) state.stream = null;
+      eventSourceOwner.release(source);
       setObservationPresentation();
     }
   });
@@ -2224,15 +2223,14 @@ function startObservationStream() {
       const prior = state.observation;
       const telemetry = observationStreamTelemetryTransition(prior, record, {
         source,
-        currentSource: state.stream,
+        currentSource: eventSourceOwner.current(),
         selectionEpoch,
       });
       if (!telemetry.current) return;
       const next = telemetry.state;
       state.observation = next;
       if (next.connection === "unavailable") {
-        source.close();
-        if (state.stream === source) state.stream = null;
+        eventSourceOwner.release(source);
         setObservationPresentation();
         return;
       }
@@ -2252,23 +2250,21 @@ function startObservationStream() {
         type: "stream-unavailable",
         selectionEpoch,
       });
-      source.close();
-      if (state.stream === source) state.stream = null;
+      eventSourceOwner.release(source);
       setObservationPresentation();
     }
   });
   source.addEventListener("live-status", () => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     state.observation = observationTransition(state.observation, {
       type: "stream-unavailable",
       selectionEpoch,
     });
-    source.close();
-    if (state.stream === source) state.stream = null;
+    eventSourceOwner.release(source);
     setObservationPresentation();
   });
   source.addEventListener("error", () => {
-    if (!authEpochCurrent() || state.stream !== source) return;
+    if (!authEpochCurrent() || !eventSourceOwner.isCurrent(source)) return;
     state.observation = observationTransition(state.observation, {
       type: "stream-unavailable",
       selectionEpoch,
@@ -2295,6 +2291,17 @@ function syncModeStream(archive) {
     return;
   }
   startStream();
+}
+
+function recoverCurrentModeStream({ restart = false } = {}) {
+  const route = streamRecoveryRoute(state.mode, { restart });
+  if (route === "active") {
+    startStream();
+  } else if (route === "archive") {
+    syncModeStream(true);
+  } else {
+    renderConversation();
+  }
 }
 
 function selectedValue(value, ...keys) {
@@ -3557,7 +3564,7 @@ async function loadModelControl() {
       if (recoveredUncertainSwitch) {
         acceptHandoffDrawerOperation(nextOperationId);
       }
-      if (nextModelControl.targetAvailable) startStream();
+      if (nextModelControl.targetAvailable && state.mode === "active") startStream();
       else stopStream();
       setConnection(
         nextModelControl.targetAvailable ? "online" : "offline",
@@ -3780,7 +3787,7 @@ function reconcileAuthenticatedConversation(current) {
   syncContinuationRecovery(current);
   syncContinuationPrefix(nextConversation);
   syncConversationRetry(nextConversation);
-  if (identityChanged) startStream();
+  if (identityChanged) recoverCurrentModeStream();
   else renderConversation();
   void hydrateContinuationPrefix();
 }
@@ -3805,7 +3812,9 @@ async function loadConsole({ restartStream = true, auxiliary = true } = {}) {
   updateCharacterCount();
   renderConversation();
   void hydrateContinuationPrefix();
-  if (restartStream && !modelTransitionBusy()) startStream();
+  if (restartStream && !modelTransitionBusy()) {
+    recoverCurrentModeStream({ restart: true });
+  }
   setConnection(modelTransitionBusy() ? "busy" : "online", modelTransitionBusy()
     ? "모델 전환 중"
     : "Target 연결됨");
@@ -3870,7 +3879,7 @@ async function createConversation() {
         state.conversation = current.conversation || null;
         syncContinuationRecovery(current);
         renderConversation();
-        startStream();
+        recoverCurrentModeStream();
       } catch (syncError) {
         if (!authEpochCurrent()) return;
         if (syncError instanceof RequestError && syncError.status === 401) {
