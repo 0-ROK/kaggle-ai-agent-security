@@ -1081,6 +1081,81 @@ describe("console module census", () => {
     }
   });
 
+  it("uses authoritative catalog refreshes without resetting the selected observation", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const controller = await readFile(new URL("app.js", operator.url), "utf8");
+    const runLoader = sourceBetween(
+      controller,
+      "async function loadRuns(",
+      "function selectRun(",
+    );
+    const sessionLoader = sourceBetween(
+      controller,
+      "async function loadSessions(",
+      "function selectSession(",
+    );
+
+    assert.match(controller, /mergeCatalogRefresh,/);
+    assert.match(
+      runLoader,
+      /refresh\s*\? mergeCatalogRefresh\(incoming, state\.archive\.runs, runId, MAX_CATALOG_ITEMS\)/,
+    );
+    assert.match(
+      sessionLoader,
+      /refresh\s*\? mergeCatalogRefresh\(incoming, state\.archive\.sessions, sessionId, MAX_CATALOG_ITEMS\)/,
+    );
+    assert.match(
+      runLoader,
+      /append \? state\.archive\.runs : incoming,[\s\S]*append \? incoming : \[\]/,
+    );
+    assert.match(
+      sessionLoader,
+      /append \? state\.archive\.sessions : incoming,[\s\S]*append \? incoming : \[\]/,
+    );
+    assert.doesNotMatch(runLoader, /mergeUniquePage\(/);
+    assert.doesNotMatch(sessionLoader, /mergeUniquePage\(/);
+    assert.match(runLoader, /const authority = append[\s\S]*runCatalogAuthority \+ 1/);
+    assert.match(
+      runLoader,
+      /authority === state\.archive\.runCatalogAuthority/,
+    );
+    assert.match(
+      sessionLoader,
+      /const authority = append[\s\S]*sessionCatalogAuthority \+ 1/,
+    );
+    assert.match(
+      sessionLoader,
+      /authority === state\.archive\.sessionCatalogAuthority/,
+    );
+    assert.match(runLoader, /state\.archive\.selectedRun = state\.archive\.runs\.find\(/);
+    assert.match(
+      sessionLoader,
+      /state\.archive\.selectedSession = state\.archive\.sessions\.find\(/,
+    );
+    assert.match(
+      runLoader,
+      /const replaceCursor = !refresh \|\| state\.archive\.runs\.length === 0/,
+    );
+    assert.match(
+      runLoader,
+      /if \(replaceCursor\) state\.archive\.nextRunCursor = cursorValue\(response\)/,
+    );
+    assert.match(
+      sessionLoader,
+      /const replaceCursor = !refresh \|\| state\.archive\.sessions\.length === 0/,
+    );
+    assert.match(
+      sessionLoader,
+      /if \(replaceCursor\) state\.archive\.nextSessionCursor = cursorValue\(response\)/,
+    );
+    for (const loader of [runLoader, sessionLoader]) {
+      assert.doesNotMatch(loader, /stopStream\(|startObservationStream\(/);
+      assert.doesNotMatch(loader, /resetLiveRecords\(|createObservationState\(/);
+      assert.doesNotMatch(loader, /archiveCatalogScrollTop\s*=/);
+      assert.doesNotMatch(loader, /continuationEligibility\s*=/);
+    }
+  });
+
   it("keeps the Operator handoff timeline stable across polling renders", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const [markup, controller] = await Promise.all([

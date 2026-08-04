@@ -17,6 +17,7 @@ import {
   guardrailSummary,
   interactionModels,
   mergeArchiveRecords,
+  mergeCatalogRefresh,
   mergeUniquePage,
   messageFromCompletion,
   normalizeTargetManifest,
@@ -183,6 +184,64 @@ describe("event accessors", () => {
     later.event.sequence = 2;
     earlier.event.sequence = 1;
     assert.deepEqual(mergeArchiveRecords([later], [earlier, later], 2), [earlier, later]);
+  });
+
+  it("keeps refreshed catalog head order and metadata authoritative", () => {
+    const refreshedFirst = { key: "newest", revision: 2 };
+    const refreshedReplacement = { key: "shared", revision: 2 };
+    const staleIncomingDuplicate = { key: "shared", revision: 1 };
+    const staleReplacement = { key: "shared", revision: 0 };
+    const paginationTail = { key: 7, revision: 1 };
+
+    assert.deepEqual(
+      mergeCatalogRefresh(
+        [
+          refreshedFirst,
+          refreshedReplacement,
+          staleIncomingDuplicate,
+          { key: null },
+          { key: undefined },
+          { key: "" },
+        ],
+        [staleReplacement, paginationTail, { key: "7", revision: 0 }],
+        itemKey,
+        4,
+      ),
+      [refreshedFirst, refreshedReplacement, paginationTail],
+    );
+    assert.deepEqual(mergeCatalogRefresh(null, null, itemKey, 0), []);
+    assert.deepEqual(mergeCatalogRefresh(null, null, itemKey, Number.NaN), []);
+  });
+
+  it("never trims a refreshed catalog head behind the pagination tail", () => {
+    const refreshedHead = Array.from(
+      { length: 30 },
+      (_, index) => ({ key: `head-${index}`, revision: 2 }),
+    );
+    const paginationTail = Array.from(
+      { length: 4000 },
+      (_, index) => ({ key: `tail-${index}`, revision: 1 }),
+    );
+    const merged = mergeCatalogRefresh(
+      refreshedHead,
+      paginationTail,
+      itemKey,
+      4000,
+    );
+
+    assert.equal(merged.length, 4000);
+    assert.deepEqual(merged.slice(0, refreshedHead.length), refreshedHead);
+    assert.equal(merged.at(-1), paginationTail[3969]);
+
+    const appended = mergeCatalogRefresh(
+      merged,
+      [{ key: "older-page", revision: 1 }],
+      itemKey,
+      4000,
+    );
+    assert.deepEqual(appended.slice(0, refreshedHead.length), refreshedHead);
+    assert.equal(appended.at(-1), paginationTail[3969]);
+    assert.equal(appended.some(({ key }) => key === "older-page"), false);
   });
 
   it("keeps archive completeness explicit for new and legacy runs", () => {

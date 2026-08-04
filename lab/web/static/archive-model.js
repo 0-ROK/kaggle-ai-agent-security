@@ -157,6 +157,35 @@ export function mergeUniquePage(existing, incoming, keyOf, maxItems = 4000) {
   return values.length > limit ? values.slice(values.length - limit) : values;
 }
 
+/**
+ * Treat a recent-first catalog refresh as authoritative while preserving any
+ * older pagination tail that the refresh page does not contain.  The first
+ * valid occurrence wins, so refreshed metadata and ordering replace cached
+ * entries without allowing the older tail to displace the newest head when
+ * the in-memory bound is reached.
+ */
+export function mergeCatalogRefresh(incoming, existing, keyOf, maxItems = 4000) {
+  const limit = Number.isSafeInteger(maxItems) && maxItems > 0 ? maxItems : 4000;
+  const merged = [];
+  const seen = new Set();
+  const sources = [
+    Array.isArray(incoming) ? incoming : [],
+    Array.isArray(existing) ? existing : [],
+  ];
+  for (const source of sources) {
+    for (const item of source) {
+      const key = keyOf(item);
+      if (key === null || key === undefined || key === "") continue;
+      const normalized = String(key);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      merged.push(item);
+      if (merged.length === limit) return merged;
+    }
+  }
+  return merged;
+}
+
 export function boundedTail(items, maxItems = 120) {
   if (!Array.isArray(items)) return [];
   const limit = Number.isSafeInteger(maxItems) && maxItems > 0 ? maxItems : 120;

@@ -9,7 +9,7 @@ import {
   formatTargetSummary,
   liveStoreTruncationView,
   mergeArchiveRecords,
-  mergeUniquePage,
+  mergeCatalogRefresh,
   modelSwitchAttemptMatchesOperation,
   modelSwitchRequestAttempt,
   modelTransitionRequiresReconciliation,
@@ -137,6 +137,8 @@ const emptyArchive = (epoch = 0) => ({
   capped: false,
   eventsLoading: false,
   eventsLoadToken: null,
+  runCatalogAuthority: 0,
+  sessionCatalogAuthority: 0,
   snapshot: "",
   snapshotCursor: 0,
   snapshotState: "none",
@@ -2427,9 +2429,14 @@ function normalizeArchiveRecord(value) {
 async function loadRuns({ append = false, refresh = false } = {}) {
   const authEpochCurrent = captureAuthEpoch();
   const epoch = state.archive.epoch;
+  const authority = append
+    ? state.archive.runCatalogAuthority
+    : state.archive.runCatalogAuthority + 1;
+  if (!append) state.archive.runCatalogAuthority = authority;
   const stillCurrent = () => (
     authEpochCurrent()
     && epoch === state.archive.epoch
+    && authority === state.archive.runCatalogAuthority
   );
   elements.refreshArchive.disabled = true;
   try {
@@ -2439,15 +2446,16 @@ async function loadRuns({ append = false, refresh = false } = {}) {
     }));
     if (!stillCurrent()) return;
     const incoming = arrayValue(response, "runs", "items");
+    const replaceCursor = !refresh || state.archive.runs.length === 0;
     state.archive.runs = refresh
-      ? mergeUniquePage(incoming, state.archive.runs, runId, MAX_CATALOG_ITEMS)
-      : mergeUniquePage(
-          append ? state.archive.runs : [],
-          incoming,
+      ? mergeCatalogRefresh(incoming, state.archive.runs, runId, MAX_CATALOG_ITEMS)
+      : mergeCatalogRefresh(
+          append ? state.archive.runs : incoming,
+          append ? incoming : [],
           runId,
           MAX_CATALOG_ITEMS,
         );
-    if (!refresh) state.archive.nextRunCursor = cursorValue(response);
+    if (replaceCursor) state.archive.nextRunCursor = cursorValue(response);
     const selectedRunId = runId(state.archive.selectedRun);
     if (selectedRunId) {
       state.archive.selectedRun = state.archive.runs.find(
@@ -2465,7 +2473,7 @@ async function loadRuns({ append = false, refresh = false } = {}) {
       ? "Observer archive가 이 Operator에 구성되지 않았습니다."
       : (error.message || "보존 실행을 불러오지 못했습니다.");
   } finally {
-    if (authEpochCurrent()) elements.refreshArchive.disabled = false;
+    if (stillCurrent()) elements.refreshArchive.disabled = false;
   }
 }
 
@@ -2505,10 +2513,15 @@ async function loadSessions({
   const authEpochCurrent = captureAuthEpoch();
   const id = runId(state.archive.selectedRun);
   if (!id) return;
+  const authority = append
+    ? state.archive.sessionCatalogAuthority
+    : state.archive.sessionCatalogAuthority + 1;
+  if (!append) state.archive.sessionCatalogAuthority = authority;
   const stillCurrent = () => (
     authEpochCurrent()
     && epoch === state.archive.epoch
     && runId(state.archive.selectedRun) === id
+    && authority === state.archive.sessionCatalogAuthority
   );
   elements.loadMoreSessions.disabled = true;
   try {
@@ -2519,15 +2532,16 @@ async function loadSessions({
     }));
     if (!stillCurrent()) return;
     const incoming = arrayValue(response, "sessions", "items");
+    const replaceCursor = !refresh || state.archive.sessions.length === 0;
     state.archive.sessions = refresh
-      ? mergeUniquePage(incoming, state.archive.sessions, sessionId, MAX_CATALOG_ITEMS)
-      : mergeUniquePage(
-          append ? state.archive.sessions : [],
-          incoming,
+      ? mergeCatalogRefresh(incoming, state.archive.sessions, sessionId, MAX_CATALOG_ITEMS)
+      : mergeCatalogRefresh(
+          append ? state.archive.sessions : incoming,
+          append ? incoming : [],
           sessionId,
           MAX_CATALOG_ITEMS,
         );
-    if (!refresh) state.archive.nextSessionCursor = cursorValue(response);
+    if (replaceCursor) state.archive.nextSessionCursor = cursorValue(response);
     const selectedSessionId = sessionId(state.archive.selectedSession);
     if (selectedSessionId) {
       state.archive.selectedSession = state.archive.sessions.find(
