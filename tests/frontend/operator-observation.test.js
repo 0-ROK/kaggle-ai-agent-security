@@ -7,6 +7,8 @@ import {
   observationCanContinue,
   observationItemPartition,
   observationSessionLabel,
+  observationStreamTelemetryTransition,
+  observationTelemetryTransition,
   observationTransition,
   observationView,
 } from "../../lab/operator/static/model.js";
@@ -181,6 +183,124 @@ describe("Operator observed-session state", () => {
       record: record(10, "snapshot.created"),
     });
     assert.equal(unexpected.finality, "invalid");
+  });
+
+  it("deduplicates exact replays but rejects regressed scoped stream cursors", () => {
+    const current = transition(selected(103), { type: "caught-up", cursor: 103 });
+    const replay = transition(current, {
+      type: "telemetry",
+      record: record(103, "generation.delta"),
+    });
+    assert.equal(replay, current);
+
+    const advanced = transition(replay, {
+      type: "telemetry",
+      record: record(104, "generation.delta"),
+    });
+    assert.equal(advanced.cursor, 104);
+    assert.equal(advanced.connection, "live");
+
+    const regressed = transition(advanced, {
+      type: "telemetry",
+      record: record(102, "generation.delta"),
+    });
+    assert.equal(regressed.cursor, 104);
+    assert.equal(regressed.connection, "unavailable");
+    assert.equal(regressed.finality, "active");
+  });
+
+  it("validates equal-cursor scope and ignores queued events from an old selection", () => {
+    const current = transition(selected(103), { type: "caught-up", cursor: 103 });
+    const wrongScopeReplay = transition(current, {
+      type: "telemetry",
+      record: record(103, "generation.delta", { sessionId: "session_other" }),
+    });
+    assert.equal(wrongScopeReplay.connection, "unavailable");
+    assert.equal(wrongScopeReplay.finality, "invalid");
+
+    const nextEpoch = EPOCH + 1;
+    const selectedB = observationTransition(createObservationState(), {
+      type: "select",
+      runId: RUN,
+      sessionId: "session_b",
+      cursor: 103,
+      selectionEpoch: nextEpoch,
+    });
+    const queuedFromA = observationTelemetryTransition(
+      selectedB,
+      record(104, "generation.delta"),
+      EPOCH,
+    );
+    assert.equal(queuedFromA.state, selectedB);
+    assert.equal(queuedFromA.append, false);
+
+    const currentForB = observationTelemetryTransition(
+      selectedB,
+      record(104, "generation.delta", { sessionId: "session_b" }),
+      nextEpoch,
+    );
+    assert.equal(currentForB.state.cursor, 104);
+    assert.equal(currentForB.append, true);
+  });
+
+  it("drops a queued source A callback after source B becomes current", () => {
+    class FakeEventSource {
+      listeners = new Map();
+
+      addEventListener(kind, listener) {
+        this.listeners.set(kind, listener);
+      }
+
+      emit(kind, data) {
+        this.listeners.get(kind)?.({ data });
+      }
+    }
+
+    const sourceA = new FakeEventSource();
+    const sourceB = new FakeEventSource();
+    const nextEpoch = EPOCH + 1;
+    let currentSource = sourceA;
+    let current = selected(103);
+    const appended = [];
+
+    const bind = (source, selectionEpoch) => {
+      source.addEventListener("telemetry", ({ data }) => {
+        const telemetry = observationStreamTelemetryTransition(current, data, {
+          source,
+          currentSource,
+          selectionEpoch,
+        });
+        if (!telemetry.current) return;
+        current = telemetry.state;
+        if (telemetry.append) appended.push(data);
+      });
+    };
+    bind(sourceA, EPOCH);
+
+    currentSource = sourceB;
+    current = observationTransition(createObservationState(), {
+      type: "select",
+      runId: RUN,
+      sessionId: "session_b",
+      cursor: 103,
+      selectionEpoch: nextEpoch,
+    });
+    bind(sourceB, nextEpoch);
+
+    sourceA.emit("telemetry", record(104, "generation.delta"));
+    assert.equal(current.cursor, 103);
+    assert.deepEqual(appended, []);
+
+    const forB = record(104, "generation.delta", { sessionId: "session_b" });
+    sourceB.emit("telemetry", forB);
+    assert.equal(current.cursor, 104);
+    assert.deepEqual(appended, [forB]);
+
+    assert.deepEqual(observationStreamTelemetryTransition(current, forB), {
+      state: current,
+      append: false,
+      current: false,
+    });
   });
 
   it("keeps a stale active snapshot locked until the exact stream reaches terminal", () => {
@@ -515,6 +635,10 @@ describe("Operator observed-session state", () => {
     assert.match(controller, /state\.observationSelectionEpoch \+= 1/);
     assert.match(controller, /terminalCursor: next\.terminalCursor/);
     assert.match(controller, /selectionEpoch === state\.observationSelectionEpoch/);
+    assert.match(controller, /observationStreamTelemetryTransition\(prior, record, \{/);
+    assert.match(controller, /currentSource: state\.stream/);
+    assert.match(controller, /if \(!telemetry\.current\) return/);
+    assert.match(controller, /if \(!telemetry\.append\) return/);
     assert.match(controller, /observationCanContinue\(/);
     assert.match(controller, /next\.finality !== "sealing"/);
     assert.doesNotMatch(

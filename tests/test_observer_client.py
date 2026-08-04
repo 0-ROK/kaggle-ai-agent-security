@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import io
+import json
 import threading
 import urllib.error
 from collections.abc import Iterator
@@ -53,6 +55,40 @@ def _event(sequence: int, content: str, *, session_id: str = "session_123") -> T
     )
 
 
+class _StaticSseResponse:
+    def __init__(self, body: bytes) -> None:
+        self.headers = {"Content-Type": "text/event-stream"}
+        self._body = io.BytesIO(body)
+
+    def __enter__(self) -> _StaticSseResponse:
+        return self
+
+    def __exit__(self, *args) -> None:  # noqa: ANN002
+        del args
+
+    def readline(self, limit: int) -> bytes:
+        return self._body.readline(limit)
+
+
+class _StaticSseOpener:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def open(self, request, timeout) -> _StaticSseResponse:  # noqa: ANN001
+        del request, timeout
+        return _StaticSseResponse(self._body)
+
+
+def _sse_record(record_id: int, event: TelemetryEvent) -> bytes:
+    record = {"id": record_id, "event": event.to_dict()}
+    data = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    return f"id: {record_id}\nevent: telemetry\ndata: {data}\n\n".encode()
+
+
+def _caught_up(cursor: int) -> bytes:
+    return f'event: caught-up\ndata: {{"cursor":{cursor}}}\n\n'.encode()
+
+
 def test_reader_client_health_and_reconnect_stream(tmp_path: Path, monkeypatch) -> None:
     # A proxy in the ambient process must not receive the reader credential.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -77,6 +113,94 @@ def test_reader_client_health_and_reconnect_stream(tmp_path: Path, monkeypatch) 
             stream.close()
         assert streamed["event"] == second.to_dict()
         assert streamed["id"] > 1
+
+
+def test_reader_client_deduplicates_replay_and_advances_from_reconnect_cursor() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+    replay = _event(103, "replay")
+    next_events = [_event(104, "next"), _event(105, "latest")]
+    client._opener = _StaticSseOpener(  # type: ignore[assignment]
+        _sse_record(103, replay)
+        + _sse_record(104, next_events[0])
+        + _sse_record(105, next_events[1])
+        + _caught_up(105)
+    )
+    caught_up: list[int] = []
+
+    streamed = list(
+        client.stream(
+            "run_123",
+            "session_123",
+            after=103,
+            caught_up=caught_up.append,
+        )
+    )
+
+    assert [record["id"] for record in streamed] == [104, 105]
+    assert [record["event"] for record in streamed] == [event.to_dict() for event in next_events]
+    assert caught_up == [105]
+
+
+def test_reader_reconnect_at_103_streams_events_appended_after_caught_up(tmp_path: Path) -> None:
+    with running_observer(tmp_path / "observer.sqlite3") as (url, store):
+        store.append([_event(sequence, f"seed-{sequence}") for sequence in range(1, 104)])
+        caught_up_seen = threading.Event()
+        caught_up_cursors: list[int] = []
+        streamed: list[dict] = []
+        client = ObserverReaderClient(url, READER_TOKEN, timeout_s=2)
+
+        def mark_caught_up(cursor: int) -> None:
+            caught_up_cursors.append(cursor)
+            caught_up_seen.set()
+
+        stream = client.stream(
+            "run_123",
+            "session_123",
+            after=103,
+            caught_up=mark_caught_up,
+        )
+
+        def read_appended_events() -> None:
+            streamed.extend([next(stream), next(stream)])
+
+        worker = threading.Thread(target=read_appended_events, daemon=True)
+        worker.start()
+        assert caught_up_seen.wait(timeout=2)
+        store.append([_event(104, "next"), _event(105, "latest")])
+        worker.join(timeout=2)
+        stream.close()
+
+        assert not worker.is_alive()
+        assert caught_up_cursors == [103]
+        assert [record["id"] for record in streamed] == [104, 105]
+
+
+def test_reader_client_rejects_regressed_stream_cursor() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._opener = _StaticSseOpener(  # type: ignore[assignment]
+        _sse_record(104, _event(104, "next")) + _sse_record(102, _event(102, "regressed"))
+    )
+    stream = client.stream("run_123", "session_123", after=103)
+
+    assert next(stream)["id"] == 104
+    with pytest.raises(ObserverReaderError, match="regressed cursor") as rejected:
+        next(stream)
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
+
+
+def test_reader_client_validates_scope_before_deduplicating_equal_cursor() -> None:
+    client = ObserverReaderClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._opener = _StaticSseOpener(  # type: ignore[assignment]
+        _sse_record(103, _event(103, "wrong scope", session_id="session_other"))
+    )
+
+    with pytest.raises(ObserverReaderError, match="outside the requested scope") as rejected:
+        next(client.stream("run_123", "session_123", after=103))
+
+    assert rejected.value.status == 502
+    assert rejected.value.code == "invalid_observer_response"
 
 
 def test_reader_heartbeat_keeps_quiet_stream_observable(

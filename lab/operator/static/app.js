@@ -20,6 +20,7 @@ import {
   observationCanContinue,
   observationItemPartition,
   observationSessionLabel,
+  observationStreamTelemetryTransition,
   observationTransition,
   observationView,
   runCompleteness,
@@ -2217,19 +2218,17 @@ function startObservationStream() {
     }
   });
   source.addEventListener("telemetry", (event) => {
-    if (
-      !authEpochCurrent()
-      || state.stream !== source
-      || !observationSelectionIsCurrent(selection)
-    ) return;
+    if (!authEpochCurrent()) return;
     try {
       const record = JSON.parse(event.data);
       const prior = state.observation;
-      const next = observationTransition(prior, {
-        type: "telemetry",
-        record,
+      const telemetry = observationStreamTelemetryTransition(prior, record, {
+        source,
+        currentSource: state.stream,
         selectionEpoch,
       });
+      if (!telemetry.current) return;
+      const next = telemetry.state;
       state.observation = next;
       if (next.connection === "unavailable") {
         source.close();
@@ -2237,7 +2236,7 @@ function startObservationStream() {
         setObservationPresentation();
         return;
       }
-      if (next.cursor === prior.cursor) return;
+      if (!telemetry.append) return;
       if (appendLiveRecord(state.live, record)) scheduleLiveRender();
       setObservationPresentation();
       if (

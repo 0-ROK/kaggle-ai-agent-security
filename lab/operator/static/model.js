@@ -499,7 +499,10 @@ export function observationTransition(previous, action = {}) {
       && eventContext(record).session_id === previous.scope?.sessionId
     );
     if (!matchesScope) return unavailableObservation(previous, { invalidateFinality: true });
-    if (id <= previous.cursor) return previous;
+    if (id === previous.cursor) return previous;
+    if (id < previous.cursor) return unavailableObservation(previous, {
+      invalidateFinality: previous.finality === "sealing",
+    });
     if (["sealing", "sealed"].includes(previous.finality)) {
       return {
         ...previous,
@@ -562,6 +565,32 @@ export function observationTransition(previous, action = {}) {
     });
   }
   return previous;
+}
+
+export function observationTelemetryTransition(previous, record, selectionEpoch) {
+  const state = observationTransition(previous, {
+    type: "telemetry",
+    record,
+    selectionEpoch,
+  });
+  return {
+    state,
+    append: state.connection !== "unavailable" && state.cursor !== previous.cursor,
+  };
+}
+
+export function observationStreamTelemetryTransition(
+  previous,
+  record,
+  { source = null, currentSource = null, selectionEpoch } = {},
+) {
+  if (source === null || source !== currentSource) {
+    return { state: previous, append: false, current: false };
+  }
+  return {
+    ...observationTelemetryTransition(previous, record, selectionEpoch),
+    current: true,
+  };
 }
 
 export function observationCanContinue(value, eligibility, snapshotCursor) {

@@ -234,6 +234,18 @@ def test_reader_is_bearer_only_session_scoped_and_preserves_sse_cursor(observer)
     assert "private-other-session" not in json.dumps(streamed)
     assert "private-other-run" not in json.dumps(streamed)
 
+    query_wins = urllib.request.Request(
+        f"{url}/v1/read/stream?{scope}&after={streamed['id']}",
+        headers={
+            **reader_headers,
+            "Last-Event-ID": str(first_cursor),
+        },
+    )
+    with urllib.request.urlopen(query_wins, timeout=2) as response:
+        assert response.readline().decode("utf-8") == "event: caught-up\n"
+        caught_up = json.loads(response.readline().decode("utf-8").removeprefix("data: "))
+    assert caught_up == {"cursor": streamed["id"]}
+
     with pytest.raises(urllib.error.HTTPError) as denied:
         _request(
             url,

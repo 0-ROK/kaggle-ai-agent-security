@@ -231,8 +231,16 @@ class ObserverReaderClient:
                                     run_id=run_id,
                                     session_id=session_id,
                                 )
-                                expected_cursor = record["id"]
-                                yield record
+                                record_cursor = record["id"]
+                                if record_cursor < expected_cursor:
+                                    raise _reader_error(
+                                        502,
+                                        "invalid_observer_response",
+                                        "observer reader stream contains a regressed cursor",
+                                    )
+                                if record_cursor > expected_cursor:
+                                    expected_cursor = record_cursor
+                                    yield record
                             fields = {}
                         frame_bytes = 0
                         continue
