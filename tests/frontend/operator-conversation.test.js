@@ -37,6 +37,18 @@ const SNAPSHOT = `v1.Y2xhaW1z.${"s".repeat(43)}`;
 
 const SCOPE = { runId: "run_selected", sessionId: "session_selected" };
 
+function verdict(overrides = {}) {
+  return {
+    source: { run_id: "run_archive", session_id: "session_archive" },
+    snapshot_cursor: 12,
+    snapshot_current: true,
+    lifecycle: { state: "terminal", kind: "session.deleted", cursor: 11 },
+    eligible: true,
+    reason_code: null,
+    ...overrides,
+  };
+}
+
 function record(
   id,
   kind,
@@ -1981,68 +1993,174 @@ describe("unified Operator conversation timeline", () => {
   });
 
   it("normalizes continuation preflight and race failures without exposing server detail", () => {
-    assert.deepEqual(continuationEligibilityAfterResponse({
-      eligible: true,
-      reason_code: null,
-    }), {
+    const eligible = continuationEligibilityAfterResponse(verdict(), {
+      runId: "run_archive",
+      sessionId: "session_archive",
+      snapshotCursor: 12,
+    });
+    assert.deepEqual(eligible, {
       state: "eligible",
       reasonCode: null,
       reason: "",
+      eligible: true,
+      source: { runId: "run_archive", sessionId: "session_archive" },
+      snapshotCursor: 12,
+      snapshotCurrent: true,
+      lifecycle: { state: "terminal", kind: "session.deleted", cursor: 11 },
     });
-    assert.deepEqual(continuationEligibilityAfterResponse({
+    const ineligible = continuationEligibilityAfterResponse(verdict({
       eligible: false,
       reason_code: "continuation_source_ineligible",
+    }));
+    assert.deepEqual(ineligible, {
+      state: "ineligible",
+      reasonCode: "continuation_source_ineligible",
+      reason: "서버가 이 보존 snapshot을 안전한 재개 원본으로 검증하지 못했습니다.",
+      eligible: false,
+      source: { runId: "run_archive", sessionId: "session_archive" },
+      snapshotCursor: 12,
+      snapshotCurrent: true,
+      lifecycle: { state: "terminal", kind: "session.deleted", cursor: 11 },
+    });
+    for (const [overrides, reasonCode] of [
+      [{
+        lifecycle: { state: "active", kind: null, cursor: null },
+        eligible: false,
+        reason_code: "session_not_terminal",
+      }, "session_not_terminal"],
+      [{
+        snapshot_current: false,
+        lifecycle: { state: "active", kind: null, cursor: null },
+        eligible: false,
+        reason_code: "snapshot_stale",
+      }, "snapshot_stale"],
+      [{
+        lifecycle: { state: "poisoned", kind: null, cursor: 10 },
+        eligible: false,
+        reason_code: "session_poisoned",
+      }, "session_poisoned"],
+      [{
+        lifecycle: { state: "invalid", kind: null, cursor: null },
+        eligible: false,
+        reason_code: "session_lifecycle_invalid",
+      }, "session_lifecycle_invalid"],
+      [{
+        snapshot_current: false,
+        eligible: false,
+        reason_code: "snapshot_stale",
+      }, "snapshot_stale"],
+    ]) {
+      const normalized = continuationEligibilityAfterResponse(verdict(overrides));
+      assert.equal(normalized.state, "ineligible");
+      assert.equal(normalized.reasonCode, reasonCode);
+      assert.equal(normalized.eligible, false);
+    }
+
+    const notFound = continuationEligibilityAfterTransport({
+      status: 404,
+      code: "continuation_source_not_found",
+    });
+    assert.deepEqual(notFound, {
+      state: "not_found",
+      reasonCode: "continuation_source_not_found",
+      reason: "선택한 보존 기록이 더 이상 존재하지 않습니다.",
+      eligible: false,
+      source: null,
+      snapshotCursor: null,
+      snapshotCurrent: false,
+      lifecycle: null,
+    });
+    const unavailable = {
+      state: "unavailable",
+      reasonCode: null,
+      reason: "보존 기록의 재개 가능성을 확인할 수 없습니다.",
+      eligible: false,
+      source: null,
+      snapshotCursor: null,
+      snapshotCurrent: false,
+      lifecycle: null,
+    };
+    for (const malformed of [
+      null,
+      [],
+      {},
+      { ...verdict(), extra: true },
+      {
+        source: verdict().source,
+        snapshot_cursor: 12,
+        snapshot_current: true,
+        lifecycle: verdict().lifecycle,
+        eligible: true,
+        wrong_field: null,
+      },
+      verdict({ source: null }),
+      verdict({ source: { run_id: "run_archive", session_id: "session_archive", extra: true } }),
+      verdict({ source: { run_id: "run_archive", wrong_field: "session_archive" } }),
+      verdict({ source: { run_id: 7, session_id: "session_archive" } }),
+      verdict({ source: { run_id: "", session_id: "session_archive" } }),
+      verdict({ source: { run_id: "run_archive", session_id: " session_archive" } }),
+      verdict({ snapshot_cursor: true }),
+      verdict({ snapshot_cursor: -1 }),
+      verdict({ snapshot_current: null }),
+      verdict({ eligible: null }),
+      verdict({ lifecycle: null }),
+      verdict({ lifecycle: { ...verdict().lifecycle, extra: true } }),
+      verdict({ lifecycle: { state: "terminal", kind: "session.deleted", wrong: 11 } }),
+      verdict({ lifecycle: { state: "unknown", kind: null, cursor: null } }),
+      verdict({ lifecycle: { state: "terminal", kind: "interaction.completed", cursor: 11 } }),
+      verdict({ lifecycle: { state: "terminal", kind: "session.deleted", cursor: true } }),
+      verdict({ lifecycle: { state: "terminal", kind: "session.deleted", cursor: 0 } }),
+      verdict({ lifecycle: { state: "terminal", kind: "session.deleted", cursor: 13 } }),
+      verdict({ lifecycle: { state: "poisoned", kind: "session.deleted", cursor: 10 } }),
+      verdict({ lifecycle: { state: "poisoned", kind: null, cursor: null } }),
+      verdict({ lifecycle: { state: "poisoned", kind: null, cursor: 0 } }),
+      verdict({ lifecycle: { state: "poisoned", kind: null, cursor: 13 } }),
+      verdict({ lifecycle: { state: "active", kind: "session.deleted", cursor: null } }),
+      verdict({ lifecycle: { state: "invalid", kind: null, cursor: 1 } }),
+      verdict({ eligible: true, reason_code: "unexpected" }),
+      verdict({ eligible: false, reason_code: null }),
+      verdict({
+        lifecycle: { state: "active", kind: null, cursor: null },
+        eligible: false,
+        reason_code: "snapshot_stale",
+      }),
+      verdict({
+        lifecycle: { state: "poisoned", kind: null, cursor: 10 },
+        eligible: false,
+        reason_code: "snapshot_stale",
+      }),
+      verdict({
+        lifecycle: { state: "invalid", kind: null, cursor: null },
+        eligible: false,
+        reason_code: "continuation_source_ineligible",
+      }),
+      verdict({ snapshot_current: false, eligible: true, reason_code: "snapshot_stale" }),
+    ]) assert.deepEqual(continuationEligibilityAfterResponse(malformed), unavailable);
+
+    for (const expected of [
+      { runId: "other" },
+      { sessionId: "other" },
+      { snapshotCursor: 13 },
+    ]) assert.deepEqual(continuationEligibilityAfterResponse(verdict(), expected), unavailable);
+    assert.deepEqual(continuationEligibilityAfterResponse(verdict(), null), eligible);
+    assert.deepEqual(continuationEligibilityAfterResponse(verdict(), []), eligible);
+    assert.deepEqual(continuationEligibilityAfterResponse(verdict(), "legacy"), eligible);
+
+    assert.deepEqual(continuationEligibilityAfterTransport({
+      status: 409,
+      code: "continuation_source_ineligible",
     }), {
+      ...unavailable,
       state: "ineligible",
       reasonCode: "continuation_source_ineligible",
       reason: "서버가 이 보존 snapshot을 안전한 재개 원본으로 검증하지 못했습니다.",
     });
-    assert.deepEqual(continuationEligibilityAfterResponse({
-      eligible: false,
-      reason_code: "continuation_source_not_found",
-    }), {
-      state: "not_found",
-      reasonCode: "continuation_source_not_found",
-      reason: "선택한 보존 기록이 더 이상 존재하지 않습니다.",
-    });
-    assert.deepEqual(continuationEligibilityAfterResponse({
-      eligible: true,
-      reason_code: "unexpected",
-    }), {
-      state: "unavailable",
-      reasonCode: null,
-      reason: "보존 기록의 재개 가능성을 확인할 수 없습니다.",
-    });
-    assert.deepEqual(continuationEligibilityAfterTransport({
-      status: 409,
-      code: "continuation_source_ineligible",
-    }), continuationEligibilityAfterResponse({
-      eligible: false,
-      reason_code: "continuation_source_ineligible",
-    }));
-    assert.deepEqual(continuationEligibilityAfterTransport({
-      status: 404,
-      code: "continuation_source_not_found",
-    }), continuationEligibilityAfterResponse({
-      eligible: false,
-      reason_code: "continuation_source_not_found",
-    }));
-    assert.deepEqual(continuationEligibilityAfterTransport({
-      status: 502,
-      code: "archive_unavailable",
-    }), continuationEligibilityAfterResponse(null));
-    assert.deepEqual(
-      continuationEligibilityAfterTransport(null),
-      continuationEligibilityAfterResponse(null),
-    );
-    assert.deepEqual(continuationEligibilityAfterTransport({
-      status: 409,
-      code: "archive_unavailable",
-    }), continuationEligibilityAfterResponse(null));
-    assert.deepEqual(continuationEligibilityAfterTransport({
-      status: 404,
-      code: "archive_unavailable",
-    }), continuationEligibilityAfterResponse(null));
+    for (const error of [
+      { status: 502, code: "archive_unavailable" },
+      { status: 409, code: "archive_unavailable" },
+      { status: 404, code: "endpoint_not_found" },
+      null,
+    ]) assert.deepEqual(continuationEligibilityAfterTransport(error), unavailable);
     assert.equal(conversationTimelineCapability({
       scope: { runId: "run_archive", sessionId: "session_archive" },
       targetAvailable: true,

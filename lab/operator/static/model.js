@@ -304,9 +304,14 @@ export function targetProfileView(manifest) {
 export function createObservationState() {
   return {
     scope: null,
-    phase: "idle",
+    selectionEpoch: 0,
+    connection: "idle",
+    finality: "idle",
     cursor: 0,
+    outcomeKind: "",
     terminalKind: "",
+    terminalCursor: null,
+    sealedSnapshotCursor: null,
   };
 }
 
@@ -318,13 +323,122 @@ function exactObservationIdentifier(value) {
   ) ? value : "";
 }
 
-const OBSERVATION_TERMINALS = new Map([
-  ["interaction.completed", ["완료 기록 확정 중", "완료"]],
-  ["interaction.rolled_back", ["rollback 기록 확정 중", "rollback"]],
+const OBSERVATION_OUTCOMES = new Map([
+  ["interaction.completed", "완료 · 관측 중"],
+  ["interaction.rolled_back", "rollback · 관측 중"],
+]);
+const OBSERVATION_SESSION_TERMINALS = new Map([
   ["session.deleted", ["종료 기록 확정 중", "종료"]],
   ["session.expired", ["만료 기록 확정 중", "만료"]],
-  ["interaction.poisoned", ["상태 불명 기록 확정 중", "상태 불명"]],
 ]);
+
+function observationActionIsCurrent(previous, action) {
+  return (
+    Number.isSafeInteger(action.selectionEpoch)
+    && action.selectionEpoch > 0
+    && action.selectionEpoch === previous.selectionEpoch
+    && previous.scope !== null
+  );
+}
+
+function unavailableObservation(previous, { invalidateFinality = false } = {}) {
+  return {
+    ...previous,
+    connection: "unavailable",
+    finality: invalidateFinality ? "invalid" : previous.finality,
+    sealedSnapshotCursor: invalidateFinality ? null : previous.sealedSnapshotCursor,
+  };
+}
+
+function observationEligibilityMatches(previous, eligibility, snapshotCursor) {
+  return (
+    eligibility !== null
+    && typeof eligibility === "object"
+    && eligibility.source?.runId === previous.scope?.runId
+    && eligibility.source?.sessionId === previous.scope?.sessionId
+    && eligibility.snapshotCursor === snapshotCursor
+    && typeof eligibility.snapshotCurrent === "boolean"
+    && typeof eligibility.eligible === "boolean"
+    && eligibility.lifecycle !== null
+    && typeof eligibility.lifecycle === "object"
+  );
+}
+
+function observationAfterSnapshot(previous, eligibility, snapshotCursor, {
+  terminalExpected = false,
+} = {}) {
+  if (!observationEligibilityMatches(previous, eligibility, snapshotCursor)) {
+    return {
+      ...previous,
+      finality: "invalid",
+      sealedSnapshotCursor: null,
+    };
+  }
+  const lifecycle = eligibility.lifecycle;
+  if (!eligibility.snapshotCurrent) {
+    if (
+      !terminalExpected
+      && ["active", "poisoned"].includes(lifecycle.state)
+    ) {
+      return {
+        ...previous,
+        finality: lifecycle.state,
+        sealedSnapshotCursor: null,
+      };
+    }
+    return {
+      ...previous,
+      finality: "invalid",
+      sealedSnapshotCursor: null,
+    };
+  }
+  if (lifecycle.state === "terminal") {
+    if (
+      !OBSERVATION_SESSION_TERMINALS.has(lifecycle.kind)
+      || !Number.isSafeInteger(lifecycle.cursor)
+      || lifecycle.cursor <= 0
+      || (
+        terminalExpected
+        && (
+          lifecycle.kind !== previous.terminalKind
+          || lifecycle.cursor !== previous.terminalCursor
+        )
+      )
+    ) {
+      return {
+        ...previous,
+        finality: "invalid",
+        sealedSnapshotCursor: null,
+      };
+    }
+    return {
+      ...previous,
+      finality: "sealed",
+      terminalKind: lifecycle.kind,
+      terminalCursor: lifecycle.cursor,
+      sealedSnapshotCursor: snapshotCursor,
+    };
+  }
+  if (lifecycle.state === "poisoned") {
+    return {
+      ...previous,
+      finality: "poisoned",
+      sealedSnapshotCursor: null,
+    };
+  }
+  if (lifecycle.state === "active" && !terminalExpected) {
+    return {
+      ...previous,
+      finality: "active",
+      sealedSnapshotCursor: null,
+    };
+  }
+  return {
+    ...previous,
+    finality: "invalid",
+    sealedSnapshotCursor: null,
+  };
+}
 
 export function observationTransition(previous, action = {}) {
   if (action.type === "reset") return createObservationState();
@@ -332,22 +446,47 @@ export function observationTransition(previous, action = {}) {
     const runId = exactObservationIdentifier(action.runId);
     const sessionId = exactObservationIdentifier(action.sessionId);
     const cursor = action.cursor === undefined ? 0 : action.cursor;
+    const selectionEpoch = action.selectionEpoch;
     if (
       !runId
       || !sessionId
       || !Number.isSafeInteger(cursor)
       || cursor < 0
+      || !Number.isSafeInteger(selectionEpoch)
+      || selectionEpoch <= 0
     ) return previous;
     return {
       scope: { runId, sessionId },
-      phase: "connecting",
+      selectionEpoch,
+      connection: "connecting",
+      finality: "active",
       cursor,
+      outcomeKind: "",
       terminalKind: "",
+      terminalCursor: null,
+      sealedSnapshotCursor: null,
     };
   }
-  if (action.type === "opened") return { ...previous, phase: "syncing" };
+  if (!observationActionIsCurrent(previous, action)) return previous;
+  if (action.type === "bootstrap-snapshot") {
+    if (action.snapshotCursor !== previous.cursor) {
+      return { ...previous, finality: "invalid" };
+    }
+    return observationAfterSnapshot(
+      previous,
+      action.eligibility,
+      action.snapshotCursor,
+    );
+  }
+  if (action.type === "opened") return { ...previous, connection: "syncing" };
   if (action.type === "caught-up") {
-    return { ...previous, phase: "live", cursor: action.cursor };
+    if (
+      !Number.isSafeInteger(action.cursor)
+      || action.cursor < previous.cursor
+    ) return unavailableObservation(previous, {
+      invalidateFinality: previous.finality === "sealing",
+    });
+    return { ...previous, connection: "live", cursor: action.cursor };
   }
   if (action.type === "telemetry") {
     const record = action.record;
@@ -359,50 +498,106 @@ export function observationTransition(previous, action = {}) {
       && event?.run_id === previous.scope?.runId
       && eventContext(record).session_id === previous.scope?.sessionId
     );
-    if (!matchesScope) return { ...previous, phase: "unavailable" };
+    if (!matchesScope) return unavailableObservation(previous, { invalidateFinality: true });
     if (id <= previous.cursor) return previous;
-    if (!OBSERVATION_TERMINALS.has(event.kind)) {
-      return { ...previous, cursor: id };
+    if (["sealing", "sealed"].includes(previous.finality)) {
+      return {
+        ...previous,
+        cursor: id,
+        finality: "invalid",
+        sealedSnapshotCursor: null,
+      };
+    }
+    if (previous.finality === "invalid") return { ...previous, cursor: id };
+    if (OBSERVATION_SESSION_TERMINALS.has(event.kind)) {
+      return {
+        ...previous,
+        cursor: id,
+        finality: "sealing",
+        terminalKind: event.kind,
+        terminalCursor: id,
+        sealedSnapshotCursor: null,
+      };
+    }
+    if (event.kind === "interaction.poisoned") {
+      return {
+        ...previous,
+        cursor: id,
+        finality: "poisoned",
+        outcomeKind: event.kind,
+        sealedSnapshotCursor: null,
+      };
+    }
+    if (OBSERVATION_OUTCOMES.has(event.kind)) {
+      return {
+        ...previous,
+        cursor: id,
+        outcomeKind: event.kind,
+      };
     }
     return {
       ...previous,
-      phase: "sealing",
       cursor: id,
-      terminalKind: event.kind,
+      outcomeKind: event.kind === "interaction.started" ? "" : previous.outcomeKind,
     };
   }
   if (
     action.type === "snapshot-refreshed"
-    && previous.phase === "sealing"
+    && previous.finality === "sealing"
   ) {
-    return {
-      ...previous,
-      phase: (
-        action.snapshotReady === true
-        && action.eligibilityChecked === true
-      ) ? "sealed" : "unavailable",
-    };
+    if (
+      action.terminalCursor !== previous.terminalCursor
+      || previous.connection === "unavailable"
+    ) return previous;
+    return observationAfterSnapshot(
+      previous,
+      action.eligibility,
+      action.snapshotCursor,
+      { terminalExpected: true },
+    );
   }
   if (action.type === "stream-unavailable") {
-    return { ...previous, phase: "unavailable" };
+    return unavailableObservation(previous, {
+      invalidateFinality: previous.finality === "sealing",
+    });
   }
   return previous;
 }
 
-export function observationView(value = {}) {
-  const phaseLabels = {
-    live: "관측 중",
-    unavailable: "상태 불명",
-  };
-  const terminalLabels = OBSERVATION_TERMINALS.get(value.terminalKind);
-  const label = value.phase === "sealing"
+export function observationCanContinue(value, eligibility, snapshotCursor) {
+  return (
+    value?.connection === "live"
+    && value.finality === "sealed"
+    && Number.isSafeInteger(snapshotCursor)
+    && snapshotCursor >= 0
+    && value.sealedSnapshotCursor === snapshotCursor
+    && eligibility?.state === "eligible"
+    && eligibility.eligible === true
+    && eligibility.snapshotCurrent === true
+    && eligibility.snapshotCursor === snapshotCursor
+    && eligibility.source?.runId === value.scope?.runId
+    && eligibility.source?.sessionId === value.scope?.sessionId
+    && eligibility.lifecycle?.state === "terminal"
+    && eligibility.lifecycle.kind === value.terminalKind
+    && eligibility.lifecycle.cursor === value.terminalCursor
+  );
+}
+
+export function observationView(value = {}, eligibility = null, snapshotCursor = null) {
+  const terminalLabels = OBSERVATION_SESSION_TERMINALS.get(value.terminalKind);
+  const label = value.connection === "unavailable" || value.finality === "invalid"
+    ? "상태 불명"
+    : value.finality === "poisoned"
+      ? "상태 불명"
+      : value.finality === "sealing"
     ? terminalLabels?.[0] || "기록 확정 중"
-    : value.phase === "sealed"
+    : value.finality === "sealed"
       ? terminalLabels?.[1] || "기록 확정"
-      : phaseLabels[value.phase] || "대기";
+      : OBSERVATION_OUTCOMES.get(value.outcomeKind)
+        || (value.connection === "live" ? "관측 중" : "대기");
   return {
     label,
-    continuationBlocked: value.phase !== "sealed",
+    continuationBlocked: !observationCanContinue(value, eligibility, snapshotCursor),
   };
 }
 

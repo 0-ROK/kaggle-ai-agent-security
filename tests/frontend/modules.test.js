@@ -535,6 +535,16 @@ describe("console module census", () => {
       "function selectSession(",
       "async function loadContinuationEligibility(",
     );
+    const selectedSessionLoader = sourceBetween(
+      controller,
+      "async function loadSelectedSessionObservation(",
+      "async function loadContinuationEligibility(",
+    );
+    const modeStream = sourceBetween(
+      controller,
+      "function syncModeStream(",
+      "function selectedValue(",
+    );
     const back = sourceBetween(
       controller,
       "function returnToArchiveCatalog(",
@@ -668,6 +678,24 @@ describe("console module census", () => {
     assert.match(selectSession, /type:\s*"select-session"/);
     assert.match(selectSession, /archiveCatalogScrollTop = elements\.archivePanel\.scrollTop/);
     assert.match(selectSession, /selectedSessionUnchanged/);
+    assert.match(selectSession, /state\.archive\.snapshotState !== "ready"/);
+    assert.match(selectSession, /loadSelectedSessionObservation\(\{/);
+    assert.match(modeStream, /state\.archive\.snapshotState === "ready"/);
+    assert.match(modeStream, /loadSelectedSessionObservation\(\{/);
+    assert.match(selectedSessionLoader, /const loaded = await loadEvents\(\{ epoch \}\)/);
+    assert.match(selectedSessionLoader, /authEpochCurrent\(\)/);
+    assert.match(selectedSessionLoader, /epoch === state\.archive\.epoch/);
+    assert.match(selectedSessionLoader, /state\.mode === "archive"/);
+    assert.match(selectedSessionLoader, /runId\(state\.archive\.selectedRun\) === selectedRunId/);
+    assert.match(
+      selectedSessionLoader,
+      /sessionId\(state\.archive\.selectedSession\) === selectedSessionId/,
+    );
+    assert.ok(
+      selectedSessionLoader.indexOf("const loaded = await loadEvents({ epoch })")
+        < selectedSessionLoader.indexOf("startObservationStream()"),
+      "archive re-entry must restore a signed snapshot before opening the stream",
+    );
     assert.match(selectSession, /renderConversation\(\{\s*restoreModeViewport:\s*true\s*\}\)/);
     assert.ok(
       selectSession.indexOf("selectedSessionUnchanged")
@@ -758,6 +786,26 @@ describe("console module census", () => {
       "async function loadContinuationEligibility(",
       "async function loadEvents(",
     );
+    const observationRefresh = sourceBetween(
+      controller,
+      "async function refreshObservationSnapshot(",
+      "function startObservationStream(",
+    );
+    const observationStream = sourceBetween(
+      controller,
+      "function startObservationStream(",
+      "function syncModeStream(",
+    );
+    const observationTelemetry = sourceBetween(
+      observationStream,
+      'source.addEventListener("telemetry"',
+      'source.addEventListener("live-status"',
+    );
+    const terminalRefresh = sourceBetween(
+      observationTelemetry,
+      'next.finality !== "sealing"',
+      "} catch {",
+    );
     const authProbeWiring = sourceBetween(
       controller,
       "const authProbe = createAuthProbe(",
@@ -794,6 +842,8 @@ describe("console module census", () => {
     assert.doesNotMatch(workflow, /messages:/);
     assert.doesNotMatch(workflow, /transcript:/);
     assert.match(workflow, /archiveCompleteness === "best_effort"/);
+    assert.match(workflow, /const observationReady = observationCanContinue\(/);
+    assert.match(workflow, /!retrying && !observationReady/);
     assert.match(controller, /continuationPrefixIdentity\(/);
     assert.match(controller, /continuationPrefixIdentityMatches\(/);
     assert.match(controller, /continuationAttemptFromRecoveryResponse\(/);
@@ -807,7 +857,28 @@ describe("console module census", () => {
     assert.match(eligibilityCheck, /method:\s*"POST"/);
     assert.match(eligibilityCheck, /body:\s*JSON\.stringify\(\{\s*source:/);
     assert.match(eligibilityCheck, /epoch === state\.archive\.epoch/);
-    assert.match(eligibilityCheck, /state\.archive\.snapshot === snapshot/);
+    assert.match(eligibilityCheck, /state\.archive\.eventsLoadToken === loadToken/);
+    assert.match(eligibilityCheck, /state\.observation\.finality === "sealing"/);
+    assert.match(eligibilityCheck, /terminalCursor === state\.observation\.terminalCursor/);
+    assert.match(eligibilityCheck, /continuationEligibilityAfterResponse\(response, \{/);
+    assert.match(observationRefresh, /observationSelectionIsCurrent\(selection\)/);
+    assert.match(observationRefresh, /selectionEpoch: selection\.selectionEpoch/);
+    assert.match(observationRefresh, /terminalCursor: selection\.terminalCursor/);
+    assert.match(observationStream, /state\.observationSelectionEpoch \+= 1/);
+    assert.match(controller, /selectionEpoch === state\.observationSelectionEpoch/);
+    assert.match(controller, /selectionEpoch === state\.observation\.selectionEpoch/);
+    assert.match(eventLoading, /const loadToken = \{\}/);
+    assert.match(eventLoading, /state\.archive\.eventsLoadToken === loadToken/);
+    assert.match(eventLoading, /state\.observation\.finality === "sealing"/);
+    assert.match(eventLoading, /if \(!stillCurrent\(\)\) return false/);
+    assert.ok(
+      eventLoading.indexOf("state.archive.snapshot = snapshot.snapshot")
+        > eventLoading.indexOf("await loadContinuationEligibility({"),
+      "snapshot and eligibility must commit only after the fenced eligibility response",
+    );
+    assert.match(terminalRefresh, /refreshObservationSnapshot\(\{/);
+    assert.match(terminalRefresh, /terminalCursor: next\.terminalCursor/);
+    assert.doesNotMatch(terminalRefresh, /source\.close\(\)/);
     assert.equal(
       controller.match(/"\/v1\/archive\/continuation-eligibility"/g)?.length,
       1,

@@ -50,26 +50,126 @@ function continuationEligibilityResult(state, reasonCode = null) {
     state,
     reasonCode,
     reason: state === "eligible" ? "" : view.reason,
+    eligible: false,
+    source: null,
+    snapshotCursor: null,
+    snapshotCurrent: false,
+    lifecycle: null,
   };
 }
 
-export function continuationEligibilityAfterResponse(value) {
-  if (value?.eligible === true && value.reason_code === null) {
-    return continuationEligibilityResult("eligible");
+function exactEligibilityFields(value, fields) {
+  return (
+    value !== null
+    && typeof value === "object"
+    && !Array.isArray(value)
+    && Object.keys(value).length === fields.length
+    && fields.every((field) => Object.hasOwn(value, field))
+  );
+}
+
+function exactEligibilityIdentifier(value) {
+  return typeof value === "string" && value.length > 0 && value === value.trim();
+}
+
+export function continuationEligibilityAfterResponse(value, expected = {}) {
+  const unavailable = () => continuationEligibilityResult("unavailable");
+  const expectation = (
+    expected !== null
+    && typeof expected === "object"
+    && !Array.isArray(expected)
+  ) ? expected : {};
+  if (!exactEligibilityFields(value, [
+    "source",
+    "snapshot_cursor",
+    "snapshot_current",
+    "lifecycle",
+    "eligible",
+    "reason_code",
+  ])) return unavailable();
+  const source = value.source;
+  if (
+    !exactEligibilityFields(source, ["run_id", "session_id"])
+    || !exactEligibilityIdentifier(source.run_id)
+    || !exactEligibilityIdentifier(source.session_id)
+  ) return unavailable();
+  const snapshotCursor = value.snapshot_cursor;
+  if (
+    !Number.isSafeInteger(snapshotCursor)
+    || snapshotCursor < 0
+    || typeof value.snapshot_current !== "boolean"
+    || typeof value.eligible !== "boolean"
+  ) return unavailable();
+  const lifecycle = value.lifecycle;
+  if (!exactEligibilityFields(lifecycle, ["state", "kind", "cursor"])) {
+    return unavailable();
+  }
+  if (!["active", "poisoned", "terminal", "invalid"].includes(lifecycle.state)) {
+    return unavailable();
+  }
+  if (lifecycle.state === "terminal") {
+    if (
+      !["session.deleted", "session.expired"].includes(lifecycle.kind)
+      || !Number.isSafeInteger(lifecycle.cursor)
+      || lifecycle.cursor < 1
+      || lifecycle.cursor > snapshotCursor
+    ) return unavailable();
+  } else if (lifecycle.state === "poisoned") {
+    if (
+      lifecycle.kind !== null
+      || !Number.isSafeInteger(lifecycle.cursor)
+      || lifecycle.cursor < 1
+      || lifecycle.cursor > snapshotCursor
+    ) return unavailable();
+  } else if (lifecycle.kind !== null || lifecycle.cursor !== null) {
+    return unavailable();
+  }
+
+  let expectedReason = null;
+  if (lifecycle.state === "active") {
+    expectedReason = value.snapshot_current ? "session_not_terminal" : "snapshot_stale";
+  } else if (lifecycle.state === "poisoned") {
+    expectedReason = "session_poisoned";
+  } else if (lifecycle.state === "invalid") {
+    expectedReason = "session_lifecycle_invalid";
+  } else if (!value.snapshot_current) {
+    expectedReason = "snapshot_stale";
+  } else if (!value.eligible) {
+    expectedReason = "continuation_source_ineligible";
   }
   if (
-    value?.eligible === false
-    && value.reason_code === "continuation_source_ineligible"
-  ) {
-    return continuationEligibilityResult("ineligible", value.reason_code);
-  }
+    value.reason_code !== expectedReason
+    || value.eligible !== (
+      lifecycle.state === "terminal"
+      && value.snapshot_current
+      && value.reason_code === null
+    )
+  ) return unavailable();
   if (
-    value?.eligible === false
-    && value.reason_code === "continuation_source_not_found"
-  ) {
-    return continuationEligibilityResult("not_found", value.reason_code);
-  }
-  return continuationEligibilityResult("unavailable");
+    (Object.hasOwn(expectation, "runId") && expectation.runId !== source.run_id)
+    || (
+      Object.hasOwn(expectation, "sessionId")
+      && expectation.sessionId !== source.session_id
+    )
+    || (
+      Object.hasOwn(expectation, "snapshotCursor")
+      && expectation.snapshotCursor !== snapshotCursor
+    )
+  ) return unavailable();
+
+  const state = value.eligible ? "eligible" : "ineligible";
+  return {
+    ...continuationEligibilityResult(state, value.reason_code),
+    eligible: value.eligible,
+    source: { runId: source.run_id, sessionId: source.session_id },
+    snapshotCursor,
+    snapshotCurrent: value.snapshot_current,
+    lifecycle: {
+      state: lifecycle.state,
+      kind: lifecycle.kind,
+      cursor: lifecycle.cursor,
+    },
+  };
 }
 
 export function continuationEligibilityAfterTransport(error) {
@@ -77,21 +177,15 @@ export function continuationEligibilityAfterTransport(error) {
     error?.status === 409
     && error.code === "continuation_source_ineligible"
   ) {
-    return continuationEligibilityAfterResponse({
-      eligible: false,
-      reason_code: error.code,
-    });
+    return continuationEligibilityResult("ineligible", error.code);
   }
   if (
     error?.status === 404
     && error.code === "continuation_source_not_found"
   ) {
-    return continuationEligibilityAfterResponse({
-      eligible: false,
-      reason_code: error.code,
-    });
+    return continuationEligibilityResult("not_found", error.code);
   }
-  return continuationEligibilityAfterResponse(null);
+  return continuationEligibilityResult("unavailable");
 }
 
 export function conversationReadFenceMatches(expected, current) {
