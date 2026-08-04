@@ -126,9 +126,10 @@ replay**를 분리합니다.
   통합 loopback Gateway입니다. Target command를 실행할 수 있지만 Observer store
   구현이나 Target runtime을 import하지 않고, raw control ID와 backend bearer를
   browser에 보내지 않습니다.
-- **Observer:** `lab.observer`는 ingest·archive·read-only stream을 소유하며
-  Target command를 proxy하지 않습니다. live reader와 archive catalog reader는
-  credential이 분리되며 어느 reader도 ingest 또는 삭제를 수행할 수 없습니다.
+- **Observer:** `lab.observer`는 사람용 화면 없이 ingest·archive·read-only
+  stream을 소유하는 headless audit/data plane이며 Target command를 proxy하지
+  않습니다. live reader와 archive catalog reader는 credential이 분리되며
+  어느 reader도 ingest 또는 삭제를 수행할 수 없습니다.
 - **Stack supervisor:** 고정 mode는 기존 Target/external-worker 구성을 유지하고,
   기본 managed mode와 명시적 registry override는 worker·Target lifecycle의
   single writer가 됩니다. browser는 startup에 검증된 opaque profile ID만
@@ -619,6 +620,41 @@ public trace로 확정하므로 Observer가 중단돼도 대화 실행은 계속
 없는 대화도 Target-only 시간선과 composer를 유지하며 임의의 scope를 만들지
 않습니다.
 
+관측 상태는 SSE의 `connection`과 archive의 `finality`를 분리합니다.
+`interaction.completed`와 `interaction.rolled_back`은 한 interaction의 끝일 뿐
+session terminal이 아니므로 stream을 닫거나 continuation을 허용하지
+않습니다. Observer session lifecycle의 공개 계약은 다음과 같습니다.
+
+| `lifecycle.state` | 의미 | continuation |
+|---|---|---|
+| `active` | `session.deleted`/`session.expired`가 없으며 뒤 interaction이 계속될 수 있음 | 잠금 |
+| `poisoned` | `interaction.poisoned`가 기록된 session | 영구적으로 잠금 |
+| `terminal` | exact scope의 마지막 producer sequence가 유일한 `session.deleted` 또는 `session.expired` | 새 snapshot 검증 후에만 후보 |
+| `invalid` | terminal 중복·terminal 뒤 event·reset/seed/restore·미완료/ambiguous interaction 등 | 영구적으로 잠금 |
+
+Archive event 첫 page는 exact `run_id + session_id`에 귀속된 서명 snapshot을
+발급하고, 뒤 page는 같은 snapshot과 numeric cursor를 함께 제출합니다.
+다른 scope에 재사용하거나 변조한 token은 거절됩니다. 같은 archive
+credential을 유지한 Observer 재시작에서는 기존 snapshot이 계속 유효하고,
+credential을 바꾸면 거절됩니다. `snapshot_current`는 검사 순간 같은 scope에
+snapshot cursor 뒤 row가 없다는 동적 판정이므로 다른 session의 append는 무효화하지
+않지만, 같은 session의 stale snapshot과 terminal 뒤 append는 UI와 실제
+transcript API 둘 다 fail closed합니다. 정상 lifecycle을 갖춘 rollback turn은
+session terminal이 확인된 뒤 transcript에서 제외할 수 있지만, poisoned·gap/drop·
+미완료 interaction은 확인 대화상자로 우회하지 않습니다.
+Operator는 `connection=live`, `finality=sealed`, `snapshot_current=true`,
+`eligible=true`가 같은 scope·terminal cursor·snapshot cursor에서 모두 성립할
+때만 continuation을 허용합니다.
+
+Scoped SSE 재연결은 query `after`와 `Last-Event-ID`의 최댓값에서
+시작합니다. 이미 적용한 cursor와 같은 `id`는 replay dedupe, 작은
+`id`는 역행 protocol error, 큰 `id`는 정상 진전입니다. sealed 후에도
+선택한 exact-session stream을 유지해 예상 밖 post-terminal event를 받으면
+즉시 다시 잠급니다. run/session catalog는 2초 단일 요청으로 갱신하되
+첫 성공 load를 baseline으로 삼고, 그 뒤 새 ID만 `새 관측`으로 표시합니다.
+사용자가 직접 선택해야 확인 처리하며 polling은 현재 선택·scroll·SSE·
+continuation 상태를 바꾸거나 새 session을 자동 선택하지 않습니다.
+
 `이 기록에서 계속`은 과거 Target session에 attach하는 checkpoint resume가
 아닙니다. Operator가 선택한 immutable snapshot에서 완결된 사용자/최종 assistant
 쌍만 추출하고 digest·크기·순서를 검증한 다음, 독립적인 새 Target scope를
@@ -648,6 +684,17 @@ telemetry projection을 사용합니다. archive tool도 해당 interaction turn
 페이지의 handoff rail이 정확한 전환 시각, phase·bounded 단계 이력과 실패/복구
 상태를 표시하며, 기존
 conversation을 종료하고 새 Target이 검증된 뒤에만 atomic binding을 활성화합니다.
+관리형 model switch는 conversation retirement 승인 전에 Observer process와 인증된
+readiness를 preflight합니다. 이 경계 전 Observer 장애는
+`observer_unavailable`로 전환만 중단하고 기존 conversation·Target
+binding·composer를 보존합니다. 다만 supervisor가 retirement를 승인한 뒤
+Operator가 conversation을 종료한 시점의 장애는 그 conversation을 복구할 수
+없습니다. retirement 후의 두 번째 Observer guard는 이 한계를 숨기지 않고
+아직 실행 중인 기존 Target을 내리지 않도록 보호합니다.
+독립 실행에서 Operator 장애는 direct Target interaction과 Observer ingest를
+중단하지 않지만, managed launcher에서 Operator가 예기치 않게 종료되면
+stack 실패(status 1)로 간주해 Target·Observer를 bounded shutdown하고 port·
+orphan 해제를 확인합니다.
 로그인 만료, Observer 장애, 반응형 화면, token·cookie 경계와 수동 실행은
 [Local Operator stack 운영 가이드](docs/local-operator-stack.md)를 참고하십시오.
 

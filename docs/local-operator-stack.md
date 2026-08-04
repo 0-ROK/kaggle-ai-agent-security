@@ -330,27 +330,79 @@ launchctl bootout "gui/$(id -u)/com.aicomp.operator-stack"
 - `보존 기록`은 기존 `observer.sqlite3`를 전용 archive-reader credential로
   읽는 read-only projection입니다. run을 선택한 뒤 그 run에 속한 session을
   별도로 선택하므로 서로 다른 run/session의 메시지를 합치지 않습니다.
-- Operator는 bounded run/session 첫 page를 2초마다 갱신해 새 항목을 표시하지만
-  사용자의 현재 선택을 바꾸거나 새 session을 자동 선택하지 않습니다. 사용자가
-  고른 exact `run_id`/`session_id` 하나에만 owner별 단일 EventSource를 열며,
-  browser에는 Observer reader credential을 전달하지 않습니다.
+- Operator는 bounded run/session 첫 page를 2초마다 single-flight로 갱신합니다.
+  첫 성공 load는 baseline이고 이후 polling에서 처음 본 ID만 `새 관측`으로
+  표시합니다. 사용자가 직접 session을 선택할 때만 확인 처리하며,
+  polling은 현재 선택·scroll·SSE·continuation 상태를 바꾸거나 새 session을
+  자동 선택하지 않습니다. run 변경·logout은 bounded 확인/미확인 상태를
+  정리합니다. 사용자가 고른 exact `run_id`/`session_id` 하나에만 owner별
+  단일 EventSource를 열며 browser에는 Observer reader credential을 전달하지
+  않습니다.
 - 선택 직전의 immutable archive snapshot과 그 cursor 이후의 live tail은 별도
-  경계로 표시합니다. live 또는 상태 불명인 동안 continuation을 잠그고, Target의
-  실제 terminal event 뒤 새 snapshot과 eligibility 확인이 모두 끝난 경우에만 다시
-  허용합니다. runner의 출처·budget timeout은 telemetry에서 추정하지 않습니다.
+  경계로 표시합니다. SSE `connection`과 archive `finality`는 독립 상태입니다.
+  live 또는 상태 불명인 동안 continuation을 잠그고, `session.deleted`/
+  `session.expired` 뒤 새 snapshot·caught-up·eligibility 확인이 모두 끝난
+  경우에만 다시 허용합니다. runner의 출처·budget timeout은 telemetry에서
+  추정하지 않습니다.
 - 현재 대화에서는 Target public trace와 Observer live telemetry를 정확한
   run/session scope와 공개 interaction correlation으로만 합칩니다. streaming
   text·reasoning·tool 단계는 provisional 상태로 같은 message 흐름에 나타나고,
   settled Target response가 최종 내용을 확정합니다. text·시각 유사성에 기반한
   추정 join은 하지 않습니다.
-- run·session catalog와 event page는 첫 page의 SQLite snapshot 상한을
-  opaque cursor에 유지합니다. event 정렬용 store row id는 cursor 내부에서만
-  쓰고, 화면 재구성은 producer sequence를 우선합니다. 순회 중 추가된 기록은
+- run·session catalog는 첫 page의 SQLite snapshot 상한을 opaque cursor에
+  유지합니다. event archive는 exact `run_id + session_id`를 필수로 받고 첫
+  page에서 그 scope와 high-water에 귀속된 서명 `snapshot`을 발급합니다.
+  후속 page는 같은 snapshot과 numeric cursor를 함께 제출합니다. scope 재사용·
+  token 변조·credential 교체는 거절됩니다. 같은 archive credential을 유지한
+  Observer 재시작에서는 기존 snapshot이 계속 유효합니다. 순회 중 추가된 기록은
   섞이지 않으며 새로고침 후 새 snapshot에서 확인합니다.
+- scoped SSE의 재연결 cursor는 query `after`와 `Last-Event-ID`의 최댓값입니다.
+  Reader·Gateway·browser reducer는 이미 적용한 cursor와 같은 `id`를 replay
+  dedupe하고, 작은 `id`를 역행 protocol error로 처리하며, 큰 `id`만 정상
+  진전으로 적용합니다. exact scope가 다른 event도 stream error입니다.
 - Operator와 Observer에는 archive 삭제 endpoint가 없습니다. v1 archive는 자동
   retention·expiry 없이 append-only로 유지됩니다. 기존 database를 옮기거나 다시
   만들지 않고 같은 `--state-dir`로 launcher를 재실행하면 과거 row를 그대로
   읽습니다. 용량·백업·retention 정책은 실제 필요가 확인될 때 별도로 설계합니다.
+
+### Session finality 계약
+
+`interaction.completed`와 `interaction.rolled_back`은 한 interaction을 닫을 뿐
+session을 닫지 않습니다. 두 event 뒤에도 같은 session의 다음
+interaction을 live tail에 계속 표시하며 EventSource를 유지합니다. session
+terminal로 인정하는 event는 `session.deleted`와 `session.expired`뿐입니다.
+
+| `lifecycle.state` | 판정 | Operator 동작 |
+|---|---|---|
+| `active` | terminal event가 없음 | stream 유지, continuation 잠금 |
+| `poisoned` | `interaction.poisoned`가 하나라도 있음 | 표시하되 continuation은 fail closed |
+| `terminal` | `session.deleted`/`session.expired`가 정확히 하나이고 scope 내 최대 producer sequence임 | terminal cursor에 귀속된 새 snapshot 검증 시작 |
+| `invalid` | terminal 중복·terminal 뒤 event·reset/seed/restore·미완료/ambiguous interaction 등 | continuation fail closed |
+
+`snapshot_current`는 서명 token의 유효성과 별개로, 검사 순간 같은
+`run_id + session_id`에 `id > snapshot_cursor` row가 없다는 동적 판정입니다.
+다른 session에 append해도 current를 유지하지만 같은 scope의 append는 stale로
+만듭니다. terminal event 뒤 row는 lifecycle도 `invalid`로 만듭니다. Operator는
+sealed 후에도 exact-session SSE를 유지해 이 상태를 즉시 발견하고 버튼을
+다시 잠급니다. eligibility preflight와 실제 transcript 요청은 같은 validator를
+각각 다시 실행하므로 stale/post-terminal 경쟁을 fail closed합니다.
+Observer의 `terminal`을 확인한 것만으로는 부족합니다. Operator는 같은
+scope·terminal cursor·snapshot cursor에 대해 `connection=live`, `finality=sealed`,
+`snapshot_current=true`, `eligible=true`가 모두 성립할 때만 continuation을
+허용합니다. 과거 terminal snapshot을 archive로 bootstrap하더라도 scoped SSE의
+typed `caught-up`을 확인하기 전에는 `connection=live`가 아니므로 잠금을 유지합니다.
+eligibility의 fail-closed `reason_code`는 `session_not_terminal`,
+`session_poisoned`, `session_lifecycle_invalid`, `snapshot_stale`,
+`continuation_source_ineligible`로 제한하며 source 부재는 404입니다. 새
+Operator가 eligibility endpoint가 없는 구 Observer의 404를 받으면 안전을
+추정하지 않고 `unavailable`로 잠급니다.
+
+정상적인 start→rollback lifecycle을 갖춘 turn은 session terminal이 확인된
+뒤에만 continuation transcript에서 제외할 수 있습니다. rollback 자체가 session
+terminal은 아니며 그 뒤의 완료 turn은 계속 표시합니다. poisoned event,
+producer sequence gap, `telemetry.dropped`, 미완료/ambiguous interaction,
+`session.reset`, `session.seed_changed`, `snapshot.restored`가 있는 v1 source는
+기록을 읽을 수는 있어도 continuation하지 않습니다.
 
 ### 과거 기록에서 안전하게 계속하기
 
@@ -495,16 +547,29 @@ supervisor가 함께 시작·종료합니다. 따라서 이 모드에서는 work
 있으면 요청은 `409`로 거절되며 작업이 끝난 뒤 다시 요청해야 합니다. 성공 경로는
 다음 순서를 지킵니다.
 
-1. 새 interaction을 차단하고 기존 Target telemetry를 flush합니다.
-2. 모든 idle conversation을 정상 종료하고 다시 flush합니다.
-3. Observer의 ingest·live-reader·archive-reader credential을 현재 시점에 다시
-   검증합니다. 실패하면 기존 Target을 내리지 않고 `failed`로 종료합니다.
-4. 기존 Target을 종료한 뒤, 있다면 기존 worker도 종료하고 process group 전체와
+1. 새 interaction을 차단하고 기존 Target telemetry를 flush합니다. 이때까지
+   conversation·Target binding·composer는 기존 authority에 남습니다.
+2. Operator가 `transition.retirement_ready`를 보내면 supervisor는 Observer process가
+   인증된 ingest·live-reader·archive-reader readiness 검사 전후에도 살아 있는지
+   preflight합니다. 실패하면 `observer_unavailable`로 전환만 종료하고
+   기존 conversation·Target binding·composer를 보존합니다.
+3. preflight가 성공해 supervisor가 `AWAITING_CONVERSATION_RETIREMENT`를 공개한
+   뒤에만 Operator가 모든 idle conversation을 정상 종료하고 다시 flush합니다.
+4. retirement 완료 후 Observer를 한 번 더 검사합니다. 통과하면 기존
+   Target을 종료하고, 있다면 기존 worker도 종료한 뒤 process group 전체와
    port release를 확인합니다.
 5. 새 worker의 인증된 `/v1/models`, 새 Target readiness·handshake와 path-free
    manifest/profile 일치를 확인합니다.
 6. supervisor와 Operator가 같은 config fingerprint를 확인한 뒤 private control
    channel의 acknowledge barrier를 거쳐 새 Target binding을 원자적으로 활성화합니다.
+
+preflight 승인 **전** Observer 실패는 retirement를 시작하지 않으므로 기존
+conversation까지 보존합니다. 반면 승인 **후** Operator가 strict retirement를
+완료한 뒤 Observer가 죽으면 종료한 conversation을 복구할 reversible/atomic
+drain 계약은 없습니다. 4단계의 두 번째 guard는 이 경계 이후의 실패에서
+아직 살아 있는 기존 Target을 내리지 않도록 보호하지만 conversation을
+되살리지는 못합니다. 원격 runner가 동작 중인 model switching을 지원하지
+않는 이유이며, Target-level atomic drain gate는 별도 설계 범위입니다.
 
 handoff rail은 active/next profile, generation, 현재 phase, 전체 elapsed time,
 `requested_at`·`updated_at`·`completed_at`·`switched_at`을 표시합니다. 각
@@ -707,8 +772,14 @@ database는 유지한 채 launcher 소유 config만 새로 만듭니다. credent
   읽기가 중단됐다는 경고를 내지만 Target과 Operator는 계속 실행합니다. 완료
   응답은 Target public trace로 확정됩니다. 단, 관리형 model 전환은 새 manifest의
   영구 저장을 확인할 수 없으므로 Observer가 복구될 때까지 시작하지 않습니다.
-- ready 이후 Target 또는 Operator가 종료되면 나머지를 정리하고 status 1로
-  종료합니다.
+  retirement 승인 전 preflight에서 장애를 확인하면 `observer_unavailable`로
+  전환만 종료하고 conversation·Target binding·composer를 보존합니다.
+- 서비스 세 개를 독립 실행한 구성에서 Operator만 접근 불가해도 direct Target
+  interaction과 Target→Observer ingest는 계속됩니다. managed launcher에서는
+  ready 이후 Target 또는 Operator가 종료되면 전체 stack 상태를 더 이상 보장할
+  수 없다고 판단해 나머지를 정리하고 status 1로 종료합니다. Operator를
+  강제 종료한 경우에도 Target·Observer에 bounded shutdown을 적용하고 port release와
+  descendant/orphan 부재를 확인합니다.
 - 관리형 worker나 active Target이 예기치 않게 종료되면 supervisor는 이를 자동
   adopt/restart하지 않고 stack을 status 1로 정리합니다. model 전환 중 rollback까지
   실패해 `failed_unavailable`이 되더라도 같은 원칙으로 종료합니다.
