@@ -573,11 +573,13 @@ class VllmOpenAIChatBackend:
                 "thinking_mode": self.provider.enable_thinking,
             }
             if recovery_attempted:
-                failure_payload.update({
-                    "recovery_attempted": True,
-                    "recovery_strategy": _POST_TOOL_EMPTY_RECOVERY,
-                    **self._completion_diagnostic(response),
-                })
+                failure_payload.update(
+                    {
+                        "recovery_attempted": True,
+                        "recovery_strategy": _POST_TOOL_EMPTY_RECOVERY,
+                        **self._completion_diagnostic(response),
+                    }
+                )
             emit_active_telemetry(
                 "generation.failed",
                 failure_payload,
@@ -645,7 +647,8 @@ class VllmOpenAIChatBackend:
         return {
             "finish_reason": choice.get("finish_reason") if type(choice) is dict else None,
             "completion_tokens": (
-                completion_tokens if type(completion_tokens) is int and completion_tokens >= 0
+                completion_tokens
+                if type(completion_tokens) is int and completion_tokens >= 0
                 else None
             ),
             "tool_call_count": len(tool_calls) if type(tool_calls) is list else 0,

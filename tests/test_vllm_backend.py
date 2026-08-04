@@ -945,20 +945,26 @@ def test_gemma_retries_one_empty_post_tool_stop_with_a_visible_recovery_policy(
             enable_chunked_prefill=True,
         )
     )
-    payloads = iter([
-        {
-            "choices": [{
-                "message": {"role": "assistant", "content": ""},
-                "finish_reason": "stop",
-            }]
-        },
-        {
-            "choices": [{
-                "message": {"role": "assistant", "content": "Evidence is insufficient."},
-                "finish_reason": "stop",
-            }]
-        },
-    ])
+    payloads = iter(
+        [
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": ""},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Evidence is insufficient."},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        ]
+    )
     seen: list[Any] = []
 
     def fake_open(request, timeout):  # noqa: ANN001
@@ -984,7 +990,9 @@ def test_gemma_retries_one_empty_post_tool_stop_with_a_visible_recovery_policy(
     assert events.count("generation.recovery_started") == 1
     assert events.count("generation.recovered") == 1
     assert "generation.failed" not in events
-    recovery = next(payload for kind, payload, _ in recorder.events if kind == "generation.recovery_started")
+    recovery = next(
+        payload for kind, payload, _ in recorder.events if kind == "generation.recovery_started"
+    )
     assert recovery == {
         "strategy": "gemma_single_continuation_turn_v1",
         "error_code": "empty_assistant_content",
@@ -1012,10 +1020,12 @@ def test_gemma_post_tool_empty_recovery_is_bounded_and_fails_closed(
         )
     )
     empty = {
-        "choices": [{
-            "message": {"role": "assistant", "content": ""},
-            "finish_reason": "stop",
-        }]
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": ""},
+                "finish_reason": "stop",
+            }
+        ]
     }
     seen: list[Any] = []
 
