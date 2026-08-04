@@ -561,14 +561,27 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
         archive = self._archive_client()
         query = _operator_exact_query(
             parsed.query,
-            required={"run_id"},
-            optional={"session_id", "after", "limit"},
+            required={"run_id", "session_id"},
+            optional={"snapshot", "after", "limit"},
         )
         run_id = _archive_scope(query["run_id"], name="run_id")
-        session_id = query.get("session_id")
-        if session_id is not None:
-            session_id = _archive_scope(session_id, name="session_id")
+        session_id = _archive_scope(query["session_id"], name="session_id")
         after = _operator_archive_event_cursor(query)
+        snapshot = query.get("snapshot")
+        if snapshot is None:
+            if after != 0:
+                raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
+        else:
+            try:
+                decode_archive_snapshot_envelope(snapshot)
+            except ValueError as exc:
+                raise OperatorError(
+                    400,
+                    "invalid_archive_query",
+                    "archive query is invalid",
+                ) from exc
+            if "after" not in query or after == 0:
+                raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
         limit = _operator_query_int(
             query,
             "limit",
@@ -585,6 +598,7 @@ class OperatorRequestHandler(BaseHTTPRequestHandler):
                 lambda: archive.archive_events(
                     run_id,
                     session_id=session_id,
+                    snapshot=snapshot,
                     after=after,
                     limit=limit,
                 )
@@ -1381,20 +1395,16 @@ def _operator_query_int(
     return value
 
 
-def _operator_archive_event_cursor(query: dict[str, str]) -> int | str:
+def _operator_archive_event_cursor(query: dict[str, str]) -> int:
     value = query.get("after")
     if value is None:
         return 0
-    if not value:
-        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
     if value.isascii() and value.isdecimal():
         parsed = int(value)
         if parsed <= 2**63 - 1:
             return parsed
         raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
-    if len(value) > 1_024 or not value.isascii():
-        raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
-    return value
+    raise OperatorError(400, "invalid_archive_query", "archive query is invalid")
 
 
 def _archive_scope(value: Any, *, name: str) -> str:

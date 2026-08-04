@@ -54,11 +54,9 @@ def _cursor(value: int, *, name: str = "after") -> int:
     return value
 
 
-def _archive_event_cursor(value: int | str) -> int | str:
-    if type(value) is int:
-        return _cursor(value)
-    if type(value) is not str or not value or len(value) > 1_024 or not value.isascii():
-        raise ValueError("after must be a numeric or opaque archive event cursor")
+def _archive_event_cursor(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("after must be a non-negative numeric archive event cursor")
     return value
 
 
@@ -493,7 +491,7 @@ class ObserverArchiveClient(ObserverReaderClient):
         run_id: str,
         session_id: str,
         *,
-        snapshot: str | None = None,
+        snapshot: str,
     ) -> dict[str, Any]:
         """Fetch one sealed transcript projection for a new continuation."""
 
@@ -502,9 +500,8 @@ class ObserverArchiveClient(ObserverReaderClient):
         values = {
             "run_id": run_id,
             "session_id": session_id,
+            "snapshot": _archive_snapshot(snapshot),
         }
-        if snapshot is not None:
-            values["snapshot"] = _archive_snapshot(snapshot)
         query = urllib.parse.urlencode(values)
         response = self._request_json(f"/v1/read/archive/continuation?{query}")
         try:
@@ -576,14 +573,21 @@ class ObserverArchiveClient(ObserverReaderClient):
         self,
         run_id: str,
         *,
-        session_id: str | None = None,
-        after: int | str = 0,
+        session_id: str,
+        snapshot: str | None = None,
+        after: int = 0,
         limit: int = 200,
     ) -> dict[str, Any]:
         run_id = _scope_identifier(run_id, name="run_id")
-        if session_id is not None:
-            session_id = _scope_identifier(session_id, name="session_id")
+        session_id = _scope_identifier(session_id, name="session_id")
         after = _archive_event_cursor(after)
+        if snapshot is None:
+            if after != 0:
+                raise ValueError("after requires an archive snapshot")
+        else:
+            snapshot = _archive_snapshot(snapshot)
+            if after == 0:
+                raise ValueError("archive snapshot requires a positive after cursor")
         if type(limit) is not int or not 1 <= limit <= 1_000:
             raise ValueError("limit must be between 1 and 1000")
         values: dict[str, str | int] = {
@@ -591,8 +595,9 @@ class ObserverArchiveClient(ObserverReaderClient):
             "after": after,
             "limit": limit,
         }
-        if session_id is not None:
-            values["session_id"] = session_id
+        values["session_id"] = session_id
+        if snapshot is not None:
+            values["snapshot"] = snapshot
         query = urllib.parse.urlencode(values)
         response = self._request_json(f"/v1/read/archive/events?{query}")
         if (
@@ -626,39 +631,36 @@ class ObserverArchiveClient(ObserverReaderClient):
                 "observer archive returned an invalid snapshot cursor",
             )
         next_cursor = response["next_cursor"]
-        valid_legacy_cursor = (
+        valid_next_cursor = (
             type(next_cursor) is int
-            and type(after) is int
             and next_cursor > after
             and bool(events)
             and next_cursor == events[-1]["id"]
         )
-        valid_snapshot_cursor = (
-            type(next_cursor) is str
-            and bool(next_cursor)
-            and len(next_cursor) <= 1_024
-            and next_cursor.isascii()
-            and next_cursor != after
-            and bool(events)
-        )
-        if next_cursor is not None and not (valid_legacy_cursor or valid_snapshot_cursor):
+        if next_cursor is not None and not valid_next_cursor:
             raise _reader_error(
                 502,
                 "invalid_observer_response",
                 "observer archive returned an invalid event cursor",
             )
         try:
-            snapshot = _archive_snapshot(response["snapshot"])
+            response_snapshot = _archive_snapshot(response["snapshot"])
         except ValueError as exc:
             raise _reader_error(
                 502,
                 "invalid_observer_response",
                 "observer archive returned an invalid snapshot token",
             ) from exc
+        if snapshot is not None and response_snapshot != snapshot:
+            raise _reader_error(
+                502,
+                "invalid_observer_response",
+                "observer archive changed the requested snapshot",
+            )
         return {
             "events": events,
             "next_cursor": next_cursor,
-            "snapshot": snapshot,
+            "snapshot": response_snapshot,
             "snapshot_cursor": snapshot_cursor,
         }
 

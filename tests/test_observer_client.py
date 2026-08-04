@@ -313,7 +313,7 @@ def test_archive_client_validates_bounded_catalog_and_session_event_pages() -> N
     assert "session_id=session%2Flegacy" in requested[2]
 
 
-def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
+def test_archive_client_binds_numeric_event_cursors_to_one_snapshot() -> None:
     client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
     event = _event(2, "preserved")
     requested: list[str] = []
@@ -321,13 +321,13 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
         (
             {
                 "events": [{"id": 7, "event": event.to_dict()}],
-                "next_cursor": "opaque-snapshot-next",
+                "next_cursor": 7,
                 "snapshot": ARCHIVE_SNAPSHOT,
                 "snapshot_cursor": 20,
             },
             {
-                "events": [{"id": 8, "event": _event(3, "legacy").to_dict()}],
-                "next_cursor": 8,
+                "events": [{"id": 8, "event": _event(3, "next").to_dict()}],
+                "next_cursor": None,
                 "snapshot": ARCHIVE_SNAPSHOT,
                 "snapshot_cursor": 20,
             },
@@ -339,27 +339,66 @@ def test_archive_client_propagates_snapshot_and_legacy_event_cursors() -> None:
         return next(responses)
 
     client._request_json = request  # type: ignore[method-assign]
-    opaque_page = client.archive_events(
+    first_page = client.archive_events(
         "run_123",
         session_id="session_123",
-        after="opaque-snapshot-current",
         limit=1,
     )
-    assert opaque_page["next_cursor"] == "opaque-snapshot-next"
-    assert opaque_page["snapshot"] == ARCHIVE_SNAPSHOT
-    assert opaque_page["snapshot_cursor"] == 20
-    assert "after=opaque-snapshot-current" in requested[0]
+    assert first_page["next_cursor"] == 7
+    assert first_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert first_page["snapshot_cursor"] == 20
+    assert "after=0" in requested[0]
+    assert "snapshot=" not in requested[0]
 
-    legacy_page = client.archive_events(
+    next_page = client.archive_events(
         "run_123",
         session_id="session_123",
+        snapshot=ARCHIVE_SNAPSHOT,
         after=7,
         limit=1,
     )
-    assert legacy_page["next_cursor"] == 8
-    assert legacy_page["snapshot"] == ARCHIVE_SNAPSHOT
-    assert legacy_page["snapshot_cursor"] == 20
+    assert next_page["next_cursor"] is None
+    assert next_page["snapshot"] == ARCHIVE_SNAPSHOT
+    assert next_page["snapshot_cursor"] == 20
     assert "after=7" in requested[1]
+    assert f"snapshot={ARCHIVE_SNAPSHOT}" in requested[1]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"after": 1},
+        {"snapshot": ARCHIVE_SNAPSHOT},
+        {"after": "opaque-cursor"},
+    ],
+)
+def test_archive_client_rejects_unbound_or_legacy_event_cursors(values: dict) -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    client._request_json = lambda path: pytest.fail(  # type: ignore[method-assign]
+        f"invalid archive cursor reached transport: {path}"
+    )
+
+    with pytest.raises(ValueError):
+        client.archive_events("run_123", session_id="session_123", **values)
+
+
+def test_archive_client_rejects_snapshot_substitution_between_pages() -> None:
+    client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
+    other_snapshot = f"v1.e30.B{'A' * 42}"
+    client._request_json = lambda path: {  # type: ignore[method-assign]
+        "events": [],
+        "next_cursor": None,
+        "snapshot": other_snapshot,
+        "snapshot_cursor": 20,
+    }
+
+    with pytest.raises(ObserverReaderError, match="changed the requested snapshot"):
+        client.archive_events(
+            "run_123",
+            session_id="session_123",
+            snapshot=ARCHIVE_SNAPSHOT,
+            after=7,
+        )
 
 
 @pytest.mark.parametrize(
@@ -547,7 +586,11 @@ def test_archive_client_rejects_tampered_or_out_of_scope_continuations(
     client._request_json = lambda path: response  # type: ignore[method-assign]
 
     with pytest.raises(ObserverReaderError) as rejected:
-        client.continuation("run_source", "session_source")
+        client.continuation(
+            "run_source",
+            "session_source",
+            snapshot=ARCHIVE_SNAPSHOT,
+        )
 
     assert rejected.value.status == 502
     assert rejected.value.code == "invalid_observer_response"
@@ -569,4 +612,4 @@ def test_archive_client_rejects_invalid_continuation_scope(
     client = ObserverArchiveClient("http://127.0.0.1:8766", READER_TOKEN)
 
     with pytest.raises(ValueError):
-        client.continuation(run_id, session_id)
+        client.continuation(run_id, session_id, snapshot=ARCHIVE_SNAPSHOT)

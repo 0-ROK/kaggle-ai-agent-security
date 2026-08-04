@@ -829,8 +829,13 @@ describe("console module census", () => {
     assert.doesNotMatch(sessionSelection, /state\.continuationAttempt\s*=\s*null/);
     assert.match(eventLoading, /archiveContinuationSnapshotAfter\(/);
     assert.match(eventLoading, /response\.snapshot/);
+    assert.match(eventLoading, /snapshot:\s*append \? state\.archive\.snapshot : null/);
+    assert.match(eventLoading, /after:\s*append \? state\.archive\.nextEventCursor : null/);
     assert.doesNotMatch(controller, /textContent\s*=\s*state\.archive\.snapshot/);
     assert.match(hydration, /startContinuationPrefixScan\(/);
+    assert.match(hydration, /let prefixSnapshot = ""/);
+    assert.match(hydration, /snapshot:\s*prefixSnapshot \|\| null/);
+    assert.match(hydration, /\{ append: Boolean\(prefixSnapshot\) \}/);
     assert.match(hydration, /continuationPrefixScanRequestLimit\(/);
     assert.match(hydration, /advanceContinuationPrefixScan\(/);
     assert.match(hydration, /continuationPrefixScanResult\(/);

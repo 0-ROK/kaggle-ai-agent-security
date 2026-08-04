@@ -344,36 +344,24 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         try:
             query = _exact_query(
                 parsed.query,
-                required={"run_id", "session_id"},
-                optional={"snapshot"},
+                required={"run_id", "session_id", "snapshot"},
             )
             run_id = _archive_identifier(query["run_id"], name="run_id")
             session_id = _archive_identifier(query["session_id"], name="session_id")
-            snapshot = query.get("snapshot")
-            snapshot_max_id = (
-                None
-                if snapshot is None
-                else self.observer.archive_snapshot_max_id(
-                    snapshot,
-                    run_id=run_id,
-                    session_id=session_id,
-                )
+            snapshot_max_id = self.observer.archive_snapshot_max_id(
+                query["snapshot"],
+                run_id=run_id,
+                session_id=session_id,
             )
         except (TypeError, ValueError):
-            self._error(400, "invalid_archive_query", "archive query is invalid")
-            return
-        if (
-            snapshot_max_id is not None
-            and snapshot_max_id > self.observer.store.archive_snapshot_max_id()
-        ):
             self._error(400, "invalid_archive_query", "archive query is invalid")
             return
         if self.command == "HEAD":
             self._json(200, {})
             return
-
-        if snapshot_max_id is None:
-            snapshot_max_id = self.observer.store.archive_snapshot_max_id()
+        if snapshot_max_id > self.observer.store.archive_snapshot_max_id():
+            self._error(400, "invalid_archive_query", "archive query is invalid")
+            return
         try:
             transcript = self.observer.store.continuation_transcript(
                 run_id,
@@ -529,46 +517,31 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
         try:
             query = _exact_query(
                 parsed.query,
-                required={"run_id"},
-                optional={"session_id", "after", "limit"},
+                required={"run_id", "session_id"},
+                optional={"snapshot", "after", "limit"},
             )
             run_id = _archive_identifier(query["run_id"], name="run_id")
-            session_id = query.get("session_id")
-            if session_id is not None:
-                session_id = _archive_identifier(session_id, name="session_id")
-            encoded_cursor = query.get("after")
-            if encoded_cursor is None:
+            session_id = _archive_identifier(query["session_id"], name="session_id")
+            after = _query_int(
+                query,
+                "after",
+                default=0,
+                minimum=0,
+                maximum=2**63 - 1,
+            )
+            snapshot = query.get("snapshot")
+            if snapshot is None:
+                if after != 0:
+                    raise ValueError("archive cursor requires a snapshot")
                 snapshot_max_id = None
-                after = 0
-            elif encoded_cursor.isascii() and encoded_cursor.isdecimal():
-                # Numeric row cursors are the legacy contract.  Keep accepting
-                # them, then upgrade the response to the snapshot-bound opaque
-                # cursor used by current clients.
-                snapshot_max_id = None
-                after = _query_int(
-                    query,
-                    "after",
-                    default=0,
-                    minimum=0,
-                    maximum=2**63 - 1,
-                )
             else:
-                decoded = _decode_archive_cursor(
-                    encoded_cursor,
-                    fields={
-                        "snapshot_max_id",
-                        "last_event_id",
-                        "run_id",
-                        "session_id",
-                    },
+                if "after" not in query or after == 0:
+                    raise ValueError("archive snapshot requires a numeric cursor")
+                snapshot_max_id = self.observer.archive_snapshot_max_id(
+                    snapshot,
+                    run_id=run_id,
+                    session_id=session_id,
                 )
-                if decoded["run_id"] != run_id or decoded["session_id"] != session_id:
-                    raise ValueError("archive cursor belongs to another event scope")
-                snapshot_max_id = _nonnegative_int(
-                    decoded["snapshot_max_id"],
-                    name="snapshot_max_id",
-                )
-                after = _positive_int(decoded["last_event_id"], name="last_event_id")
                 if after > snapshot_max_id:
                     raise ValueError("archive cursor exceeds its snapshot")
             limit = _query_int(
@@ -582,13 +555,18 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_archive_query", "archive query is invalid")
             return
         if self.command == "HEAD":
+            issued_snapshot = snapshot or self.observer.issue_archive_snapshot(
+                run_id,
+                session_id,
+                0,
+            )
             self._json(
                 200,
                 {
                     "events": [],
                     "next_cursor": None,
-                    "snapshot": self.observer.issue_archive_snapshot(run_id, session_id, 0),
-                    "snapshot_cursor": 0,
+                    "snapshot": issued_snapshot,
+                    "snapshot_cursor": snapshot_max_id or 0,
                 },
             )
             return
@@ -599,10 +577,6 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 self._error(400, "invalid_archive_query", "archive query is invalid")
                 return
         elif snapshot_max_id > current_max_id:
-            # Archive pagination cursors predate authenticated snapshot tokens
-            # and intentionally remain unsigned for wire compatibility. Never
-            # turn a caller-forged future high-water into a signed continuation
-            # snapshot.
             self._error(400, "invalid_archive_query", "archive query is invalid")
             return
         try:
@@ -621,27 +595,19 @@ class ObserverRequestHandler(BaseHTTPRequestHandler):
                 "stored archive record exceeds the response limit",
             )
             return
-        next_cursor = None
-        if next_row_id is not None:
-            next_cursor = _encode_archive_cursor(
-                {
-                    "snapshot_max_id": snapshot_max_id,
-                    "last_event_id": next_row_id,
-                    "run_id": run_id,
-                    "session_id": session_id,
-                }
-            )
+        next_cursor = next_row_id
+        issued_snapshot = snapshot or self.observer.issue_archive_snapshot(
+            run_id,
+            session_id,
+            snapshot_max_id,
+        )
         self._json(
             200,
             {
                 "events": events,
                 "next_cursor": next_cursor,
                 "snapshot_cursor": snapshot_max_id,
-                "snapshot": self.observer.issue_archive_snapshot(
-                    run_id,
-                    session_id,
-                    snapshot_max_id,
-                ),
+                "snapshot": issued_snapshot,
             },
         )
 

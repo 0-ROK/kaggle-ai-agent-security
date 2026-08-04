@@ -342,8 +342,9 @@ class FakeArchive:
         self,
         run_id: str,
         *,
-        session_id: str | None,
-        after: int | str,
+        session_id: str,
+        snapshot: str | None,
+        after: int,
         limit: int,
     ) -> dict[str, Any]:
         return self._result(
@@ -351,6 +352,7 @@ class FakeArchive:
             {
                 "run_id": run_id,
                 "session_id": session_id,
+                "snapshot": snapshot,
                 "after": after,
                 "limit": limit,
             },
@@ -361,7 +363,7 @@ class FakeArchive:
         run_id: str,
         session_id: str,
         *,
-        snapshot: str | None = None,
+        snapshot: str,
     ) -> dict[str, Any]:
         values = {
             "run_id": run_id,
@@ -1167,7 +1169,7 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
                 opener,
                 url,
                 server,
-                "/v1/archive/events?run_id=run&after=",
+                "/v1/archive/events?run_id=run&session_id=session&after=",
             )
         assert invalid_cursor.value.code == 400
         assert json.load(invalid_cursor.value)["error"]["code"] == "invalid_archive_query"
@@ -1193,19 +1195,20 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
             opener,
             url,
             server,
-            (f"/v1/archive/events?run_id={run_id}&session_id={session_id}&after=9&limit=5"),
+            (f"/v1/archive/events?run_id={run_id}&session_id={session_id}&limit=5"),
         ) as response:
             events = json.load(response)
+        encoded_snapshot = urllib.parse.quote(SNAPSHOT_TOKEN, safe="")
         with _request(
             opener,
             url,
             server,
             (
                 f"/v1/archive/events?run_id={run_id}&session_id={session_id}"
-                "&after=opaque-event-cursor&limit=5"
+                f"&snapshot={encoded_snapshot}&after=9&limit=5"
             ),
         ) as response:
-            opaque_events = json.load(response)
+            next_events = json.load(response)
 
         assert runs["runs"][0]["run_id"] == "run/archive?one"
         assert sessions["sessions"][0]["session_id"] == "session/archive?one"
@@ -1215,7 +1218,7 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
             "snapshot": SNAPSHOT_TOKEN,
             "snapshot_cursor": 12,
         }
-        assert opaque_events == {
+        assert next_events == {
             "events": [],
             "next_cursor": None,
             "snapshot": SNAPSHOT_TOKEN,
@@ -1232,7 +1235,8 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
                 {
                     "run_id": "run/archive?one",
                     "session_id": "session/archive?one",
-                    "after": 9,
+                    "snapshot": None,
+                    "after": 0,
                     "limit": 5,
                 },
             ),
@@ -1241,7 +1245,8 @@ def test_archive_proxy_requires_operator_auth_and_forwards_bounded_queries() -> 
                 {
                     "run_id": "run/archive?one",
                     "session_id": "session/archive?one",
-                    "after": "opaque-event-cursor",
+                    "snapshot": SNAPSHOT_TOKEN,
+                    "after": 9,
                     "limit": 5,
                 },
             ),

@@ -367,7 +367,7 @@ class ObserverStore:
         run_id: str,
         *,
         snapshot_max_id: int,
-        session_id: str | None = None,
+        session_id: str,
         after: int = 0,
         limit: int = 200,
         byte_budget: int,
@@ -376,8 +376,7 @@ class ObserverStore:
 
         _archive_identifier(run_id, name="run_id")
         _archive_snapshot(snapshot_max_id)
-        if session_id is not None:
-            _archive_identifier(session_id, name="session_id")
+        _archive_identifier(session_id, name="session_id")
         if type(after) is not int or after < 0:
             raise ValueError("after must be a non-negative event cursor")
         if after > snapshot_max_id:
@@ -386,17 +385,13 @@ class ObserverStore:
             raise ValueError("limit must be between 1 and 1000")
         if type(byte_budget) is not int or byte_budget <= 0:
             raise ValueError("byte_budget must be a positive integer")
-        scope = "" if session_id is None else " AND session_id = ?"
-        parameters: list[Any] = [run_id, after, snapshot_max_id]
-        if session_id is not None:
-            parameters.append(session_id)
-        parameters.append(limit + 1)
+        parameters: list[Any] = [run_id, after, snapshot_max_id, session_id, limit + 1]
         with self._lock:
             rows = self._connection.execute(
-                f"""
+                """
                 SELECT id, event_json, LENGTH(CAST(event_json AS BLOB))
                 FROM events
-                WHERE run_id = ? AND id > ? AND id <= ?{scope}
+                WHERE run_id = ? AND id > ? AND id <= ? AND session_id = ?
                 ORDER BY id ASC
                 LIMIT ?
                 """,

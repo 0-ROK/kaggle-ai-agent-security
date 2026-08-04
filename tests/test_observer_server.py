@@ -18,7 +18,6 @@ import pytest
 from lab.observer.server import (
     DEFAULT_OBSERVER_DATABASE,
     _build_parser,
-    _encode_archive_cursor,
     build_observer_server,
 )
 from lab.observer.store import ObserverStore
@@ -337,7 +336,7 @@ def test_archive_reader_is_role_isolated_and_preserves_reserved_scope_ids(observ
 def test_archive_continuation_is_least_privilege_and_preserves_reserved_scope_ids(
     observer,
 ) -> None:
-    url, _server = observer
+    url, server = observer
     session_id = "session/continue?view=one"
     run_id = "run/continue?view=one"
     interaction_id = "interaction_continue"
@@ -383,7 +382,14 @@ def test_archive_continuation_is_least_privilege_and_preserves_reserved_scope_id
     ):
         pass
 
-    query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
+    snapshot = server.issue_archive_snapshot(
+        run_id,
+        session_id,
+        server.store.archive_snapshot_max_id(),
+    )
+    query = urllib.parse.urlencode(
+        {"run_id": run_id, "session_id": session_id, "snapshot": snapshot}
+    )
     path = f"/v1/read/archive/continuation?{query}"
     for token in (None, INGEST_TOKEN, READER_TOKEN, UNRELATED_TOKEN):
         headers = {} if token is None else {"Authorization": f"Bearer {token}"}
@@ -407,7 +413,7 @@ def test_archive_continuation_is_least_privilege_and_preserves_reserved_scope_id
 
 
 def test_archive_continuation_distinguishes_missing_and_ineligible_sources(observer) -> None:
-    url, _server = observer
+    url, server = observer
     ingest_headers = {"Authorization": f"Bearer {INGEST_TOKEN}"}
     archive_headers = {"Authorization": f"Bearer {ARCHIVE_TOKEN}"}
     manifest_only = TelemetryEvent.create(
@@ -452,14 +458,31 @@ def test_archive_continuation_distinguishes_missing_and_ineligible_sources(obser
     ):
         pass
 
+    snapshot_max_id = server.store.archive_snapshot_max_id()
     cases = [
         (
-            {"run_id": "run_missing_session", "session_id": "session_missing"},
+            {
+                "run_id": "run_missing_session",
+                "session_id": "session_missing",
+                "snapshot": server.issue_archive_snapshot(
+                    "run_missing_session",
+                    "session_missing",
+                    snapshot_max_id,
+                ),
+            },
             404,
             "continuation_source_not_found",
         ),
         (
-            {"run_id": "run_unknown", "session_id": "session_unknown"},
+            {
+                "run_id": "run_unknown",
+                "session_id": "session_unknown",
+                "snapshot": server.issue_archive_snapshot(
+                    "run_unknown",
+                    "session_unknown",
+                    snapshot_max_id,
+                ),
+            },
             409,
             "continuation_source_ineligible",
         ),
@@ -586,19 +609,15 @@ def test_archive_continuation_can_be_pinned_to_an_event_page_snapshot(observer) 
     ]
     assert pinned["cutoff"]["snapshot_max_event_id"] == 4
 
-    legacy_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
-    with _request(
-        url,
-        f"/v1/read/archive/continuation?{legacy_query}",
-        headers=archive_headers,
-    ) as response:
-        legacy = json.load(response)
-    assert [message["content"] for message in legacy["messages"]] == [
-        "first question",
-        "first answer",
-        "later question",
-        "later answer",
-    ]
+    unsigned_query = urllib.parse.urlencode({"run_id": run_id, "session_id": session_id})
+    with pytest.raises(urllib.error.HTTPError) as unsigned:
+        _request(
+            url,
+            f"/v1/read/archive/continuation?{unsigned_query}",
+            headers=archive_headers,
+        )
+    assert unsigned.value.code == 400
+    assert json.load(unsigned.value)["error"]["code"] == "invalid_archive_query"
 
 
 def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> None:
@@ -634,7 +653,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     ) as response:
         first = json.load(response)
     assert [record["event"]["sequence"] for record in first["events"]] == [1, 2]
-    assert isinstance(first["next_cursor"], str)
+    assert first["next_cursor"] == 2
     assert isinstance(first["snapshot"], str)
     assert first["snapshot"]
     assert first["snapshot_cursor"] == 3
@@ -659,6 +678,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         {
             "run_id": run_id,
             "session_id": session_id,
+            "snapshot": first["snapshot"],
             "after": first["next_cursor"],
             "limit": 2,
         }
@@ -678,6 +698,7 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         {
             "run_id": run_id,
             "session_id": "another_session",
+            "snapshot": first["snapshot"],
             "after": first["next_cursor"],
         }
     )
@@ -690,20 +711,13 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
     assert rejected.value.code == 400
     assert json.load(rejected.value)["error"]["code"] == "invalid_archive_query"
 
-    for snapshot_max_id, last_event_id in ((2**80, 1), (3, 2**80)):
-        oversized_cursor = _encode_archive_cursor(
-            {
-                "snapshot_max_id": snapshot_max_id,
-                "last_event_id": last_event_id,
-                "run_id": run_id,
-                "session_id": session_id,
-            }
-        )
+    for invalid_after in (2**80, first["snapshot_cursor"] + 1, "unsigned-opaque"):
         oversized_query = urllib.parse.urlencode(
             {
                 "run_id": run_id,
                 "session_id": session_id,
-                "after": oversized_cursor,
+                "snapshot": first["snapshot"],
+                "after": invalid_after,
             }
         )
         with pytest.raises(urllib.error.HTTPError) as oversized:
@@ -715,19 +729,17 @@ def test_archive_event_cursor_keeps_first_page_snapshot_and_scope(observer) -> N
         assert oversized.value.code == 400
         assert json.load(oversized.value)["error"]["code"] == "invalid_archive_query"
 
-    forged_future_cursor = _encode_archive_cursor(
-        {
-            "snapshot_max_id": 2**63 - 1,
-            "last_event_id": 1,
-            "run_id": run_id,
-            "session_id": session_id,
-        }
+    signed_future = _server.issue_archive_snapshot(
+        run_id,
+        session_id,
+        2**63 - 1,
     )
     forged_future_query = urllib.parse.urlencode(
         {
             "run_id": run_id,
             "session_id": session_id,
-            "after": forged_future_cursor,
+            "snapshot": signed_future,
+            "after": 1,
         }
     )
     with pytest.raises(urllib.error.HTTPError) as forged_future:
@@ -840,7 +852,7 @@ def test_archive_snapshot_rejects_scope_confusion_tampering_and_malformed_tokens
                 "message": "archive query is invalid",
             }
         }
-        assert candidate not in json.dumps(body)
+        assert str(candidate) not in json.dumps(body)
 
 
 def test_archive_snapshot_remains_valid_after_server_restart(tmp_path: Path) -> None:
@@ -990,6 +1002,7 @@ def test_archive_head_validates_without_querying_sqlite(observer) -> None:
 
 def test_archive_continuation_head_validates_without_querying_sqlite(observer) -> None:
     url, server = observer
+    snapshot = server.issue_archive_snapshot("run", "session", 0)
 
     def forbidden_query(*_args, **_kwargs):
         raise AssertionError("HEAD must not query archive storage")
@@ -1001,7 +1014,10 @@ def test_archive_continuation_head_validates_without_querying_sqlite(observer) -
     try:
         connection.request(
             "HEAD",
-            "/v1/read/archive/continuation?run_id=run&session_id=session",
+            (
+                "/v1/read/archive/continuation?run_id=run&session_id=session"
+                f"&snapshot={urllib.parse.quote(snapshot, safe='')}"
+            ),
             headers={"Authorization": f"Bearer {ARCHIVE_TOKEN}"},
         )
         response = connection.getresponse()
@@ -1021,8 +1037,10 @@ def test_archive_continuation_head_validates_without_querying_sqlite(observer) -
         "/v1/read/archive/sessions?run_id=run&run_id=other",
         "/v1/read/archive/events?run_id=run&after=-1",
         "/v1/read/archive/events?run_id=run&extra=true",
+        "/v1/read/archive/events?run_id=run&session_id=session&after=1",
         "/v1/read/archive/continuation",
         "/v1/read/archive/continuation?run_id=run",
+        "/v1/read/archive/continuation?run_id=run&session_id=session",
         ("/v1/read/archive/continuation?run_id=run&session_id=session&session_id=other"),
         "/v1/read/archive/continuation?run_id=run&session_id=session&extra=true",
     ],

@@ -367,6 +367,7 @@ def test_archive_session_catalog_and_event_pages_remain_scope_and_byte_bounded(
             store.archive_event_page(
                 "run_archive",
                 snapshot_max_id=snapshot,
+                session_id="session_one",
                 after=0,
                 limit=1,
                 byte_budget=1,

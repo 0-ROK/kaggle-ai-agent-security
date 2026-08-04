@@ -2575,6 +2575,7 @@ async function loadEvents({ append = false, epoch = state.archive.epoch } = {}) 
     const response = await request(queryPath("/v1/archive/events", {
       run_id: id,
       session_id: selectedSessionId,
+      snapshot: append ? state.archive.snapshot : null,
       after: append ? state.archive.nextEventCursor : null,
       limit: EVENT_PAGE_LIMIT,
     }));
@@ -2655,6 +2656,7 @@ async function hydrateContinuationPrefix() {
   let scan = startContinuationPrefixScan(identity, {
     maxRecords: MAX_ARCHIVE_RECORDS,
   });
+  let prefixSnapshot = "";
   renderConversation();
   try {
     while (scan.status === "scanning") {
@@ -2662,10 +2664,18 @@ async function hydrateContinuationPrefix() {
       const response = await request(queryPath("/v1/archive/events", {
         run_id: scope.runId,
         session_id: scope.sessionId,
+        snapshot: prefixSnapshot || null,
         after: scan.nextCursor,
         limit,
       }));
       if (!prefixStillCurrent()) return;
+      const snapshot = archiveContinuationSnapshotAfter(
+        prefixSnapshot,
+        response.snapshot,
+        { append: Boolean(prefixSnapshot) },
+      );
+      if (snapshot.state !== "ready") throw new TypeError(snapshot.error);
+      prefixSnapshot = snapshot.snapshot;
       const incoming = arrayValue(response, "events", "records", "items")
         .map(normalizeArchiveRecord);
       scan = advanceContinuationPrefixScan(scan, incoming, {
