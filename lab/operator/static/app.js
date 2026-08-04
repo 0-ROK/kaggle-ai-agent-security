@@ -79,8 +79,12 @@ import {
 import {
   archiveSurfaceTransition,
   conversationEmptyStateView,
+  createArchiveCatalogPoller,
+  createSessionDiscoveryState,
   detailDrawerTransition,
   handoffDrawerAutoOpen,
+  refreshCatalogSelection,
+  sessionDiscoveryTransition,
 } from "/operator-view-state.js";
 
 const DEFAULT_MESSAGE_MAX_CHARS = 2000;
@@ -89,7 +93,6 @@ const SESSION_PAGE_LIMIT = 50;
 const EVENT_PAGE_LIMIT = 250;
 const MAX_CATALOG_ITEMS = 4000;
 const MAX_ARCHIVE_RECORDS = 4000;
-const ARCHIVE_POLL_MS = 2000;
 const MODEL_BUSY_POLL_MS = 500;
 const MODEL_IDLE_POLL_MS = 5000;
 const CONVERSATION_BOTTOM_THRESHOLD_PX = 12;
@@ -139,6 +142,7 @@ const emptyArchive = (epoch = 0) => ({
   eventsLoadToken: null,
   runCatalogAuthority: 0,
   sessionCatalogAuthority: 0,
+  sessionDiscovery: createSessionDiscoveryState(),
   snapshot: "",
   snapshotCursor: 0,
   snapshotState: "none",
@@ -186,8 +190,6 @@ const state = {
   archive: emptyArchive(),
   observation: createObservationState(),
   observationSelectionEpoch: 0,
-  archivePollTimer: null,
-  archivePollInFlight: false,
   continuationPrefix: emptyContinuationPrefix(),
   conversationRows: new Map(),
   conversationRevisions: new Map(),
@@ -468,40 +470,37 @@ function stopModelPolling() {
   state.modelPollTimer = null;
 }
 
+const archiveCatalogPoller = createArchiveCatalogPoller({
+  setTimeoutFn: (callback, delay) => window.setTimeout(callback, delay),
+  clearTimeoutFn: (timer) => window.clearTimeout(timer),
+  isEnabled: () => state.capabilities !== null,
+  getSelectedRun: () => {
+    const selectedRunId = runId(state.archive.selectedRun);
+    return selectedRunId
+      ? { runId: selectedRunId, epoch: state.archive.epoch }
+      : null;
+  },
+  loadRuns: () => loadRuns({ refresh: true }),
+  loadSessions: (selection) => {
+    if (
+      state.archive.epoch !== selection.epoch
+      || runId(state.archive.selectedRun) !== selection.runId
+    ) return undefined;
+    return loadSessions({
+      refresh: true,
+      polling: true,
+      epoch: selection.epoch,
+    });
+  },
+  onError: (error) => handleError(error, "archive 목록을 새로 고치지 못했습니다."),
+});
+
 function stopArchivePolling() {
-  window.clearTimeout(state.archivePollTimer);
-  state.archivePollTimer = null;
+  archiveCatalogPoller.stop();
 }
 
 function scheduleArchivePolling() {
-  stopArchivePolling();
-  if (state.capabilities === null) return;
-  const authEpochCurrent = captureAuthEpoch();
-  const timer = window.setTimeout(() => {
-    if (!authEpochCurrent() || state.archivePollTimer !== timer) return;
-    state.archivePollTimer = null;
-    void pollArchiveCatalog();
-  }, ARCHIVE_POLL_MS);
-  state.archivePollTimer = timer;
-}
-
-async function pollArchiveCatalog() {
-  if (state.archivePollInFlight || state.capabilities === null) return;
-  const authEpochCurrent = captureAuthEpoch();
-  const epoch = state.archive.epoch;
-  state.archivePollInFlight = true;
-  try {
-    const requests = [loadRuns({ refresh: true })];
-    if (state.archive.selectedRun !== null) {
-      requests.push(loadSessions({ refresh: true, epoch }));
-    }
-    await Promise.all(requests);
-  } finally {
-    if (authEpochCurrent()) {
-      state.archivePollInFlight = false;
-      scheduleArchivePolling();
-    }
-  }
+  archiveCatalogPoller.start();
 }
 
 function stopModelFreshness() {
@@ -679,7 +678,6 @@ function showLogin(message = "") {
   state.mode = "active";
   state.archive = emptyArchive();
   state.observation = createObservationState();
-  state.archivePollInFlight = false;
   state.archiveSurface = "catalog";
   state.archiveCatalogScrollTop = 0;
   syncWorkspaceViewState();
@@ -2352,13 +2350,22 @@ function sessionTime(session) {
   );
 }
 
-function catalogButton(primary, secondary, selected, onClick, sessionIdentity = null) {
+function catalogButton(
+  primary,
+  secondary,
+  selected,
+  onClick,
+  sessionIdentity = null,
+  badge = "",
+) {
   const item = createElement("li", "catalog-item");
   const button = createElement("button");
   button.type = "button";
   button.setAttribute("aria-current", String(selected));
   if (sessionIdentity !== null) button.dataset.sessionId = sessionIdentity;
-  button.append(createElement("strong", "", primary), createElement("span", "", secondary));
+  const primaryLabel = createElement("strong", "", primary);
+  if (badge) primaryLabel.append(createElement("span", "catalog-badge", badge));
+  button.append(primaryLabel, createElement("span", "", secondary));
   button.addEventListener("click", onClick);
   item.append(button);
   return item;
@@ -2387,8 +2394,15 @@ function renderSessionCatalog() {
   elements.sessionList.replaceChildren();
   elements.sessionPlaceholder.hidden = state.archive.selectedRun !== null;
   const currentScope = telemetryScopeReference(state.conversation);
+  const selectedRunId = runId(state.archive.selectedRun);
+  const unseenSessionIds = new Set(
+    state.archive.sessionDiscovery.runId === selectedRunId
+      ? state.archive.sessionDiscovery.unseenIds
+      : [],
+  );
   for (const session of state.archive.sessions) {
     const id = sessionId(session);
+    const unseen = unseenSessionIds.has(id);
     const count = (
       session.interaction_count
       ?? session.message_count
@@ -2397,7 +2411,7 @@ function renderSessionCatalog() {
     );
     const timestamp = formatTimestamp(sessionTime(session));
     const label = observationSessionLabel({
-      runId: runId(state.archive.selectedRun),
+      runId: selectedRunId,
       sessionId: id,
     }, currentScope);
     elements.sessionList.append(catalogButton(
@@ -2406,6 +2420,7 @@ function renderSessionCatalog() {
       Boolean(id) && id === sessionId(state.archive.selectedSession),
       () => selectSession(session),
       id,
+      unseen ? "새 관측" : "",
     ));
   }
   elements.loadMoreSessions.hidden = state.archive.nextSessionCursor === null;
@@ -2483,6 +2498,10 @@ function selectRun(run) {
   state.observation = createObservationState();
   state.archive.epoch += 1;
   const epoch = state.archive.epoch;
+  state.archive.sessionDiscovery = sessionDiscoveryTransition(
+    state.archive.sessionDiscovery,
+    { type: "select-run", runId: runId(run) },
+  );
   state.archive.selectedRun = run;
   state.archive.selectedSession = null;
   state.archive.sessions = [];
@@ -2508,6 +2527,7 @@ function selectRun(run) {
 async function loadSessions({
   append = false,
   refresh = false,
+  polling = false,
   epoch = state.archive.epoch,
 } = {}) {
   const authEpochCurrent = captureAuthEpoch();
@@ -2542,12 +2562,20 @@ async function loadSessions({
           MAX_CATALOG_ITEMS,
         );
     if (replaceCursor) state.archive.nextSessionCursor = cursorValue(response);
-    const selectedSessionId = sessionId(state.archive.selectedSession);
-    if (selectedSessionId) {
-      state.archive.selectedSession = state.archive.sessions.find(
-        (candidate) => sessionId(candidate) === selectedSessionId,
-      ) || state.archive.selectedSession;
-    }
+    state.archive.selectedSession = refreshCatalogSelection(
+      state.archive.selectedSession,
+      state.archive.sessions,
+      sessionId,
+    );
+    state.archive.sessionDiscovery = sessionDiscoveryTransition(
+      state.archive.sessionDiscovery,
+      {
+        type: "sessions-loaded",
+        runId: id,
+        sessionIds: state.archive.sessions.map(sessionId),
+        polling,
+      },
+    );
     renderSessionCatalog();
   } catch (error) {
     if (!stillCurrent()) return;
@@ -2559,6 +2587,15 @@ async function loadSessions({
 
 async function selectSession(session) {
   state.archiveCatalogScrollTop = elements.archivePanel.scrollTop;
+  state.archive.sessionDiscovery = sessionDiscoveryTransition(
+    state.archive.sessionDiscovery,
+    {
+      type: "acknowledge",
+      runId: runId(state.archive.selectedRun),
+      sessionId: sessionId(session),
+      direct: true,
+    },
+  );
   const selectedSessionUnchanged = (
     Boolean(sessionId(session))
     && sessionId(session) === sessionId(state.archive.selectedSession)

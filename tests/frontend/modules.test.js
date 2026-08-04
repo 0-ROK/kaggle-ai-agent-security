@@ -1130,7 +1130,7 @@ describe("console module census", () => {
     assert.match(runLoader, /state\.archive\.selectedRun = state\.archive\.runs\.find\(/);
     assert.match(
       sessionLoader,
-      /state\.archive\.selectedSession = state\.archive\.sessions\.find\(/,
+      /state\.archive\.selectedSession = refreshCatalogSelection\(/,
     );
     assert.match(
       runLoader,
@@ -1154,6 +1154,76 @@ describe("console module census", () => {
       assert.doesNotMatch(loader, /archiveCatalogScrollTop\s*=/);
       assert.doesNotMatch(loader, /continuationEligibility\s*=/);
     }
+  });
+
+  it("marks only newly polled sessions and drives catalog polling through the tested timer seam", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [controller, styles] = await Promise.all([
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const poller = sourceBetween(
+      controller,
+      "const archiveCatalogPoller = createArchiveCatalogPoller(",
+      "function stopModelFreshness(",
+    );
+    const sessionLoader = sourceBetween(
+      controller,
+      "async function loadSessions(",
+      "function selectSession(",
+    );
+    const selectRun = sourceBetween(
+      controller,
+      "function selectRun(",
+      "async function loadSessions(",
+    );
+    const selectSession = sourceBetween(
+      controller,
+      "async function selectSession(",
+      "async function loadSelectedSessionObservation(",
+    );
+    const sessionCatalog = sourceBetween(
+      controller,
+      "function renderSessionCatalog(",
+      "function selectedSessionButton(",
+    );
+
+    assert.match(controller, /createArchiveCatalogPoller,/);
+    assert.match(controller, /createSessionDiscoveryState,/);
+    assert.match(controller, /refreshCatalogSelection,/);
+    assert.match(controller, /sessionDiscoveryTransition,/);
+    assert.match(
+      controller,
+      /sessionDiscovery:\s*createSessionDiscoveryState\(\)/,
+    );
+    assert.doesNotMatch(controller, /archivePollTimer|archivePollInFlight|ARCHIVE_POLL_MS/);
+    assert.match(poller, /setTimeoutFn:\s*\(callback, delay\) => window\.setTimeout\(callback, delay\)/);
+    assert.match(poller, /clearTimeoutFn:\s*\(timer\) => window\.clearTimeout\(timer\)/);
+    assert.match(poller, /getSelectedRun:/);
+    assert.match(poller, /loadRuns:\s*\(\) => loadRuns\(\{ refresh: true \}\)/);
+    assert.match(poller, /loadSessions\(\{[\s\S]*refresh: true,[\s\S]*polling: true/);
+    assert.doesNotMatch(poller, /selectRun\(|selectSession\(/);
+
+    assert.match(selectRun, /type:\s*"select-run"/);
+    assert.match(sessionLoader, /polling = false/);
+    assert.match(sessionLoader, /type:\s*"sessions-loaded"/);
+    assert.match(sessionLoader, /sessionIds:\s*state\.archive\.sessions\.map\(sessionId\)/);
+    assert.match(sessionLoader, /polling,/);
+    assert.match(
+      sessionLoader,
+      /state\.archive\.selectedSession = refreshCatalogSelection\([\s\S]*state\.archive\.selectedSession,[\s\S]*state\.archive\.sessions,[\s\S]*sessionId/,
+    );
+    assert.match(selectSession, /type:\s*"acknowledge"/);
+    assert.match(selectSession, /direct:\s*true/);
+    assert.ok(
+      selectSession.indexOf('type: "acknowledge"')
+        < selectSession.indexOf("selectedSessionUnchanged"),
+      "an unchanged direct click must still acknowledge the discovery",
+    );
+    assert.match(sessionCatalog, /const unseenSessionIds = new Set\(/);
+    assert.match(sessionCatalog, /unseenSessionIds\.has\(id\)/);
+    assert.match(sessionCatalog, /"새 관측"/);
+    assert.match(styles, /\.catalog-item\s+\.catalog-badge\s*\{/);
   });
 
   it("keeps the Operator handoff timeline stable across polling renders", async () => {

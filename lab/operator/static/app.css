@@ -1724,6 +1724,18 @@ label {
   overflow-wrap: anywhere;
 }
 
+.catalog-item .catalog-badge {
+  background: var(--copper-soft);
+  border: 1px solid var(--copper);
+  border-radius: 999px;
+  color: var(--ink);
+  display: inline-flex;
+  font: 700 11px var(--mono);
+  margin-inline-start: 8px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
 .catalog-item span,
 .catalog-placeholder {
   color: var(--ink-soft);

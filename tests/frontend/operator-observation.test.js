@@ -624,7 +624,8 @@ describe("Operator observed-session state", () => {
       readFile(new URL("../../lab/operator/static/app.css", import.meta.url), "utf8"),
     ]);
 
-    assert.match(controller, /const ARCHIVE_POLL_MS = 2000;/);
+    assert.match(controller, /createArchiveCatalogPoller\(/);
+    assert.doesNotMatch(controller, /const ARCHIVE_POLL_MS = 2000;/);
     assert.match(controller, /function startObservationStream\(\)/);
     assert.match(
       controller,
