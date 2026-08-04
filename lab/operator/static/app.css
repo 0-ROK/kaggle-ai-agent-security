@@ -1085,7 +1085,8 @@ label {
 .app-shell[data-chat-focus="true"] .timeline-identity,
 .app-shell[data-chat-focus="true"] .timeline-notice[data-priority="routine"],
 .app-shell[data-chat-focus="true"] .live-history-note,
-.app-shell[data-chat-focus="true"] .composer-status {
+.app-shell[data-chat-focus="true"] #composer-hint,
+.app-shell[data-chat-focus="true"] #character-count {
   display: none;
 }
 
@@ -1095,6 +1096,15 @@ label {
 
 .app-shell[data-chat-focus="true"] .composer {
   padding-block: 8px 10px;
+}
+
+.app-shell[data-chat-focus="true"] .composer-status {
+  grid-template-columns: minmax(0, 1fr);
+  margin-bottom: 5px;
+}
+
+.app-shell[data-chat-focus="true"] .context-usage {
+  justify-self: end;
 }
 
 .app-shell[data-chat-focus="true"] .composer textarea {
@@ -1473,10 +1483,86 @@ label {
 
 .composer-status {
   color: var(--ink-soft);
+  display: grid;
   font-family: var(--mono);
   font-size: 11px;
-  justify-content: space-between;
+  gap: 8px 14px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   margin-bottom: 7px;
+}
+
+#composer-hint,
+#character-count {
+  white-space: nowrap;
+}
+
+.context-usage {
+  --context-used: 0%;
+  align-items: center;
+  color: var(--cyan);
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, auto) 96px;
+  justify-self: end;
+  max-width: min(48vw, 470px);
+  min-width: 0;
+}
+
+.context-usage-copy {
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-usage-track {
+  background: var(--fog);
+  border: 1px solid var(--line-dark);
+  display: block;
+  height: 8px;
+  overflow: hidden;
+  position: relative;
+}
+
+.context-usage-track::before,
+.context-usage-track::after {
+  content: "";
+  inset: 0;
+  position: absolute;
+}
+
+.context-usage-track::before {
+  background: currentColor;
+  right: auto;
+  width: var(--context-used);
+}
+
+.context-usage-track::after {
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0 calc(12.5% - 1px),
+    rgb(247 249 248 / 72%) calc(12.5% - 1px) 12.5%
+  );
+}
+
+.context-usage[data-state="warning"] {
+  color: var(--copper);
+}
+
+.context-usage[data-state="critical"],
+.context-usage[data-state="invalid"] {
+  color: var(--danger);
+}
+
+.context-usage[data-state="waiting"],
+.context-usage[data-state="unsupported"],
+.context-usage[data-state="unavailable"] {
+  color: var(--ink-soft);
+}
+
+.context-usage[data-phase="refreshing"] .context-usage-track,
+.context-usage[data-phase="stale"] .context-usage-track {
+  border-style: dashed;
 }
 
 .composer-entry {
@@ -2393,6 +2479,20 @@ label {
     padding: 12px;
   }
 
+  .composer-status {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  #composer-hint {
+    display: none;
+  }
+
+  .context-usage {
+    grid-template-columns: minmax(0, auto) minmax(52px, 72px);
+    justify-self: start;
+    max-width: none;
+  }
+
   .composer-entry {
     grid-template-columns: minmax(0, 1fr) 64px;
   }
@@ -2503,7 +2603,8 @@ label {
   .timeline-notice,
   .live-history-note,
   .continuation-status,
-  .composer-status {
+  #composer-hint,
+  #character-count {
     display: none;
   }
 
@@ -2521,6 +2622,15 @@ label {
 
   .composer {
     padding: 6px 12px;
+  }
+
+  .composer-status {
+    grid-template-columns: minmax(0, 1fr);
+    margin-bottom: 4px;
+  }
+
+  .context-usage {
+    justify-self: end;
   }
 
   .composer textarea {

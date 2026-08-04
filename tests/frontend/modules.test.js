@@ -325,6 +325,91 @@ describe("console module census", () => {
     assert.match(mobileStyles, /\.handoff-bar\s*\{[^}]*height:\s*112px/s);
   });
 
+  it("keeps the scoped context runway beside the composer in every focus layout", async () => {
+    const operator = STATIC_ROOTS.find((root) => root.name === "operator");
+    const [markup, controller, styles] = await Promise.all([
+      readFile(new URL("index.html", operator.url), "utf8"),
+      readFile(new URL("app.js", operator.url), "utf8"),
+      readFile(new URL("app.css", operator.url), "utf8"),
+    ]);
+    const contextRenderer = sourceBetween(
+      controller,
+      "function renderContextUsage(",
+      "function toolTimestampMetadata(",
+    );
+    const conversationRenderer = sourceBetween(
+      controller,
+      "function renderConversation(",
+      "function scrollConversation(",
+    );
+    const mobileStyles = sourceBetween(
+      styles,
+      "@media (max-width: 640px)",
+      "@media (max-height: 600px)",
+    );
+    const shortStyles = sourceBetween(
+      styles,
+      "@media (max-height: 600px)",
+      "@media (prefers-reduced-motion: reduce)",
+    );
+
+    assert.match(
+      markup,
+      /<div[^>]*id="context-usage"[^>]*role="group"[^>]*data-state="unsupported"[^>]*data-phase="unsupported"[^>]*aria-label=/,
+    );
+    assert.match(markup, /class="context-usage-track"[^>]*aria-hidden="true"/);
+    assert.match(
+      markup,
+      /id="context-usage-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/,
+    );
+    assert.match(controller, /contextUsageView,/);
+    assert.match(contextRenderer, /const active = state\.mode === "active"/);
+    assert.match(
+      contextRenderer,
+      /manifest:\s*active \? \(conversation\?\.target_manifest \|\| currentManifest\(\)\) : null/,
+    );
+    assert.match(contextRenderer, /scope:\s*active \? selectedTimelineScope\(\) : null/);
+    assert.match(contextRenderer, /records:\s*active \? state\.live\.records : \[\]/);
+    assert.match(
+      contextRenderer,
+      /telemetryConnected:\s*\([\s\S]*active[\s\S]*conversation === null \|\| state\.liveConnection\.name === "live"[\s\S]*\)/,
+    );
+    assert.match(
+      controller,
+      /source\.addEventListener\("open",[\s\S]*setLiveConnection\("syncing", "기록 동기화 중"\)/,
+    );
+    assert.match(
+      controller,
+      /source\.addEventListener\("live-caught-up",[\s\S]*status\.state !== "live"[\s\S]*Number\.isSafeInteger\(status\.cursor\)[\s\S]*setLiveConnection\("live"/,
+    );
+    assert.match(contextRenderer, /contextUsageAnnouncementKey !== announcementKey/);
+    assert.match(contextRenderer, /--context-used/);
+    assert.match(conversationRenderer, /renderContextUsage\(\)/);
+    assert.match(styles, /\.context-usage-track::before/);
+    assert.match(styles, /\.context-usage\[data-state="warning"\]/);
+    assert.match(styles, /\.context-usage\[data-state="critical"\]/);
+    assert.match(styles, /\.context-usage\[data-phase="stale"\] \.context-usage-track/);
+    assert.match(
+      styles,
+      /\.app-shell\[data-chat-focus="true"\] #composer-hint,[\s\S]*#character-count\s*\{[^}]*display:\s*none/s,
+    );
+    assert.doesNotMatch(
+      styles,
+      /\.app-shell\[data-chat-focus="true"\] \.composer-status\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(mobileStyles, /#composer-hint\s*\{[^}]*display:\s*none/s);
+    assert.match(mobileStyles, /\.context-usage\s*\{[^}]*minmax\(52px,\s*72px\)/s);
+    assert.match(
+      shortStyles,
+      /#composer-hint,[\s\S]*#character-count\s*\{[^}]*display:\s*none/s,
+    );
+    assert.match(shortStyles, /\.context-usage\s*\{[^}]*justify-self:\s*end/s);
+    assert.doesNotMatch(
+      shortStyles,
+      /\.composer-status\s*\{[^}]*display:\s*none/s,
+    );
+  });
+
   it("keeps handoff status compact and moves detail into one shared drawer", async () => {
     const operator = STATIC_ROOTS.find((root) => root.name === "operator");
     const [markup, controller, styles] = await Promise.all([
@@ -553,7 +638,11 @@ describe("console module census", () => {
     );
     assert.match(
       shortViewportStyles,
-      /\.timeline-identity,[\s\S]*\.timeline-notice,[\s\S]*\.composer-status\s*\{[^}]*display:\s*none/s,
+      /\.timeline-identity,[\s\S]*\.timeline-notice,[\s\S]*#composer-hint,[\s\S]*#character-count\s*\{[^}]*display:\s*none/s,
+    );
+    assert.doesNotMatch(
+      shortViewportStyles,
+      /\.composer-status\s*\{[^}]*display:\s*none/s,
     );
     assert.match(
       shortViewportStyles,

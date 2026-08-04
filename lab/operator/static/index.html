@@ -236,8 +236,18 @@
             <form class="composer" id="composer">
               <div class="composer-status">
                 <span id="composer-hint">메시지를 입력하세요</span>
+                <div class="context-usage" id="context-usage" role="group"
+                     data-state="unsupported" data-phase="unsupported"
+                     aria-label="모델 입력 컨텍스트 계측 미지원">
+                  <span class="context-usage-copy" id="context-usage-copy">
+                    모델 입력 · 계측 미지원
+                  </span>
+                  <span class="context-usage-track" aria-hidden="true"></span>
+                </div>
                 <span id="character-count">0 / 2,000</span>
               </div>
+              <p class="visually-hidden" id="context-usage-status" role="status"
+                 aria-live="polite" aria-atomic="true"></p>
               <div class="composer-entry">
                 <textarea id="message-input" rows="2" maxlength="2000"
                           placeholder="에이전트에게 보낼 메시지"

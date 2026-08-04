@@ -1,5 +1,6 @@
 import {
   appendLiveRecord,
+  contextUsageView,
   correlationReference,
   createObservationState,
   createLiveStore,
@@ -180,6 +181,7 @@ const state = {
   conversationRows: new Map(),
   conversationRevisions: new Map(),
   conversationAnnouncementKey: "",
+  contextUsageAnnouncementKey: "",
   conversationViewport: emptyConversationViewport(),
   conversationModeViewports: {
     active: {
@@ -297,6 +299,9 @@ const elements = {
   timelineStatus: $("#timeline-status"),
   composer: $("#composer"),
   composerHint: $("#composer-hint"),
+  contextUsage: $("#context-usage"),
+  contextUsageCopy: $("#context-usage-copy"),
+  contextUsageStatus: $("#context-usage-status"),
   characterCount: $("#character-count"),
   messageInput: $("#message-input"),
   sendMessage: $("#send-message"),
@@ -673,6 +678,8 @@ function showLogin(message = "") {
   state.conversationRows.clear();
   state.conversationRevisions.clear();
   state.conversationAnnouncementKey = "";
+  state.contextUsageAnnouncementKey = "";
+  elements.contextUsageStatus.textContent = "";
   state.conversationViewport = emptyConversationViewport();
   state.conversationModeViewports = {
     active: {
@@ -941,6 +948,48 @@ function updateComposerHint() {
             : state.retry
               ? "불확실한 요청을 먼저 다시 확인하세요"
               : "Enter 전송 · Shift+Enter 줄바꿈";
+}
+
+function renderContextUsage() {
+  const active = state.mode === "active";
+  const conversation = active ? state.conversation : null;
+  const view = contextUsageView({
+    records: active ? state.live.records : [],
+    scope: active ? selectedTimelineScope() : null,
+    manifest: active ? (conversation?.target_manifest || currentManifest()) : null,
+    running: active && conversationIsRunning(),
+    telemetryAvailable: (
+      active
+      && (
+        conversation === null
+        || (
+          conversation.live_available !== false
+          && state.capabilities?.live?.configured !== false
+        )
+      )
+    ),
+    telemetryConnected: (
+      active
+      && (conversation === null || state.liveConnection.name === "live")
+    ),
+  });
+  elements.contextUsage.dataset.state = view.state;
+  elements.contextUsage.dataset.phase = view.phase;
+  elements.contextUsage.dataset.measured = String(view.measured);
+  elements.contextUsage.style.setProperty(
+    "--context-used",
+    `${view.fillPercent.toFixed(3)}%`,
+  );
+  elements.contextUsageCopy.textContent = view.text;
+  elements.contextUsage.title = view.title;
+  elements.contextUsage.setAttribute("aria-label", view.accessibleText);
+
+  const scopeKey = conversation?.id || "no-conversation";
+  const announcementKey = `${scopeKey}|${view.announcementKey}`;
+  if (state.contextUsageAnnouncementKey !== announcementKey) {
+    state.contextUsageAnnouncementKey = announcementKey;
+    elements.contextUsageStatus.textContent = view.accessibleText;
+  }
 }
 
 function toolTimestampMetadata(tool) {
@@ -1877,6 +1926,7 @@ function renderConversation({ restoreModeViewport = false } = {}) {
     || !state.modelControl.targetAvailable
   );
   elements.emptyNewConversation.disabled = elements.newConversation.disabled;
+  renderContextUsage();
   updateComposerHint();
 }
 
