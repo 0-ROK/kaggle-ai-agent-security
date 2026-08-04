@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   appendLiveRecord,
   buildLiveView,
+  contextUsageView,
   correlationReference,
   createLiveStore,
   eventContext,
@@ -40,6 +41,45 @@ const RUN = "run_operator";
 const SESSION = "session_operator";
 const INTERACTION = "interaction_operator";
 const TURN = "turn_operator";
+
+function contextManifest(maxModelLen = 8192, maxNewTokens = 256) {
+  return {
+    provider: {
+      max_model_len: maxModelLen,
+      max_new_tokens: maxNewTokens,
+    },
+  };
+}
+
+function contextPayload({
+  promptTokens = 1024,
+  completionTokens = 8,
+  inputBudget = 7936,
+  cachedTokens = 512,
+  createdCacheTokens = 256,
+  cacheHit = cachedTokens > 0,
+  pressure = "normal",
+} = {}) {
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+    input_budget: inputBudget,
+    cached_tokens: cachedTokens,
+    created_cache_tokens: createdCacheTokens,
+    cache_hit: cacheHit,
+    pressure,
+  };
+}
+
+function contextView(records, overrides = {}) {
+  return contextUsageView({
+    records,
+    scope: { runId: RUN, sessionId: SESSION },
+    manifest: contextManifest(),
+    ...overrides,
+  });
+}
 
 describe("operator model handoff projection", () => {
   it("reuses the exact request identity while a model switch result is uncertain", () => {
@@ -549,6 +589,387 @@ describe("operator model handoff projection", () => {
       attentionLabel: "",
       supportLabel: "",
     });
+  });
+
+  it("projects the latest confirmed model-input measurement without subtracting cache", () => {
+    const measured = contextView([
+      record(3, "interaction.completed", {}, { turn_id: null }),
+      record(1, "generation.started"),
+      record(2, "context.evaluated", contextPayload()),
+    ]);
+
+    assert.equal(measured.state, "normal");
+    assert.equal(measured.phase, "confirmed");
+    assert.equal(measured.measured, true);
+    assert.equal(measured.text, "모델 입력 1K / 7.8K · 13%");
+    assert.equal(measured.promptTokens, 1024);
+    assert.equal(measured.inputBudget, 7936);
+    assert.equal(measured.remainingTokens, 6912);
+    assert.equal(measured.maxModelLen, 8192);
+    assert.equal(measured.reservedOutputTokens, 256);
+    assert.equal(measured.completionTokens, 8);
+    assert.equal(measured.cachedTokens, 512);
+    assert.equal(measured.createdCacheTokens, 256);
+    assert.equal(measured.percent, 13);
+    assert.equal(Math.round(measured.fillPercent), 13);
+    assert.equal(measured.sampleKey, "event:event_2");
+    assert.equal(measured.announcementKey, "event:event_2|normal|confirmed");
+    assert.match(measured.title, /실제 입력 1,024 \/ 7,936 tokens/);
+    assert.match(measured.title, /남음 6,912/);
+    assert.match(measured.title, /cache hit 512/);
+    assert.match(measured.accessibleText, /현재 입력 중인 문자는/);
+
+    const withoutEventId = record(4, "context.evaluated", contextPayload({
+      promptTokens: 0,
+      cachedTokens: 0,
+      createdCacheTokens: 0,
+    }), { interaction_id: "interaction_without_event_id" });
+    delete withoutEventId.event.event_id;
+    delete withoutEventId.id;
+    const fallbackKey = contextView([withoutEventId]);
+    assert.equal(fallbackKey.sampleKey, "context:0");
+    assert.match(fallbackKey.text, /임시 계측 0 \/ 7\.8K · 0%/);
+  });
+
+  it("tracks provisional generations and reverts measurements from rolled-back interactions", () => {
+    const firstMetric = record(2, "context.evaluated", contextPayload({
+      promptTokens: 2048,
+    }), { interaction_id: "interaction_first" });
+    const firstComplete = record(3, "interaction.completed", {}, {
+      interaction_id: "interaction_first",
+      turn_id: null,
+    });
+    const secondMetric = record(5, "context.evaluated", contextPayload({
+      promptTokens: 4096,
+      cachedTokens: 1024,
+      createdCacheTokens: 512,
+    }), { interaction_id: "interaction_second" });
+
+    const provisional = contextView([firstMetric, firstComplete, secondMetric]);
+    assert.equal(provisional.phase, "provisional");
+    assert.match(provisional.text, /^임시 계측 4K/);
+    assert.match(provisional.title, /rollback되면 이전 확정값/);
+
+    const refreshing = contextView(
+      [firstMetric, firstComplete, secondMetric],
+      { running: true },
+    );
+    assert.equal(refreshing.phase, "refreshing");
+    assert.match(refreshing.text, /^갱신 중 4K/);
+
+    const nextGeneration = contextView([
+      firstMetric,
+      firstComplete,
+      secondMetric,
+      record(6, "generation.started", {}, {
+        interaction_id: "interaction_second",
+        turn_id: "turn_next",
+      }),
+    ]);
+    assert.equal(nextGeneration.phase, "refreshing");
+
+    const nextInteraction = contextView([
+      firstMetric,
+      firstComplete,
+      record(7, "interaction.started", {}, {
+        interaction_id: "interaction_third",
+        turn_id: null,
+      }),
+    ]);
+    assert.equal(nextInteraction.phase, "refreshing");
+    assert.equal(nextInteraction.promptTokens, 2048);
+
+    const rolledBack = contextView([
+      firstMetric,
+      firstComplete,
+      secondMetric,
+      record(8, "interaction.rolled_back", {}, {
+        interaction_id: "interaction_second",
+        turn_id: null,
+      }),
+    ]);
+    assert.equal(rolledBack.phase, "reverted");
+    assert.equal(rolledBack.promptTokens, 2048);
+    assert.match(rolledBack.text, /^직전 확정 2K/);
+    assert.match(rolledBack.title, /rollback된 상호작용의 값은 제외/);
+
+    const rollbackWithoutConfirmedSample = contextView([
+      record(10, "context.evaluated", contextPayload({ promptTokens: 1024 }), {
+        interaction_id: "interaction_unsettled",
+      }),
+      record(11, "interaction.rolled_back", {}, {
+        interaction_id: "interaction_other_rollback",
+        turn_id: null,
+      }),
+    ]);
+    assert.equal(rollbackWithoutConfirmedSample.phase, "reverted");
+    assert.equal(rollbackWithoutConfirmedSample.measured, false);
+    assert.equal(rollbackWithoutConfirmedSample.promptTokens, null);
+    assert.match(rollbackWithoutConfirmedSample.text, /확정값 없음$/);
+    assert.match(rollbackWithoutConfirmedSample.title, /이전 확정 표본이 없습니다/);
+  });
+
+  it("keeps rollback terminal and fails closed on contradictory post-terminal telemetry", () => {
+    const firstMetric = record(1, "context.evaluated", contextPayload({
+      promptTokens: 2048,
+    }), { interaction_id: "interaction_first" });
+    const firstComplete = record(2, "interaction.completed", {}, {
+      interaction_id: "interaction_first",
+      turn_id: null,
+    });
+    const rolledMetric = record(3, "context.evaluated", contextPayload({
+      promptTokens: 4096,
+    }), { interaction_id: "interaction_rollback" });
+    const rolledTerminal = record(4, "interaction.rolled_back", {}, {
+      interaction_id: "interaction_rollback",
+      turn_id: null,
+    });
+    const contradictoryComplete = record(5, "interaction.completed", {}, {
+      interaction_id: "interaction_rollback",
+      turn_id: null,
+    });
+
+    const stickyRollback = contextView([
+      firstMetric,
+      firstComplete,
+      rolledMetric,
+      rolledTerminal,
+      contradictoryComplete,
+    ]);
+    assert.equal(stickyRollback.phase, "reverted");
+    assert.equal(stickyRollback.promptTokens, 2048);
+
+    const postTerminalMetric = contextView([
+      firstMetric,
+      firstComplete,
+      record(6, "context.evaluated", contextPayload({ promptTokens: 3072 }), {
+        interaction_id: "interaction_first",
+      }),
+    ]);
+    assert.equal(postTerminalMetric.state, "invalid");
+    assert.equal(postTerminalMetric.phase, "invalid");
+    assert.match(postTerminalMetric.title, /terminal event 이후/);
+
+    const invalidAfterPriorMetric = contextView([
+      firstMetric,
+      firstComplete,
+      record(7, "interaction.started", {}, {
+        interaction_id: "interaction_invalid_after_metric",
+        turn_id: null,
+      }),
+      record(8, "interaction.completed", {}, {
+        interaction_id: "interaction_invalid_after_metric",
+        turn_id: null,
+      }),
+      record(9, "generation.started", {}, {
+        interaction_id: "interaction_invalid_after_metric",
+      }),
+    ]);
+    assert.equal(invalidAfterPriorMetric.state, "invalid");
+
+    const contradictoryWithoutMetric = contextView([
+      record(10, "interaction.started", {}, {
+        interaction_id: "interaction_invalid_first",
+        turn_id: null,
+      }),
+      record(11, "interaction.completed", {}, {
+        interaction_id: "interaction_invalid_first",
+        turn_id: null,
+      }),
+      record(12, "generation.started", {}, {
+        interaction_id: "interaction_invalid_first",
+      }),
+      record(20, "interaction.started", {}, {
+        interaction_id: "interaction_invalid_second",
+        turn_id: null,
+      }),
+      record(21, "interaction.completed", {}, {
+        interaction_id: "interaction_invalid_second",
+        turn_id: null,
+      }),
+      record(22, "generation.started", {}, {
+        interaction_id: "interaction_invalid_second",
+      }),
+    ]);
+    assert.equal(contradictoryWithoutMetric.state, "invalid");
+    assert.equal(contradictoryWithoutMetric.measured, false);
+  });
+
+  it("marks retained measurements stale whenever the live telemetry stream is disconnected", () => {
+    const records = [
+      record(1, "context.evaluated", contextPayload()),
+      record(2, "interaction.completed", {}, { turn_id: null }),
+    ];
+    const stale = contextView(records, { telemetryConnected: false });
+    assert.equal(stale.state, "normal");
+    assert.equal(stale.phase, "stale");
+    assert.equal(stale.measured, true);
+    assert.equal(stale.promptTokens, 1024);
+    assert.match(stale.text, /^최근 계측 1K \/ 7\.8K · 13% · 연결 대기$/);
+    assert.match(stale.title, /최신 상태로 확정할 수 없습니다/);
+    assert.equal(stale.announcementKey, "event:event_1|normal|stale");
+
+    const disconnectedBeforeFirstSample = contextView([], {
+      telemetryConnected: false,
+    });
+    assert.equal(disconnectedBeforeFirstSample.state, "unavailable");
+    assert.equal(disconnectedBeforeFirstSample.phase, "stale");
+    assert.equal(disconnectedBeforeFirstSample.measured, false);
+    assert.equal(
+      disconnectedBeforeFirstSample.text,
+      "모델 입력 — / 7.8K · 연결 대기",
+    );
+    assert.match(disconnectedBeforeFirstSample.title, /실시간 연결이 복구되면/);
+  });
+
+  it("uses explicit warning copy for provider pressure and measured headroom", () => {
+    const viewFor = (id, promptTokens, pressure) => contextView([
+      record(id, "context.evaluated", contextPayload({
+        promptTokens,
+        cachedTokens: 0,
+        createdCacheTokens: 0,
+        pressure,
+      }), { interaction_id: `interaction_pressure_${id}` }),
+      record(id + 1, "interaction.completed", {}, {
+        interaction_id: `interaction_pressure_${id}`,
+        turn_id: null,
+      }),
+    ]);
+
+    const providerWarning = viewFor(10, 1024, "near_limit");
+    assert.equal(providerWarning.state, "warning");
+    assert.match(providerWarning.text, /주의$/);
+
+    const ratioWarning = viewFor(20, 6200, "normal");
+    assert.equal(ratioWarning.state, "warning");
+    assert.match(ratioWarning.text, /78% · 주의$/);
+
+    const critical = viewFor(30, 7500, "near_limit");
+    assert.equal(critical.state, "critical");
+    assert.match(critical.text, /95% · 한계 임박$/);
+  });
+
+  it("fails closed for malformed, cross-profile, and cross-scope context telemetry", () => {
+    const base = contextPayload();
+    const invalidPayloads = [
+      { ...base, prompt_tokens: true },
+      { ...base, cached_tokens: -1 },
+      { ...base, input_budget: 7000 },
+      { ...base, prompt_tokens: 8000, total_tokens: 8008 },
+      { ...base, total_tokens: 9999 },
+      {
+        ...base,
+        prompt_tokens: 7936,
+        completion_tokens: 257,
+        total_tokens: 8193,
+        cached_tokens: 0,
+        created_cache_tokens: 0,
+        cache_hit: false,
+      },
+      {
+        ...base,
+        prompt_tokens: 100,
+        completion_tokens: 257,
+        total_tokens: 357,
+        cached_tokens: 0,
+        created_cache_tokens: 0,
+        cache_hit: false,
+      },
+      { ...base, cached_tokens: 900, created_cache_tokens: 900 },
+      { ...base, cache_hit: false },
+      { ...base, pressure: "critical" },
+    ];
+    for (const [index, payload] of invalidPayloads.entries()) {
+      const invalid = contextView([
+        record(100 + index, "context.evaluated", payload),
+        record(200 + index, "interaction.completed", {}, { turn_id: null }),
+      ]);
+      assert.equal(invalid.state, "invalid");
+      assert.equal(invalid.phase, "invalid");
+      assert.equal(invalid.measured, false);
+      assert.equal(invalid.text, "모델 입력 · 계측 오류");
+    }
+
+    const valid = record(300, "context.evaluated", base);
+    const otherRun = record(301, "context.evaluated", {
+      ...base,
+      prompt_tokens: 4096,
+      total_tokens: 4104,
+    });
+    otherRun.event.run_id = "run_other";
+    const otherSession = record(302, "context.evaluated", base);
+    otherSession.event.context.session_id = "session_other";
+    const noInteraction = record(303, "context.evaluated", base);
+    noInteraction.event.context.interaction_id = null;
+    const scoped = contextView([
+      otherSession,
+      otherRun,
+      noInteraction,
+      valid,
+      record(304, "tool.completed"),
+      record(305, "interaction.completed", {}, { turn_id: null }),
+    ]);
+    assert.equal(scoped.sampleKey, "event:event_300");
+    assert.equal(scoped.promptTokens, 1024);
+  });
+
+  it("distinguishes unsupported, unavailable, waiting, and measuring states", () => {
+    const unsupportedManifests = [
+      null,
+      { provider: { max_model_len: true, max_new_tokens: 1 } },
+      { provider: { max_model_len: 0, max_new_tokens: 0 } },
+      { provider: { max_model_len: 8192, max_new_tokens: true } },
+      { provider: { max_model_len: 8192, max_new_tokens: -1 } },
+      { provider: { max_model_len: 8192, max_new_tokens: 0 } },
+      { provider: { max_model_len: 8192, max_new_tokens: 8192 } },
+    ];
+    for (const manifest of unsupportedManifests) {
+      const unsupported = contextUsageView({ manifest });
+      assert.equal(unsupported.state, "unsupported");
+      assert.equal(unsupported.inputBudget, null);
+      assert.equal(unsupported.maxModelLen, null);
+      assert.equal(unsupported.reservedOutputTokens, null);
+      assert.match(unsupported.announcementKey, /unsupported/);
+    }
+
+    const unavailable = contextView([], { telemetryAvailable: false });
+    assert.equal(unavailable.state, "unavailable");
+    assert.equal(unavailable.inputBudget, 7936);
+    assert.match(unavailable.text, /계측 미설정/);
+
+    const waiting = contextUsageView({
+      records: "not-an-array",
+      scope: { run_id: RUN, session_id: SESSION },
+      manifest: contextManifest(1000, 100),
+    });
+    assert.equal(waiting.state, "waiting");
+    assert.equal(waiting.phase, "waiting");
+    assert.equal(waiting.text, "모델 입력 — / 900 · 측정 전");
+    assert.equal(waiting.measured, false);
+    assert.equal(waiting.percent, null);
+    assert.equal(waiting.promptTokens, null);
+    assert.equal(waiting.remainingTokens, null);
+    assert.equal(waiting.completionTokens, null);
+    assert.equal(waiting.cachedTokens, null);
+    assert.equal(waiting.createdCacheTokens, null);
+    assert.equal(waiting.sampleKey, "");
+    assert.equal(waiting.fillPercent, 0);
+
+    const measuring = contextView([], { running: true });
+    assert.equal(measuring.phase, "refreshing");
+    assert.match(measuring.text, /측정 중$/);
+
+    const openInteraction = contextView([
+      record(400, "interaction.started", {}, { turn_id: null }),
+    ]);
+    assert.equal(openInteraction.phase, "refreshing");
+
+    const incompleteScope = contextUsageView({
+      records: [record(401, "context.evaluated", contextPayload())],
+      scope: { runId: RUN },
+      manifest: contextManifest(),
+    });
+    assert.equal(incompleteScope.phase, "waiting");
   });
 
   it("formats idle, rollback, and failed handoff states explicitly", () => {
@@ -1251,6 +1672,27 @@ describe("operator live telemetry reducer", () => {
     assert.equal(store.truncated, true);
     assert.equal(store.stats.droppedRecords, 3);
     assert.equal(appendLiveRecord(store, settled[0]), false);
+  });
+
+  it("retains the latest context measurement as an active lifecycle anchor", () => {
+    const store = createLiveStore({
+      maxRecords: 3,
+      maxApproxBytes: 100_000,
+      recentKeyLimit: 8,
+    });
+    for (const item of [
+      record(7, "interaction.started", {}, { turn_id: null }),
+      record(8, "generation.started"),
+      record(9, "context.evaluated", contextPayload()),
+      record(10, "generation.delta", { content: "later delta" }),
+    ]) appendLiveRecord(store, item);
+
+    assert.deepEqual(
+      store.records.map((item) => item.event.kind),
+      ["interaction.started", "generation.started", "context.evaluated"],
+    );
+    assert.equal(store.stats.droppedRecords, 1);
+    assertLiveStoreBounds(store);
   });
 
   it("coalesces and truncates active same-turn deltas without dropping lifecycle anchors", () => {

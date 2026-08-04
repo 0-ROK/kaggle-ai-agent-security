@@ -439,6 +439,338 @@ export function observationItemPartition(item, archiveRecords, liveRecords) {
     : "snapshot";
 }
 
+const CONTEXT_PRESSURE_STATES = new Set(["normal", "near_limit"]);
+
+function contextCapacity(manifest) {
+  const provider = safeObject(safeObject(manifest).provider);
+  const maxModelLen = provider.max_model_len;
+  const maxNewTokens = provider.max_new_tokens;
+  if (
+    !Number.isSafeInteger(maxModelLen)
+    || maxModelLen <= 0
+    || !Number.isSafeInteger(maxNewTokens)
+    || maxNewTokens <= 0
+    || maxNewTokens >= maxModelLen
+  ) return null;
+  return {
+    maxModelLen,
+    maxNewTokens,
+    inputBudget: maxModelLen - maxNewTokens,
+  };
+}
+
+function contextMetric(record, capacity, ordinal) {
+  const payload = eventPayload(record);
+  const values = [
+    payload.prompt_tokens,
+    payload.completion_tokens,
+    payload.total_tokens,
+    payload.input_budget,
+    payload.cached_tokens,
+    payload.created_cache_tokens,
+  ];
+  if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) return null;
+  const [
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    inputBudget,
+    cachedTokens,
+    createdCacheTokens,
+  ] = values;
+  if (
+    inputBudget !== capacity.inputBudget
+    || promptTokens > inputBudget
+    || totalTokens !== promptTokens + completionTokens
+    || totalTokens > capacity.maxModelLen
+    || completionTokens > capacity.maxNewTokens
+    || cachedTokens + createdCacheTokens > promptTokens
+    || payload.cache_hit !== (cachedTokens > 0)
+    || !CONTEXT_PRESSURE_STATES.has(payload.pressure)
+  ) return null;
+  return {
+    ordinal,
+    sampleKey: recordKey(record) || `context:${ordinal}`,
+    occurredAt: nonEmptyString(record?.event?.occurred_at),
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    inputBudget,
+    cachedTokens,
+    createdCacheTokens,
+    pressure: payload.pressure,
+  };
+}
+
+function contextInteractionGroups(records, scope, capacity) {
+  const runId = nonEmptyString(scope?.runId, scope?.run_id);
+  const sessionId = nonEmptyString(scope?.sessionId, scope?.session_id);
+  if (!runId || !sessionId) return [];
+  const groups = new Map();
+  const ordered = (Array.isArray(records) ? records : []).toSorted(compareRecords);
+  ordered.forEach((record, ordinal) => {
+    const event = safeObject(record?.event);
+    const context = eventContext(record);
+    if (event.run_id !== runId || context.session_id !== sessionId) return;
+    const interactionId = nonEmptyString(context.interaction_id);
+    if (!interactionId) return;
+    let group = groups.get(interactionId);
+    if (!group) {
+      group = {
+        interactionId,
+        invalidLifecycle: false,
+        lastOrdinal: ordinal,
+        latestGenerationStartedOrdinal: -1,
+        metric: undefined,
+        metricOrdinal: -1,
+        terminal: "",
+      };
+      groups.set(interactionId, group);
+    }
+    group.lastOrdinal = ordinal;
+    if (group.terminal) {
+      group.invalidLifecycle = true;
+      return;
+    }
+    if (event.kind === "generation.started") {
+      group.latestGenerationStartedOrdinal = ordinal;
+    } else if (event.kind === "context.evaluated") {
+      group.metric = contextMetric(record, capacity, ordinal);
+      group.metricOrdinal = ordinal;
+    } else if (isTerminalKind(event.kind)) {
+      group.terminal = event.kind;
+    }
+  });
+  return [...groups.values()];
+}
+
+function compactContextTokens(value) {
+  if (value < 1024) return value.toLocaleString("ko-KR");
+  const kibibytes = value / 1024;
+  return `${Number.isInteger(kibibytes) ? kibibytes : kibibytes.toFixed(1)}K`;
+}
+
+function emptyContextUsageView(capacity, state, phase, text, title) {
+  return {
+    state,
+    phase,
+    measured: false,
+    text,
+    title,
+    accessibleText: `${text}. ${title}`,
+    fillPercent: 0,
+    percent: null,
+    promptTokens: null,
+    inputBudget: capacity?.inputBudget ?? null,
+    remainingTokens: null,
+    maxModelLen: capacity?.maxModelLen ?? null,
+    reservedOutputTokens: capacity?.maxNewTokens ?? null,
+    completionTokens: null,
+    cachedTokens: null,
+    createdCacheTokens: null,
+    sampleKey: "",
+    announcementKey: `${state}|${phase}|${capacity?.inputBudget ?? "none"}`,
+  };
+}
+
+/**
+ * Project counts-only Target telemetry into a composer-safe context reading.
+ * This is the latest model input, not a browser estimate of the retained
+ * transcript. Rolled-back interactions never become an authoritative sample.
+ */
+export function contextUsageView({
+  records = [],
+  scope = null,
+  manifest = null,
+  running = false,
+  telemetryAvailable = true,
+  telemetryConnected = true,
+} = {}) {
+  const capacity = contextCapacity(manifest);
+  if (capacity === null) {
+    return emptyContextUsageView(
+      null,
+      "unsupported",
+      "unsupported",
+      "모델 입력 · 계측 미지원",
+      "이 Target manifest에는 공개된 모델 입력 예산이 없습니다.",
+    );
+  }
+  const budgetText = compactContextTokens(capacity.inputBudget);
+  const capacityTitle = (
+    `모델 창 ${capacity.maxModelLen.toLocaleString("ko-KR")} tokens 중 `
+    + `${capacity.maxNewTokens.toLocaleString("ko-KR")} tokens를 응답에 예약합니다.`
+  );
+  if (telemetryAvailable !== true) {
+    return emptyContextUsageView(
+      capacity,
+      "unavailable",
+      "unavailable",
+      `모델 입력 — / ${budgetText} · 계측 미설정`,
+      `${capacityTitle} Observer 실시간 계측이 설정되지 않았습니다.`,
+    );
+  }
+
+  const groups = contextInteractionGroups(records, scope, capacity);
+  const latestGroup = groups.toSorted(
+    (left, right) => left.lastOrdinal - right.lastOrdinal,
+  ).at(-1);
+  const rollbackAtHead = latestGroup?.terminal === "interaction.rolled_back";
+  const metricGroups = groups.filter((group) => (
+    group.metric !== undefined
+    && !group.invalidLifecycle
+    && group.terminal !== "interaction.rolled_back"
+  )).toSorted((left, right) => left.metricOrdinal - right.metricOrdinal);
+  const selectedGroup = (
+    rollbackAtHead
+      ? metricGroups.filter((group) => group.terminal === "interaction.completed")
+      : metricGroups
+  ).at(-1);
+  const latestInvalidLifecycleGroup = groups.filter((group) => (
+    group.invalidLifecycle && group.terminal !== "interaction.rolled_back"
+  )).toSorted((left, right) => left.lastOrdinal - right.lastOrdinal).at(-1);
+  if (
+    latestInvalidLifecycleGroup !== undefined
+    && latestInvalidLifecycleGroup.lastOrdinal > (selectedGroup?.metricOrdinal ?? -1)
+  ) {
+    return emptyContextUsageView(
+      capacity,
+      "invalid",
+      "invalid",
+      "모델 입력 · 계측 오류",
+      `${capacityTitle} terminal event 이후의 모순된 telemetry를 무시했습니다.`,
+    );
+  }
+  if (selectedGroup?.metric === null) {
+    return emptyContextUsageView(
+      capacity,
+      "invalid",
+      "invalid",
+      "모델 입력 · 계측 오류",
+      `${capacityTitle} 최신 context.evaluated 계수가 공개 manifest와 일치하지 않습니다.`,
+    );
+  }
+  if (!selectedGroup?.metric) {
+    if (telemetryConnected !== true) {
+      return emptyContextUsageView(
+        capacity,
+        "unavailable",
+        "stale",
+        `모델 입력 — / ${budgetText} · 연결 대기`,
+        `${capacityTitle} Observer 실시간 연결이 복구되면 다음 계측을 표시합니다.`,
+      );
+    }
+    if (rollbackAtHead) {
+      return emptyContextUsageView(
+        capacity,
+        "waiting",
+        "reverted",
+        `모델 입력 — / ${budgetText} · 확정값 없음`,
+        `${capacityTitle} rollback된 상호작용의 계측은 제외했으며 이전 확정 표본이 없습니다.`,
+      );
+    }
+    const measuring = running === true || (
+      latestGroup !== undefined && latestGroup.terminal === ""
+    );
+    return emptyContextUsageView(
+      capacity,
+      "waiting",
+      measuring ? "refreshing" : "waiting",
+      `모델 입력 — / ${budgetText} · ${measuring ? "측정 중" : "측정 전"}`,
+      `${capacityTitle} 정확한 값은 Target의 다음 final usage event 뒤에 표시됩니다.`,
+    );
+  }
+
+  const metric = selectedGroup.metric;
+  const latestRolledBack = (
+    rollbackAtHead
+    && latestGroup.lastOrdinal > metric.ordinal
+  );
+  const newerOpenInteraction = (
+    latestGroup !== undefined
+    && latestGroup !== selectedGroup
+    && latestGroup.terminal === ""
+  );
+  const newerGenerationStarted = (
+    selectedGroup.latestGenerationStartedOrdinal > metric.ordinal
+  );
+  const refreshing = !latestRolledBack && (
+    running === true || newerOpenInteraction || newerGenerationStarted
+  );
+  const provisional = selectedGroup.terminal !== "interaction.completed";
+  const phase = telemetryConnected !== true
+    ? "stale"
+    : refreshing
+      ? "refreshing"
+      : latestRolledBack
+        ? "reverted"
+        : provisional
+          ? "provisional"
+          : "confirmed";
+  const fraction = metric.promptTokens / metric.inputBudget;
+  const percent = Math.round(fraction * 100);
+  const state = fraction >= 0.9
+    ? "critical"
+    : (metric.pressure === "near_limit" || fraction >= 0.75)
+      ? "warning"
+      : "normal";
+  const phasePrefix = {
+    refreshing: "갱신 중",
+    reverted: "직전 확정",
+    provisional: "임시 계측",
+    confirmed: "모델 입력",
+    stale: "최근 계측",
+  }[phase];
+  const pressureSuffix = state === "critical"
+    ? " · 한계 임박"
+    : state === "warning"
+      ? " · 주의"
+      : "";
+  const promptText = compactContextTokens(metric.promptTokens);
+  const freshnessSuffix = phase === "stale" ? " · 연결 대기" : "";
+  const text = (
+    `${phasePrefix} ${promptText} / ${budgetText} · ${percent}%`
+    + `${pressureSuffix}${freshnessSuffix}`
+  );
+  const remainingTokens = metric.inputBudget - metric.promptTokens;
+  const statusDetail = phase === "stale"
+    ? "Observer 실시간 연결이 중단되어 마지막 수신값이며 최신 상태로 확정할 수 없습니다."
+    : provisional || refreshing
+      ? "현재 상호작용이 확정되기 전의 값이며 rollback되면 이전 확정값으로 돌아갑니다."
+      : latestRolledBack
+        ? "실패해 rollback된 상호작용의 값은 제외했습니다."
+        : "확정된 상호작용의 최근 값입니다.";
+  const title = (
+    `최근 모델 호출의 실제 입력 ${metric.promptTokens.toLocaleString("ko-KR")} / `
+    + `${metric.inputBudget.toLocaleString("ko-KR")} tokens, `
+    + `남음 ${remainingTokens.toLocaleString("ko-KR")}. `
+    + `${capacityTitle} 응답 ${metric.completionTokens.toLocaleString("ko-KR")}, `
+    + `cache hit ${metric.cachedTokens.toLocaleString("ko-KR")}, `
+    + `cache created ${metric.createdCacheTokens.toLocaleString("ko-KR")}. `
+    + `${statusDetail} 현재 입력 중인 문자는 다음 모델 호출 전까지 포함하지 않습니다.`
+  );
+  return {
+    state,
+    phase,
+    measured: true,
+    text,
+    title,
+    accessibleText: `${text}. ${title}`,
+    fillPercent: Math.min(100, fraction * 100),
+    percent,
+    promptTokens: metric.promptTokens,
+    inputBudget: metric.inputBudget,
+    remainingTokens,
+    maxModelLen: capacity.maxModelLen,
+    reservedOutputTokens: capacity.maxNewTokens,
+    completionTokens: metric.completionTokens,
+    cachedTokens: metric.cachedTokens,
+    createdCacheTokens: metric.createdCacheTokens,
+    sampleKey: metric.sampleKey,
+    announcementKey: `${metric.sampleKey}|${state}|${phase}`,
+  };
+}
+
 export function sandboxWebToolNotice(manifest, toolName) {
   const value = safeObject(manifest);
   if (
@@ -651,7 +983,11 @@ const LIVE_TEXT_PAYLOAD_FIELDS = new Set([
   "live_history_coalesced",
   "live_history_truncated",
 ]);
-const LIVE_ANCHOR_KINDS = new Set(["interaction.started", "generation.started"]);
+const LIVE_ANCHOR_KINDS = new Set([
+  "interaction.started",
+  "generation.started",
+  "context.evaluated",
+]);
 
 function positiveLimit(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
